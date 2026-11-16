@@ -1,0 +1,478 @@
+#!/usr/bin/env bash
+# IA-Station : poste d'inference vLLM pour Ubuntu 24.04, concu pour 2 x NVIDIA RTX 5090.
+#
+#   sudo ./install.sh                         installation complete
+#   sudo ./install.sh --dry-run               affiche ce qui serait fait, sans rien changer
+#   options :
+#     --profil rapide|equilibre|qualite       modele de depart (defaut : equilibre)
+#     --limite-puissance <watts>              plafond de consommation par carte (ex. 450)
+#     --sans-webui                            pas d'interface web
+#     --noyau-standard                        garder le noyau d'origine (defaut : noyau HWE, plus recent)
+#     --redemarrer-auto                       redemarre seul si le pilote vient d'etre installe
+#
+# Installe : pilote NVIDIA « open » (obligatoire pour Blackwell), Docker + NVIDIA Container
+# Toolkit, vLLM (image officielle, version stable la plus recente) reparti sur les 2 cartes,
+# la commande « ia » (local + cloud Claude), Open WebUI, la mise a jour automatique de vLLM,
+# les optimisations systeme et la console web d'administration (https://<machine>:8443).
+#
+# Si le pilote doit etre installe, un redemarrage est necessaire : l'installation
+# reprend alors toute seule au demarrage suivant (service ia-station-reprise).
+set -Eeuo pipefail
+
+DRY=0 WEBUI=1 PROFIL=equilibre LIMITE_W="" AUTO_REBOOT=0 REPRISE=0 HWE=oui
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1 ;;
+    --sans-webui) WEBUI=0 ;;
+    --noyau-standard) HWE=non ;;
+    --profil) PROFIL="${2:?profil manquant}"; shift ;;
+    --limite-puissance) LIMITE_W="${2:?nombre de watts manquant}"; shift ;;
+    --redemarrer-auto) AUTO_REBOOT=1 ;;
+    --reprise) REPRISE=1 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    *) echo "Option inconnue : $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+ICI="$(cd "$(dirname "$0")" && pwd)"
+SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
+         ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh)
+etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+note()  { printf '    %s\n' "$*"; }
+run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
+ecrire() { # ecrire <fichier> [mode] : contenu sur l'entree standard
+  if [ "$DRY" = 1 ]; then printf '    [simulation] ecrire %s\n' "$1"; cat >/dev/null; return; fi
+  mkdir -p "$(dirname "$1")"; cat >"$1"; [ -z "${2:-}" ] || chmod "$2" "$1"
+}
+
+[ "$DRY" = 1 ] || [ "$(id -u)" = 0 ] || { echo "Lancez avec sudo." >&2; exit 1; }
+# shellcheck source=/dev/null
+. /etc/os-release
+[ "$ID" = ubuntu ] || { echo "Ubuntu 24.04 requis (systeme detecte : $ID)." >&2; exit 1; }
+export DEBIAN_FRONTEND=noninteractive
+
+# Reglages memorises (utilisateur, options) pour la reprise apres redemarrage
+# shellcheck source=/dev/null
+[ -f /etc/ia/station.conf ] && . /etc/ia/station.conf
+# Utilisateur principal : celui qui lance sudo, sinon le premier compte cree (installation par ISO)
+UTIL="${IA_UTILISATEUR:-${SUDO_USER:-$(logname 2>/dev/null || id -nu 1000 2>/dev/null || echo root)}}"
+LIMITE_W="${LIMITE_W:-${IA_LIMITE_W:-}}"
+[ "$REPRISE" = 1 ] && note "Reprise de l'installation apres redemarrage"
+
+banniere() { # message affiche sur l'ecran de connexion de la machine (\4 = son adresse IP)
+  [ "$DRY" = 1 ] && return 0
+  mkdir -p /etc/issue.d
+  printf '%s\n' "IA-Station : $1" "Console d'administration : https://\\4:8443" "" > /etc/issue.d/ia-station.issue
+}
+banniere "installation en cours (suivi : sudo tail -f /var/log/ia-station.log)"
+trap 'banniere "ECHEC de l installation (voir /var/log/ia-station.log). Nouvel essai au prochain demarrage, ou : sudo /opt/ia-station/install.sh"' ERR
+
+# ------------------------------------------------------------------ fichiers d'IA-Station
+etape "Copie d'IA-Station dans /opt/ia-station"
+if [ "$ICI" != /opt/ia-station ]; then
+  run mkdir -p /opt/ia-station
+  for f in "${SOURCES[@]}"; do run install -m 755 "$ICI/$f" "/opt/ia-station/$f"; done
+fi
+if [ ! -f /etc/ia/station.conf ]; then
+  ecrire /etc/ia/station.conf <<EOF
+# Reglages de la machine (modifiables dans la console web, onglet Optimisation)
+IA_UTILISATEUR="$UTIL"
+IA_LIMITE_W="$LIMITE_W"
+IA_NOYAU_OPTI="oui"
+IA_SWAP="non"
+IA_ALLEGER="oui"
+IA_WEBUI="$( [ "$WEBUI" = 1 ] && echo oui || echo non )"
+IA_NOYAU_HWE="$HWE"
+IA_TUNED_PROFIL="accelerator-performance"
+IA_MITIGATIONS="oui"
+# API distante (passerelle HTTPS + cles) : fermee tant qu'aucune cle n'est creee
+IA_API="oui"
+IA_API_PORT="443"
+IA_API_HTTP="non"
+EOF
+elif [ -n "$LIMITE_W" ] && [ "$DRY" = 0 ]; then
+  sed -i "s/^IA_LIMITE_W=.*/IA_LIMITE_W=\"$LIMITE_W\"/" /etc/ia/station.conf
+fi
+
+# ------------------------------------------------------------------ espace disque
+# L'installeur d'Ubuntu ne donne a la partition systeme (LVM) que la moitie du disque.
+# Les modeles (33 a 70 Go chacun) et les images Docker ont besoin de tout l'espace.
+etape "Espace disque : partition systeme etendue a tout le disque"
+RACINE=$(findmnt -no SOURCE / 2>/dev/null || true)
+if [ "$DRY" = 1 ]; then
+  note "[simulation] lvextend -r -l +100%FREE <volume racine> si de l'espace LVM est libre"
+elif [ -n "$RACINE" ] && lvs "$RACINE" >/dev/null 2>&1; then
+  VG=$(lvs --noheadings -o vg_name "$RACINE" | tr -d ' ')
+  LIBRE=$(vgs --noheadings --units g --nosuffix -o vg_free "$VG" | tr -d ' ')
+  if awk -v l="$LIBRE" 'BEGIN { exit !(l + 0 > 1) }'; then
+    lvextend -r -l +100%FREE "$RACINE" >/dev/null && note "Partition systeme agrandie de ${LIBRE} Go : $(df -h --output=size / | tail -1 | tr -d ' ') au total"
+  else
+    note "Deja a la taille maximale ($(df -h --output=size / | tail -1 | tr -d ' '))"
+  fi
+else
+  note "Partition systeme hors LVM : rien a faire ($(df -h --output=avail / | tail -1 | tr -d ' ') libres)"
+fi
+
+# ------------------------------------------------------------------ acces Internet
+if [ "$DRY" = 0 ] && ! curl -fsS -m 20 -o /dev/null http://archive.ubuntu.com/ubuntu/; then
+  echo "Pas d'acces Internet : necessaire pour le pilote, Docker, vLLM et le modele." >&2
+  banniere "en attente d'Internet (cable reseau ?). Nouvel essai au prochain demarrage, ou : sudo /opt/ia-station/install.sh"
+  exit 1
+fi
+
+# ------------------------------------------------------------------ paquets de base
+etape "Paquets de base"
+run apt-get update -q
+run apt-get install -y -q curl ca-certificates gnupg git jq pciutils htop btop nvtop \
+  python3 python3-venv ubuntu-drivers-common mokutil nginx
+# tuned : profils d'optimisation systeme maintenus (accelerator-performance pour les GPU)
+run apt-get install -y -q tuned || note "tuned indisponible : optimisations manuelles seulement"
+
+# ------------------------------------------------------------------ materiel
+etape "Detection des cartes graphiques"
+NB_GPU=$(lspci 2>/dev/null | grep -Ei 'vga|3d controller' | grep -ci nvidia || true)
+note "Cartes NVIDIA detectees : $NB_GPU"
+lspci 2>/dev/null | grep -Ei 'vga|3d controller' | grep -i nvidia | sed 's/^/      /' || true
+if [ "$NB_GPU" -eq 0 ]; then
+  if [ "$DRY" = 0 ]; then
+    echo "Aucune carte NVIDIA detectee : IA-Station exige des GPU NVIDIA." >&2
+    banniere "ARRET : aucune carte NVIDIA detectee (cartes bien enfichees et alimentees ?)"
+    exit 1
+  fi
+  note "(simulation : on continue comme s'il y avait 2 cartes)"; NB_GPU=2
+fi
+case "$NB_GPU" in
+  1|2|4|8) TP=$NB_GPU ;;
+  *) TP=1; note "ATTENTION : $NB_GPU cartes ; vLLM exige 1, 2, 4 ou 8 cartes pour le partage. Utilisation d'une seule." ;;
+esac
+[ "$NB_GPU" = 2 ] || note "Note : IA-Station est regle pour 2 cartes ; les profils de modeles supposent 64 Go au total."
+
+# ------------------------------------------------------------------ noyau
+REDEMARRAGE=0
+# shellcheck source=/dev/null
+[ -f /etc/ia/station.conf ] && . /etc/ia/station.conf
+if [ "${IA_NOYAU_HWE:-$HWE}" = oui ]; then
+  etape "Noyau HWE (plus recent : meilleur support des processeurs, cartes meres et PCIe 5 recents)"
+  SAVEUR=generic-hwe-24.04
+  run apt-get install -y -q linux-generic-hwe-24.04
+else
+  SAVEUR=generic
+fi
+if [ "$DRY" = 0 ]; then
+  NOYAU_RECENT=$(find /boot -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' | sed 's/^vmlinuz-//' | sort -V | tail -1)
+  if [ -n "$NOYAU_RECENT" ] && [ "$(uname -r)" != "$NOYAU_RECENT" ]; then
+    note "Noyau $NOYAU_RECENT installe : actif apres redemarrage (actuel : $(uname -r))"; REDEMARRAGE=1
+  fi
+fi
+
+# ------------------------------------------------------------------ pilote NVIDIA
+etape "Pilote NVIDIA (version « open », 570 ou plus, obligatoire pour les RTX 50xx)"
+# Modules precompiles et signes par Canonical (linux-modules-nvidia-*) : compatibles Secure Boot,
+# rien a compiler, toujours alignes sur le noyau. Repli sur DKMS s'ils n'existent pas.
+if command -v nvidia-smi >/dev/null && nvidia-smi >/dev/null 2>&1; then
+  VERSION_PILOTE=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)
+  BRANCHE=${VERSION_PILOTE%%.*}
+  note "Pilote actif : $VERSION_PILOTE"
+  [ "$BRANCHE" -ge 570 ] || note "ATTENTION : pilote trop ancien pour les RTX 5090 (570 minimum)."
+else
+  BRANCHE=""
+  for b in $(apt-cache pkgnames nvidia-driver- 2>/dev/null | sed -nE 's/^nvidia-driver-([0-9]+)-open$/\1/p' | sort -rn); do
+    if apt-cache show "linux-modules-nvidia-$b-open-$SAVEUR" >/dev/null 2>&1; then BRANCHE=$b; break; fi
+    [ -z "$BRANCHE" ] && BRANCHE=$b   # a defaut, la plus recente (DKMS)
+  done
+  [ -n "$BRANCHE" ] || { [ "$DRY" = 1 ] && BRANCHE=615; }
+  [ -n "$BRANCHE" ] || { echo "Aucun paquet nvidia-driver-*-open disponible dans les depots." >&2
+                         banniere "ARRET : aucun pilote NVIDIA disponible dans les depots Ubuntu"; exit 1; }
+  if [ "$DRY" = 0 ] && [ "$BRANCHE" -lt 570 ]; then
+    echo "Le pilote disponible ($BRANCHE) est trop ancien pour les RTX 5090 (570 minimum). Mettez Ubuntu a jour." >&2
+    banniere "ARRET : pilote NVIDIA disponible trop ancien ($BRANCHE, 570 minimum)"; exit 1
+  fi
+fi
+PAQUETS_PILOTE=("nvidia-driver-$BRANCHE-open")
+if apt-cache show "linux-modules-nvidia-$BRANCHE-open-$SAVEUR" >/dev/null 2>&1 || [ "$DRY" = 1 ]; then
+  PAQUETS_PILOTE=("linux-modules-nvidia-$BRANCHE-open-$SAVEUR" "${PAQUETS_PILOTE[@]}")
+  note "Branche $BRANCHE, modules signes pour le noyau $SAVEUR"
+else
+  note "Pas de modules signes pour la branche $BRANCHE : compilation DKMS"
+  if mokutil --sb-state 2>/dev/null | grep -qi enabled; then
+    note "ATTENTION : Secure Boot actif. Un module DKMS non signe ne se chargera pas :"
+    note "            desactivez le Secure Boot dans le BIOS, ou enregistrez la cle MOK au redemarrage."
+  fi
+fi
+if ! dpkg -s "${PAQUETS_PILOTE[@]}" >/dev/null 2>&1; then
+  run apt-get install -y -q "${PAQUETS_PILOTE[@]}"
+  command -v nvidia-smi >/dev/null && nvidia-smi >/dev/null 2>&1 || REDEMARRAGE=1
+fi
+
+# ------------------------------------------------------------------ Docker + NVIDIA Container Toolkit
+etape "Docker et NVIDIA Container Toolkit"
+run apt-get install -y -q docker.io
+run systemctl enable --now docker
+run usermod -aG docker "$UTIL"
+if [ "$DRY" = 1 ]; then note "[simulation] ajout du depot nvidia-container-toolkit"
+elif [ ! -f /etc/apt/sources.list.d/nvidia-container-toolkit.list ]; then
+  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+    | gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit.gpg
+  curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+    | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit.gpg] https://#' \
+    > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+  apt-get update -q
+fi
+run apt-get install -y -q nvidia-container-toolkit
+run nvidia-ctk runtime configure --runtime=docker
+run systemctl restart docker
+
+# ------------------------------------------------------------------ vLLM
+etape "vLLM : derniere version stable publiee sur GitHub"
+TAG=$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' \
+  https://api.github.com/repos/vllm-project/vllm/releases/latest 2>/dev/null | jq -r '.tag_name // empty' || true)
+if [ -f /etc/ia/vllm.conf ]; then
+  note "Configuration existante conservee : $(grep '^VLLM_IMAGE=' /etc/ia/vllm.conf)"
+else
+  [ -n "$TAG" ] || { TAG=latest; note "GitHub injoignable : image « latest » (la mise a jour automatique la remplacera)"; }
+  note "Version : $TAG"
+  ecrire /etc/ia/vllm.conf <<EOF
+# Configuration du serveur vLLM (appliquee par : sudo systemctl restart vllm)
+VLLM_IMAGE="vllm/vllm-openai:$TAG"
+VLLM_IMAGE_PRECEDENTE=""
+VLLM_MODELE=""
+VLLM_MAX_LEN="32768"
+VLLM_ARGS_SUP=""
+VLLM_KV_DTYPE="auto"
+# Reglages de performance (console web, onglet Modele & inference)
+VLLM_MAX_SEQS=""
+VLLM_MAX_BATCH_TOKENS="8192"
+VLLM_SPECULATIF="non"
+# Nombre de cartes sur lesquelles le modele est reparti
+VLLM_TP="$TP"
+# Part de la memoire graphique reservee a vLLM (poids + cache KV)
+VLLM_GPU_MEM="0.92"
+# Mise a jour automatique depuis github.com/vllm-project/vllm : oui | non
+VLLM_MAJ_AUTO="oui"
+# Jours de recul apres la sortie d'une version avant de l'installer
+VLLM_MAJ_DELAI_JOURS="2"
+EOF
+  ecrire /etc/ia/vllm.env 600 <<'EOF'
+# Jeton Hugging Face, necessaire seulement pour les modeles a acces restreint (Llama...)
+# HF_TOKEN=hf_...
+EOF
+fi
+run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api; do
+  run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
+done
+run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
+run mkdir -p /opt/ia/huggingface /opt/ia/cache/vllm /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
+
+ecrire /etc/systemd/system/vllm.service <<'EOF'
+[Unit]
+Description=IA-Station : serveur d'inference vLLM
+After=docker.service network-online.target ia-performance.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+ExecStartPre=-/usr/bin/docker rm -f vllm
+ExecStart=/usr/local/bin/ia-vllm-lancer
+ExecStop=/usr/bin/docker stop -t 30 vllm
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target
+EOF
+ecrire /etc/systemd/system/ia-maj-vllm.service <<'EOF'
+[Unit]
+Description=IA-Station : mise a jour de vLLM depuis GitHub
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-maj-vllm
+TimeoutStartSec=2h
+EOF
+ecrire /etc/systemd/system/ia-maj-vllm.timer <<'EOF'
+[Unit]
+Description=IA-Station : verification quotidienne des nouvelles versions de vLLM
+
+[Timer]
+OnCalendar=*-*-* 04:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+run systemctl daemon-reload
+run systemctl enable --now ia-maj-vllm.timer
+
+if [ "$DRY" = 0 ] && ! grep -q '^VLLM_MODELE="..*"' /etc/ia/vllm.conf; then
+  /usr/local/bin/ia-modele "$PROFIL" >/dev/null
+fi
+note "Modele : profil $PROFIL ($( [ "$DRY" = 1 ] && echo simulation || grep '^VLLM_MODELE=' /etc/ia/vllm.conf))"
+
+etape "Telechargement de l'image vLLM et du modele (plusieurs dizaines de Go)"
+if [ "$DRY" = 1 ]; then
+  note "[simulation] docker pull + telechargement du modele dans /opt/ia/huggingface"
+else
+  # shellcheck source=/dev/null
+  . /etc/ia/vllm.conf
+  docker pull -q "$VLLM_IMAGE" >/dev/null
+  # Le modele est telecharge maintenant, pour que le premier demarrage de vLLM soit rapide
+  ENV_HF=(); [ -f /etc/ia/vllm.env ] && ENV_HF=(--env-file /etc/ia/vllm.env)
+  docker run --rm "${ENV_HF[@]}" -v /opt/ia/huggingface:/root/.cache/huggingface \
+    --entrypoint python3 "$VLLM_IMAGE" \
+    -c "from huggingface_hub import snapshot_download; snapshot_download('$VLLM_MODELE')"
+fi
+
+# ------------------------------------------------------------------ commande « ia »
+etape "Commande ia (local vLLM + cloud Claude)"
+run python3 -m venv /opt/ia/venv
+run /opt/ia/venv/bin/pip install -q --upgrade anthropic
+run install -m 755 /opt/ia-station/ia.py /opt/ia/ia.py
+ecrire /usr/local/bin/ia 755 <<'EOF'
+#!/bin/sh
+exec /opt/ia/venv/bin/python /opt/ia/ia.py "$@"
+EOF
+ecrire /etc/ia/ia.conf <<'EOF'
+# Configuration d'IA-Station (surchargeable dans ~/.config/ia/ia.conf)
+IA_VLLM=http://127.0.0.1:8000
+IA_MODELE_LOCAL=local
+# Mode reflexion des modeles Qwen3 : non = reponses directes et rapides
+IA_REFLEXION_LOCALE=non
+IA_MODELE_CLOUD=claude-opus-5-5
+IA_EFFORT_CLOUD=medium
+# Passage automatique au cloud quand la reponse locale est mauvaise :
+#   aucun = detecteurs seuls (vide, tronquee, en boucle, esquive, autre langue)
+#   local = + le modele local note sa reponse (prive, gratuit)
+#   cloud = + Claude note la reponse (plus fiable ; envoie question et reponse au cloud)
+IA_JUGE=local
+IA_SEUIL_JUGE=3
+EOF
+CONF_UTIL="$(getent passwd "$UTIL" | cut -d: -f6)/.config/ia/ia.conf"
+if [ ! -f "$CONF_UTIL" ]; then
+  ecrire "$CONF_UTIL" 600 <<'EOF'
+# Configuration personnelle d'IA-Station
+# Pour activer le cloud, decommentez et collez votre cle (console.anthropic.com) :
+# ANTHROPIC_API_KEY=sk-ant-...
+EOF
+  run chown -R "$UTIL:" "$(dirname "$CONF_UTIL")"
+fi
+
+# ------------------------------------------------------------------ interface web
+if [ "$WEBUI" = 1 ]; then
+  etape "Interface web Open WebUI (http://localhost:3000), branchee sur vLLM"
+  run /usr/local/bin/ia-maj-systeme --webui
+fi
+
+# ------------------------------------------------------------------ optimisations
+etape "Optimisations systeme (la machine ne sert qu'a l'inference)"
+run /usr/local/bin/ia-optimiser
+
+# ------------------------------------------------------------------ console web
+etape "Console web d'administration"
+if [ ! -f /etc/ia/console.crt ]; then
+  # Certificat auto-signe (nom et adresses IP de la machine), partage par la console et l'API
+  run /usr/local/bin/ia-api certificat
+fi
+if [ "$DRY" = 1 ]; then
+  note "[simulation] definition du mot de passe de la console"
+elif ! grep -q '^IA_CONSOLE_HASH="scrypt' /etc/ia/console.conf 2>/dev/null; then
+  if [ -n "${IA_CONSOLE_HASH:-}" ]; then
+    HASH=$IA_CONSOLE_HASH
+  elif [ -t 0 ]; then
+    until HASH=$(/usr/local/bin/ia-console --definir-mot-de-passe-sortie); do :; done
+  else
+    MDP=$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')
+    HASH=$(printf '%s\n' "$MDP" | /usr/local/bin/ia-console --hacher)
+    umask 077; echo "$MDP" > /root/ia-console-mot-de-passe.txt
+    note "Mot de passe genere : voir /root/ia-console-mot-de-passe.txt (changez-le : sudo ia-console --definir-mot-de-passe)"
+  fi
+  ecrire /etc/ia/console.conf 600 <<EOF
+# Console web d'IA-Station
+IA_CONSOLE_PORT="8443"
+IA_CONSOLE_ECOUTE="0.0.0.0"
+IA_CONSOLE_TLS="oui"
+IA_CONSOLE_HASH="$HASH"
+EOF
+  rm -f /etc/ia/console.hash
+fi
+ecrire /etc/systemd/system/ia-console.service <<'EOF'
+[Unit]
+Description=IA-Station : console web d'administration
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/ia-console
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl daemon-reload
+run systemctl enable ia-console
+run systemctl restart ia-console
+
+# ------------------------------------------------------------------ API distante
+etape "API distante (HTTPS, cles creees dans la console)"
+# La page d'accueil par defaut de nginx (port 80) ne sert a rien ici
+run rm -f /etc/nginx/sites-enabled/default
+run systemctl enable nginx
+run /usr/local/bin/ia-api appliquer
+
+# ------------------------------------------------------------------ demarrage ou redemarrage
+ecrire /etc/systemd/system/ia-station-reprise.service <<'EOF'
+[Unit]
+Description=IA-Station : fin de l'installation apres installation du pilote
+After=network-online.target docker.service
+Wants=network-online.target
+ConditionPathExists=/var/lib/ia/reprise
+
+[Service]
+Type=oneshot
+ExecStart=/opt/ia-station/install.sh --reprise
+StandardOutput=append:/var/log/ia-station.log
+StandardError=append:/var/log/ia-station.log
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl daemon-reload
+
+if [ "$REDEMARRAGE" = 1 ]; then
+  run touch /var/lib/ia/reprise
+  run systemctl enable ia-station-reprise.service
+  banniere "installation en cours, redemarrage pour activer le pilote NVIDIA (suivi : sudo tail -f /var/log/ia-station.log)"
+  etape "Redemarrage necessaire pour activer le pilote NVIDIA"
+  note "L'installation se terminera toute seule au prochain demarrage (journal : /var/log/ia-station.log)."
+  if [ "$AUTO_REBOOT" = 1 ]; then run shutdown -r +1 "IA-Station : redemarrage pour activer le pilote NVIDIA"
+  else note "Redemarrez maintenant : sudo reboot"; fi
+  exit 0
+fi
+
+run rm -f /var/lib/ia/reprise
+run systemctl disable ia-station-reprise.service
+run systemctl enable vllm
+run systemctl restart vllm
+
+IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+if [ -f /root/ia-console-mot-de-passe.txt ]; then
+  banniere "prete. Mot de passe initial de la console : sudo cat /root/ia-console-mot-de-passe.txt"
+else
+  banniere "prete."
+fi
+etape "Termine"
+note "Console d'administration : https://${IP:-<adresse-de-la-machine>}:8443"
+note "vLLM charge le modele sur $TP carte(s) : comptez quelques minutes (journalctl -u vllm -f)."
+note "Ensuite :  ia \"bonjour\"     ia statut     ia bench"
+note "Tout se regle depuis la console : modele, performances, optimisations, mises a jour."
+note "Mises a jour vLLM : automatiques chaque nuit."
+[ "$WEBUI" = 1 ] && note "Interface web : http://localhost:3000"
+note "API distante : https://${IP:-<adresse>}/v1 (creez une cle dans la console, onglet API distante)"
+note "Cloud : ajoutez votre cle dans $CONF_UTIL"
+exit 0

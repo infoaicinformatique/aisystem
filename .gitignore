@@ -1,0 +1,4 @@
+# Images ISO : trop lourdes pour Git, a reconstruire avec fabriquer-iso.sh
+*.iso
+*.iso.sha256
+__pycache__/

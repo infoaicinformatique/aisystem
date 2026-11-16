@@ -1,0 +1,17 @@
+[Unit]
+Description=IA-Station : installation au premier demarrage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'IA_UTILISATEUR=$$(id -nu 1000) exec /opt/ia-station/install.sh --redemarrer-auto'
+# Desactive seulement en cas de reussite : sinon (pas d'Internet...), nouvel essai au demarrage
+# suivant. Apres l'installation du pilote, ia-station-reprise prend le relais.
+ExecStartPost=/bin/systemctl disable ia-station-premier-demarrage.service
+StandardOutput=append:/var/log/ia-station.log
+StandardError=append:/var/log/ia-station.log
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

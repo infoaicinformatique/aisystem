@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Mises a jour d'IA-Station (appele par la console web ou a la main).
+#
+#   ia-maj-systeme --verifier   liste ce qui peut etre mis a jour (ecrit /var/lib/ia/maj-disponibles.json)
+#   ia-maj-systeme --systeme    paquets Ubuntu (noyau, Docker, NVIDIA Container Toolkit, utilitaires...)
+#   ia-maj-systeme --pilote     passe a la branche la plus recente du pilote NVIDIA « open »
+#   ia-maj-systeme --vllm       derniere version stable de vLLM (testee, retour arriere si echec)
+#   ia-maj-systeme --webui      derniere version d'Open WebUI
+#   ia-maj-systeme --sdk        SDK Python d'Anthropic (commande « ia »)
+#   ia-maj-systeme --tout       tout ce qui precede, dans le bon ordre
+#
+# Le pilote et le noyau ne sont actifs qu'apres un redemarrage : dans ce cas, la mise a jour
+# de vLLM est repoussee (vLLM ne peut pas redemarrer tant que l'ancien pilote est charge).
+set -euo pipefail
+# shellcheck source=ia-commun.sh
+. "${IA_LIB:-/usr/local/lib/ia}/ia-commun.sh"
+DOSSIER=${IA_ETAT_DIR:-/var/lib/ia}
+BIN=${IA_BIN:-/usr/local/bin}
+export DEBIAN_FRONTEND=noninteractive
+mkdir -p "$DOSSIER"
+[ "$(id -u)" = 0 ] || { echo "Lancez avec sudo." >&2; exit 1; }
+
+etape() { printf '\n== %s\n' "$*"; }
+paquets_nvidia() { dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' 'nvidia-*' 'libnvidia-*' 2>/dev/null | grep '^ii' | sort; }
+pilote_installe() { dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'nvidia-driver-*' 2>/dev/null \
+  | awk '$1=="ii" && $2 ~ /^nvidia-driver-[0-9]+-open$/ {print $2}' | sort -V | tail -1; }
+pilote_dispo() { apt-cache pkgnames nvidia-driver- 2>/dev/null | grep -E '^nvidia-driver-[0-9]+-open$' | sort -V | tail -1; }
+branche() { grep -Eo '[0-9]+' <<< "${1:-0}" | head -1; }
+redemarrage_requis() { [ -f /var/run/reboot-required ]; }
+marquer_redemarrage() { touch /var/run/reboot-required; echo "IA-Station : $1" >> /var/run/reboot-required.pkgs; }
+gpu_utilisable() { nvidia-smi >/dev/null 2>&1; }   # echoue si pilote et module noyau ne correspondent plus
+
+maj_systeme() {
+  etape "Paquets Ubuntu"
+  local avant; avant=$(paquets_nvidia)
+  apt-get update -q
+  apt-get -y -q -o Dpkg::Options::=--force-confold full-upgrade
+  apt-get -y -q autoremove --purge
+  if [ "$avant" != "$(paquets_nvidia)" ]; then
+    marquer_redemarrage "pilote NVIDIA mis a jour"
+    echo "Le pilote NVIDIA a ete mis a jour : redemarrage necessaire."
+  fi
+  redemarrage_requis && echo "Redemarrage necessaire (noyau ou pilote)." || true
+}
+
+maj_pilote() {
+  etape "Pilote NVIDIA"
+  apt-get update -q
+  local actuel dispo; actuel=$(pilote_installe); dispo=$(pilote_dispo)
+  echo "Installe : ${actuel:-aucun}   Plus recent disponible : ${dispo:-aucun}"
+  if [ -n "$dispo" ] && [ "$(branche "$dispo")" -gt "$(branche "$actuel")" ]; then
+    # Modules signes pour le noyau en place (Secure Boot), sinon DKMS
+    local saveur=generic modules
+    dpkg -s linux-generic-hwe-24.04 >/dev/null 2>&1 && saveur=generic-hwe-24.04
+    modules="linux-modules-nvidia-$(branche "$dispo")-open-$saveur"
+    if apt-cache show "$modules" >/dev/null 2>&1; then apt-get install -y -q "$modules" "$dispo"
+    else apt-get install -y -q "$dispo"; fi
+    marquer_redemarrage "pilote NVIDIA $dispo"
+    echo "$dispo installe : redemarrage necessaire pour l'activer."
+  else
+    echo "Deja sur la branche la plus recente (les correctifs arrivent avec « --systeme »)."
+  fi
+}
+
+maj_vllm() {
+  etape "vLLM"
+  if ! gpu_utilisable; then
+    echo "Le nouveau pilote n'est pas encore actif : mise a jour de vLLM repoussee apres le redemarrage."
+    return 0
+  fi
+  "$BIN/ia-maj-vllm" --forcer
+}
+
+maj_webui() {
+  etape "Open WebUI"
+  # shellcheck source=/dev/null
+  [ -f /etc/ia/station.conf ] && . /etc/ia/station.conf
+  if [ "${IA_WEBUI:-oui}" != oui ]; then echo "Interface web desactivee."; return 0; fi
+  docker pull -q ghcr.io/open-webui/open-webui:main
+  docker rm -f open-webui >/dev/null 2>&1 || true
+  docker run -d --name open-webui --network host --restart always \
+    -e PORT=3000 -e ENABLE_OLLAMA_API=false \
+    -e OPENAI_API_BASE_URL=http://127.0.0.1:8000/v1 -e OPENAI_API_KEY=local \
+    -v open-webui:/app/backend/data ghcr.io/open-webui/open-webui:main >/dev/null
+  echo "Open WebUI a jour (conversations conservees)."
+}
+
+maj_sdk() {
+  etape "SDK Anthropic (commande ia)"
+  /opt/ia/venv/bin/pip install -q --upgrade anthropic
+  /opt/ia/venv/bin/pip show anthropic | grep -i '^version'
+}
+
+verifier() {
+  etape "Recherche des mises a jour"
+  apt-get update -q >/dev/null
+  local paquets nb actuel dispo vllm pilote_maj=false
+  paquets=$(apt list --upgradable 2>/dev/null | grep / | cut -d/ -f1 || true)
+  nb=$(grep -c . <<< "$paquets" || true)
+  actuel=$(pilote_installe); dispo=$(pilote_dispo)
+  [ -n "$dispo" ] && [ "$(branche "$dispo")" -gt "$(branche "$actuel")" ] && pilote_maj=true
+  vllm=$("$BIN/ia-maj-vllm" --verifier 2>&1 | tail -1 || true)
+  jq -n --arg date "$(date '+%F %H:%M')" --argjson nb "${nb:-0}" --arg paquets "$paquets" \
+     --arg pilote "${actuel:-aucun}" --arg pilote_dispo "${dispo:-aucun}" --argjson pilote_maj "$pilote_maj" \
+     --arg vllm "$vllm" --argjson redemarrage "$(redemarrage_requis && echo true || echo false)" \
+     '{date:$date, paquets:{nombre:$nb, liste:($paquets|split("\n")|map(select(length>0)))},
+       pilote:{installe:$pilote, disponible:$pilote_dispo, nouvelle_branche:$pilote_maj},
+       vllm:$vllm, redemarrage:$redemarrage}' > "$DOSSIER/maj-disponibles.json"
+  echo "Paquets Ubuntu a mettre a jour : ${nb:-0}"
+  echo "Pilote NVIDIA : ${actuel:-aucun} (plus recent : ${dispo:-aucun})"
+  echo "vLLM : $vllm"
+}
+
+case "${1:-}" in
+  --verifier) verifier ;;
+  --systeme) maj_systeme ;;
+  --pilote) maj_pilote ;;
+  --vllm) maj_vllm ;;
+  --webui) maj_webui ;;
+  --sdk) maj_sdk ;;
+  --tout)
+    maj_systeme; maj_pilote; maj_sdk; maj_webui; maj_vllm
+    verifier >/dev/null
+    etape "Termine"
+    redemarrage_requis && echo "Redemarrez la machine pour activer le nouveau noyau ou pilote." || echo "Tout est a jour."
+    ;;
+  *) sed -n '2,13p' "$0"; exit 1 ;;
+esac

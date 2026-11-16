@@ -1,0 +1,1228 @@
+#!/usr/bin/env python3
+"""Console web d'administration d'IA-Station.
+
+  ia-console                          lance la console (service systemd « ia-console »)
+  ia-console --definir-mot-de-passe   change le mot de passe
+
+Ecoute en HTTPS (port 8443 par defaut, voir /etc/ia/console.conf). Tourne en root
+pour pouvoir appliquer les reglages : elle n'execute que des actions predefinies,
+avec des valeurs verifiees, jamais de commande libre.
+"""
+import getpass
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http import cookies
+from urllib.parse import parse_qs, urlparse
+
+ETC = os.environ.get("IA_ETC", "/etc/ia")
+ETAT = os.environ.get("IA_ETAT_DIR", "/var/lib/ia")
+BIN = os.environ.get("IA_BIN", "/usr/local/bin")
+JOURNAUX = os.environ.get("IA_JOURNAL_DIR", "/var/log/ia")
+VLLM = os.environ.get("IA_VLLM", "http://127.0.0.1:8000")
+FLAG_REDEMARRAGE = os.environ.get("IA_REBOOT_FLAG", "/var/run/reboot-required")
+
+F_VLLM = f"{ETC}/vllm.conf"
+F_STATION = f"{ETC}/station.conf"
+F_IA = f"{ETC}/ia.conf"
+F_CONSOLE = f"{ETC}/console.conf"
+DUREE_SESSION = 12 * 3600
+MODELES_CLOUD = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+
+
+# ================================================================ fichiers de configuration
+
+def lire_conf(chemin):
+    valeurs = {}
+    try:
+        with open(chemin, encoding="utf-8") as f:
+            for ligne in f:
+                ligne = ligne.strip()
+                if ligne and not ligne.startswith("#") and "=" in ligne:
+                    k, v = ligne.split("=", 1)
+                    valeurs[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return valeurs
+
+
+def ecrire_conf(chemin, modifs, destination=None, mode=0o644):
+    """Met a jour des cles en conservant commentaires et ordre ; ecriture atomique."""
+    try:
+        with open(chemin, encoding="utf-8") as f:
+            lignes = f.read().splitlines()
+    except OSError:
+        lignes = []
+    restantes = dict(modifs)
+    for i, ligne in enumerate(lignes):
+        cle = ligne.split("=", 1)[0].strip() if "=" in ligne and not ligne.lstrip().startswith("#") else None
+        if cle in restantes:
+            lignes[i] = f'{cle}="{restantes.pop(cle)}"'
+    lignes += [f'{k}="{v}"' for k, v in restantes.items()]
+    destination = destination or chemin
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    tmp = f"{destination}.tmp{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lignes) + "\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, destination)
+
+
+# ================================================================ authentification
+
+def hacher(mdp, sel=None):
+    sel = sel or secrets.token_bytes(16)
+    h = hashlib.scrypt(mdp.encode(), salt=sel, n=2 ** 14, r=8, p=1, dklen=32)
+    return f"scrypt${sel.hex()}${h.hex()}"
+
+
+def mdp_valide(mdp):
+    attendu = lire_conf(F_CONSOLE).get("IA_CONSOLE_HASH", "")
+    try:
+        _, sel, _ = attendu.split("$")
+        return hmac.compare_digest(hacher(mdp, bytes.fromhex(sel)), attendu)
+    except ValueError:
+        return False
+
+
+SESSIONS = {}
+ECHECS = {}
+VERROU_AUTH = threading.Lock()
+
+
+def ouvrir_session():
+    jeton = secrets.token_urlsafe(32)
+    with VERROU_AUTH:
+        SESSIONS[jeton] = time.time() + DUREE_SESSION
+    return jeton
+
+
+def session_valide(jeton):
+    with VERROU_AUTH:
+        fin = SESSIONS.get(jeton or "")
+        if fin and fin > time.time():
+            return True
+        SESSIONS.pop(jeton or "", None)
+        return False
+
+
+def connexion_bloquee(ip):
+    with VERROU_AUTH:
+        nb, jusqua = ECHECS.get(ip, (0, 0))
+        return jusqua > time.time()
+
+
+def noter_echec(ip):
+    with VERROU_AUTH:
+        nb, _ = ECHECS.get(ip, (0, 0))
+        nb += 1
+        # 5 essais, puis blocage de 60 s (doublant a chaque nouvelle serie)
+        ECHECS[ip] = (nb, time.time() + 60 * 2 ** (nb // 5 - 1)) if nb % 5 == 0 else (nb, 0)
+
+
+# ================================================================ taches de fond (une a la fois)
+
+class Taches:
+    def __init__(self):
+        self.verrou = threading.Lock()
+        self.courante = None
+        os.makedirs(JOURNAUX, exist_ok=True)
+        self.fichier = f"{JOURNAUX}/console-tache.log"
+
+    def lancer(self, nom, cmd):
+        with self.verrou:
+            if self.courante and self.courante["code"] is None:
+                return False
+            journal = open(self.fichier, "w", encoding="utf-8")
+            journal.write(f"$ {' '.join(cmd)}\n")
+            journal.flush()
+            try:
+                proc = subprocess.Popen(cmd, stdout=journal, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            except OSError as e:
+                journal.write(f"Impossible de lancer la commande : {e}\n")
+                journal.close()
+                self.courante = {"nom": nom, "debut": time.time(), "fin": time.time(), "code": 127}
+                return True
+            self.courante = {"nom": nom, "debut": time.time(), "fin": None, "code": None}
+            threading.Thread(target=self._attendre, args=(proc, journal), daemon=True).start()
+            return True
+
+    def _attendre(self, proc, journal):
+        code = proc.wait()
+        journal.close()
+        with self.verrou:
+            self.courante.update(code=code, fin=time.time())
+
+    def etat(self, depuis=0):
+        with self.verrou:
+            c = dict(self.courante) if self.courante else None
+        if not c:
+            return {"tache": None}
+        try:
+            with open(self.fichier, encoding="utf-8", errors="replace") as f:
+                texte = f.read()
+        except OSError:
+            texte = ""
+        return {"tache": c, "texte": texte[depuis:], "taille": len(texte)}
+
+
+TACHES = Taches()
+
+
+def commande(nom, *args):
+    return [f"{BIN}/{nom}", *args]
+
+
+ACTIONS = {
+    "verifier_maj": ("Recherche des mises à jour", commande("ia-maj-systeme", "--verifier")),
+    "maj_tout": ("Mise à jour complète", commande("ia-maj-systeme", "--tout")),
+    "maj_systeme": ("Mise à jour des paquets Ubuntu", commande("ia-maj-systeme", "--systeme")),
+    "maj_pilote": ("Mise à jour du pilote NVIDIA", commande("ia-maj-systeme", "--pilote")),
+    "maj_vllm": ("Mise à jour de vLLM", commande("ia-maj-systeme", "--vllm")),
+    "maj_webui": ("Mise à jour d'Open WebUI", commande("ia-maj-systeme", "--webui")),
+    "maj_sdk": ("Mise à jour du SDK Anthropic", commande("ia-maj-systeme", "--sdk")),
+    "vllm_retour": ("Retour à la version précédente de vLLM", commande("ia-maj-vllm", "--retour")),
+    "optimiser": ("Application des optimisations", commande("ia-optimiser")),
+    "redemarrer_vllm": ("Redémarrage de vLLM", ["systemctl", "restart", "vllm"]),
+    "bench": ("Mesure des performances", commande("ia", "bench")),
+}
+
+
+# ================================================================ lecture de l'etat
+
+def executer(cmd, timeout=10):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def nombre(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def etat_gpus():
+    champs = ["index", "name", "memory.used", "memory.total", "utilization.gpu", "temperature.gpu",
+              "power.draw", "power.limit", "power.min_limit", "power.max_limit", "power.default_limit",
+              "driver_version", "pcie.link.gen.max", "pcie.link.width.current", "pcie.link.width.max"]
+    sortie = executer(["nvidia-smi", f"--query-gpu={','.join(champs)}", "--format=csv,noheader,nounits"])
+    gpus = []
+    for ligne in sortie.strip().splitlines():
+        v = [x.strip() for x in ligne.split(",")]
+        if len(v) != len(champs):
+            continue
+        d = dict(zip(champs, v))
+        gpus.append({
+            "index": d["index"], "nom": d["name"], "pilote": d["driver_version"],
+            "memoire": nombre(d["memory.used"]), "memoire_totale": nombre(d["memory.total"]),
+            "utilisation": nombre(d["utilization.gpu"]), "temperature": nombre(d["temperature.gpu"]),
+            "puissance": nombre(d["power.draw"]), "limite": nombre(d["power.limit"]),
+            "limite_min": nombre(d["power.min_limit"]), "limite_max": nombre(d["power.max_limit"]),
+            "limite_usine": nombre(d["power.default_limit"]),
+            "pcie_gen": d["pcie.link.gen.max"], "pcie_largeur": nombre(d["pcie.link.width.current"]),
+            "pcie_largeur_max": nombre(d["pcie.link.width.max"]),
+        })
+    return gpus
+
+
+def http_local(chemin, timeout=3):
+    try:
+        with urllib.request.urlopen(VLLM + chemin, timeout=timeout) as r:
+            return r.read().decode()
+    except (urllib.error.URLError, OSError):
+        return None
+
+
+def etat_vllm():
+    actif = executer(["systemctl", "is-active", "vllm"]).strip() or "inconnu"
+    pret = http_local("/health") is not None
+    e = {"service": actif, "pret": pret}
+    if not pret:
+        return e
+    try:
+        e["version"] = json.loads(http_local("/version") or "{}").get("version")
+        m = json.loads(http_local("/v1/models") or "{}")["data"][0]
+        e["modele"] = m.get("root") or m.get("id")
+        e["contexte"] = m.get("max_model_len")
+    except (ValueError, KeyError, IndexError):
+        pass
+    valeurs = {}
+    for ligne in (http_local("/metrics") or "").splitlines():
+        if ligne.startswith("#") or " " not in ligne:
+            continue
+        nom, val = ligne.rsplit(" ", 1)
+        nom = nom.split("{")[0]
+        if nombre(val) is not None:
+            valeurs[nom] = valeurs.get(nom, 0) + nombre(val)
+    e["en_cours"] = valeurs.get("vllm:num_requests_running")
+    e["en_attente"] = valeurs.get("vllm:num_requests_waiting")
+    e["cache_kv"] = valeurs.get("vllm:kv_cache_usage_perc", valeurs.get("vllm:gpu_cache_usage_perc"))
+    return e
+
+
+def etat_systeme():
+    meminfo = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for l in f:
+                k, v = l.split(":")
+                meminfo[k] = int(v.split()[0])
+        with open("/proc/uptime") as f:
+            uptime = float(f.read().split()[0])
+        with open("/proc/cmdline") as f:
+            cmdline = f.read()
+    except OSError:
+        uptime, cmdline = 0, ""
+    chemin_disque = "/opt/ia" if os.path.isdir("/opt/ia") else "/"
+    disque = shutil.disk_usage(chemin_disque)
+    raisons = []
+    if os.path.exists(FLAG_REDEMARRAGE):
+        try:
+            with open(FLAG_REDEMARRAGE + ".pkgs") as f:
+                raisons = sorted({l.strip() for l in f if l.strip()})
+        except OSError:
+            pass
+    return {
+        "hote": os.uname().nodename, "noyau": os.uname().release, "uptime": uptime,
+        "ram_totale": meminfo.get("MemTotal", 0) * 1024, "ram_dispo": meminfo.get("MemAvailable", 0) * 1024,
+        "swap": meminfo.get("SwapTotal", 0) * 1024,
+        "disque_libre": disque.free, "disque_total": disque.total,
+        "noyau_optimise": "pcie_aspm=off" in cmdline,
+        "mitigations": "desactivees" if "mitigations=off" in cmdline else "actives",
+        "tuned": (executer(["tuned-adm", "active"]).split(":", 1)[-1].strip() or "inactif"),
+        "redemarrage": os.path.exists(FLAG_REDEMARRAGE), "raisons": raisons,
+    }
+
+
+def etat_maj():
+    e = {}
+    try:
+        with open(f"{ETAT}/maj-vllm.etat", encoding="utf-8") as f:
+            e["vllm"] = f.read().strip()
+    except OSError:
+        pass
+    try:
+        with open(f"{ETAT}/maj-disponibles.json", encoding="utf-8") as f:
+            e["disponibles"] = json.load(f)
+    except (OSError, ValueError):
+        pass
+    return e
+
+
+def profils():
+    liste = []
+    for ligne in executer(commande("ia-modele", "--liste-brute")).splitlines():
+        p = ligne.split("|")
+        if len(p) == 6:
+            liste.append({"nom": p[0], "modele": p[1], "contexte": p[2], "kv": p[3], "options": p[4], "description": p[5]})
+    return liste
+
+
+def utilisateur():
+    return lire_conf(F_STATION).get("IA_UTILISATEUR", "root")
+
+
+def fichier_conf_utilisateur():
+    try:
+        maison = pwd.getpwnam(utilisateur()).pw_dir
+    except KeyError:
+        maison = "/root"
+    return f"{maison}/.config/ia/ia.conf"
+
+
+def cles_api():
+    """Cles de l'API distante, sans jamais renvoyer la cle complete."""
+    liste = []
+    try:
+        with open(f"{ETC}/api-cles.tsv", encoding="utf-8") as f:
+            for ligne in f:
+                p = ligne.rstrip("\n").split("\t")
+                if len(p) >= 3 and p[0]:
+                    liste.append({"nom": p[0], "debut": p[1][:12] + "...", "date": p[2]})
+    except OSError:
+        pass
+    return liste
+
+
+def ia_api(*args, timeout=60):
+    """Lance ia-api ; renvoie (code, sortie standard, erreurs)."""
+    try:
+        r = subprocess.run(commande("ia-api", *args), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def configuration():
+    cle = lire_conf(fichier_conf_utilisateur()).get("ANTHROPIC_API_KEY", "")
+    return {
+        "vllm": lire_conf(F_VLLM), "station": lire_conf(F_STATION), "ia": lire_conf(F_IA),
+        "profils": profils(), "modeles_cloud": MODELES_CLOUD,
+        "cloud": {"cle": ("..." + cle[-4:]) if cle else None},
+        "api": {"cles": cles_api()},
+    }
+
+
+# ================================================================ validation
+
+class Invalide(Exception):
+    pass
+
+
+def choix(v, options, nom):
+    if v not in options:
+        raise Invalide(f"{nom} : valeur non autorisée")
+    return v
+
+
+def entier(v, mini, maxi, nom, vide_ok=False):
+    if vide_ok and (v is None or str(v).strip() == ""):
+        return ""
+    try:
+        n = int(str(v).strip())
+    except ValueError:
+        raise Invalide(f"{nom} : nombre entier attendu")
+    if not mini <= n <= maxi:
+        raise Invalide(f"{nom} : entre {mini} et {maxi}")
+    return str(n)
+
+
+def decimal(v, mini, maxi, nom):
+    try:
+        x = float(str(v).strip())
+    except ValueError:
+        raise Invalide(f"{nom} : nombre attendu")
+    if not mini <= x <= maxi:
+        raise Invalide(f"{nom} : entre {mini} et {maxi}")
+    return f"{x:.2f}"
+
+
+def motif(v, regex, nom):
+    v = str(v or "").strip()
+    if not re.fullmatch(regex, v):
+        raise Invalide(f"{nom} : format invalide")
+    return v
+
+
+OUI_NON = ("oui", "non")
+PROFILS_TUNED = ("accelerator-performance", "throughput-performance", "latency-performance", "aucun")
+
+
+def valider_vllm(d):
+    return {
+        "VLLM_MODELE": motif(d.get("modele"), r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", "Modèle"),
+        "VLLM_MAX_LEN": entier(d.get("contexte"), 1024, 1048576, "Contexte"),
+        "VLLM_KV_DTYPE": choix(d.get("kv"), ("auto", "fp8"), "Cache KV"),
+        # Options vLLM supplementaires : pas de guillemets, $, ;, *, etc.
+        "VLLM_ARGS_SUP": motif(d.get("options", ""), r"[A-Za-z0-9 ._=:/,-]{0,300}", "Options avancées"),
+        "VLLM_GPU_MEM": decimal(d.get("gpu_mem"), 0.5, 0.97, "Mémoire GPU"),
+        "VLLM_MAX_SEQS": entier(d.get("max_seqs"), 1, 2048, "Requêtes simultanées", vide_ok=True),
+        "VLLM_MAX_BATCH_TOKENS": entier(d.get("max_batch"), 256, 262144, "Tokens par lot", vide_ok=True),
+        "VLLM_SPECULATIF": choix(d.get("speculatif"), OUI_NON, "Décodage spéculatif"),
+    }
+
+
+def valider_maj(d):
+    return {
+        "VLLM_MAJ_AUTO": choix(d.get("maj_auto"), OUI_NON, "Mise à jour automatique"),
+        "VLLM_MAJ_DELAI_JOURS": entier(d.get("maj_delai"), 0, 60, "Délai"),
+    }
+
+
+def valider_station(d):
+    gpus = etat_gpus()
+    limite = str(d.get("limite_w", "")).strip()
+    if limite:
+        mini = int(max((g["limite_min"] or 100) for g in gpus)) if gpus else 100
+        maxi = int(min((g["limite_max"] or 1000) for g in gpus)) if gpus else 1000
+        limite = entier(limite, mini, maxi, "Limite de puissance")
+    return {
+        "IA_LIMITE_W": limite,
+        "IA_NOYAU_OPTI": choix(d.get("noyau_opti"), OUI_NON, "Options du noyau"),
+        "IA_SWAP": choix(d.get("swap"), OUI_NON, "Swap"),
+        "IA_ALLEGER": choix(d.get("alleger"), OUI_NON, "Services inutiles"),
+        "IA_TUNED_PROFIL": choix(d.get("tuned"), PROFILS_TUNED, "Profil tuned"),
+        "IA_MITIGATIONS": choix(d.get("mitigations"), OUI_NON, "Protections du processeur"),
+    }
+
+
+def valider_api(d):
+    return {
+        "IA_API": choix(d.get("active"), OUI_NON, "API distante"),
+        "IA_API_PORT": entier(d.get("port"), 1, 65535, "Port HTTPS"),
+        "IA_API_HTTP": choix(d.get("http"), OUI_NON, "HTTP non chiffre"),
+    }
+
+
+def valider_routage(d):
+    juge_modele = str(d.get("modele_juge", "")).strip()
+    if juge_modele:
+        choix(juge_modele, MODELES_CLOUD, "Modèle du juge")
+    return {
+        "IA_JUGE": choix(d.get("juge"), ("aucun", "local", "cloud"), "Juge"),
+        "IA_SEUIL_JUGE": entier(d.get("seuil"), 1, 5, "Seuil"),
+        "IA_REFLEXION_LOCALE": choix(d.get("reflexion"), OUI_NON, "Réflexion"),
+        "IA_MODELE_CLOUD": choix(d.get("modele_cloud"), MODELES_CLOUD, "Modèle cloud"),
+        "IA_EFFORT_CLOUD": choix(d.get("effort"), ("low", "medium", "high", "xhigh", "max"), "Effort"),
+        "IA_MODELE_JUGE": juge_modele,
+    }
+
+
+# ================================================================ serveur HTTP
+
+class Console(http.server.BaseHTTPRequestHandler):
+    server_version = "IA-Station"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        if "/api/connexion" in self.path or self.command == "POST":
+            sys.stderr.write(f"{self.client_address[0]} {self.command} {self.path}\n")
+
+    # ---- reponses
+    def envoyer(self, code, corps, type_="application/json; charset=utf-8", entetes=()):
+        b = corps if isinstance(corps, bytes) else corps.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", type_)
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+        for k, v in entetes:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(b)
+
+    def json(self, obj, code=200, entetes=()):
+        self.envoyer(code, json.dumps(obj, ensure_ascii=False), entetes=entetes)
+
+    def jeton(self):
+        c = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+        return c["ia_session"].value if "ia_session" in c else None
+
+    def corps(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 65536:
+            raise Invalide("requete trop grande")
+        try:
+            return json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            raise Invalide("JSON invalide")
+
+    # ---- routes
+    def do_GET(self):
+        url = urlparse(self.path)
+        statiques = {"/": (PAGE, "text/html; charset=utf-8"), "/app.css": (CSS, "text/css; charset=utf-8"),
+                     "/app.js": (JS, "application/javascript; charset=utf-8")}
+        if url.path in statiques:
+            return self.envoyer(200, *statiques[url.path])
+        if not url.path.startswith("/api/"):
+            return self.envoyer(404, "introuvable", "text/plain")
+        if not session_valide(self.jeton()):
+            return self.json({"erreur": "non connecte"}, 401)
+        q = parse_qs(url.query)
+        if url.path == "/api/etat":
+            return self.json({"gpus": etat_gpus(), "vllm": etat_vllm(), "systeme": etat_systeme(),
+                              "maj": etat_maj(), **TACHES.etat(10 ** 9)})
+        if url.path == "/api/config":
+            return self.json(configuration())
+        if url.path == "/api/tache":
+            return self.json(TACHES.etat(int((q.get("depuis") or ["0"])[0] or 0)))
+        if url.path == "/api/certificat":
+            try:
+                with open(f"{ETC}/console.crt", "rb") as f:
+                    return self.envoyer(200, f.read(), "application/x-x509-ca-cert",
+                                        entetes=[("Content-Disposition", 'attachment; filename="ia-station.crt"')])
+            except OSError:
+                return self.json({"erreur": "certificat introuvable"}, 404)
+        if url.path == "/api/journal":
+            source = (q.get("source") or ["vllm"])[0]
+            cmds = {
+                "vllm": ["journalctl", "-u", "vllm", "-n", "300", "--no-pager", "-o", "short-iso"],
+                "maj": ["journalctl", "-u", "ia-maj-vllm", "-n", "200", "--no-pager", "-o", "short-iso"],
+                "console": ["journalctl", "-u", "ia-console", "-n", "200", "--no-pager", "-o", "short-iso"],
+                "api": ["tail", "-n", "300", "/var/log/nginx/ia-api.log"],
+                "installation": ["tail", "-n", "300", "/var/log/ia-station.log"],
+            }
+            if source not in cmds:
+                return self.json({"erreur": "source inconnue"}, 400)
+            return self.json({"texte": executer(cmds[source]) or "(journal vide ou indisponible)"})
+        self.json({"erreur": "introuvable"}, 404)
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        # Protection CSRF : en-tete personnalise (impossible a ajouter depuis un autre site)
+        # en plus du cookie SameSite=Strict.
+        if self.headers.get("X-IA-Console") != "1":
+            return self.json({"erreur": "requete refusee"}, 403)
+        ip = self.client_address[0]
+        try:
+            d = self.corps()
+            if url.path == "/api/connexion":
+                if connexion_bloquee(ip):
+                    return self.json({"erreur": "Trop d'essais. Patientez une minute."}, 429)
+                if not mdp_valide(str(d.get("mdp", ""))):
+                    noter_echec(ip)
+                    time.sleep(1)
+                    return self.json({"erreur": "Mot de passe incorrect."}, 401)
+                ECHECS.pop(ip, None)
+                secure = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
+                return self.json({"ok": True}, entetes=[("Set-Cookie",
+                    f"ia_session={ouvrir_session()}; HttpOnly; SameSite=Strict; Path=/; Max-Age={DUREE_SESSION}{secure}")])
+            if not session_valide(self.jeton()):
+                return self.json({"erreur": "non connecte"}, 401)
+            if url.path == "/api/deconnexion":
+                with VERROU_AUTH:
+                    SESSIONS.pop(self.jeton(), None)
+                return self.json({"ok": True}, entetes=[("Set-Cookie", "ia_session=; Max-Age=0; Path=/")])
+            if url.path == "/api/action":
+                return self.action(str(d.get("nom", "")))
+            if url.path == "/api/config/vllm":
+                modifs = valider_vllm(d)
+                actuelle = lire_conf(F_VLLM)
+                if all(actuelle.get(k, "") == v for k, v in modifs.items()):
+                    return self.json({"message": "Aucun changement."})
+                proposee = f"{F_VLLM}.proposee"
+                ecrire_conf(F_VLLM, modifs, destination=proposee)
+                return self.tache("appliquer_vllm", "Application de la configuration vLLM",
+                                  commande("ia-appliquer-vllm", proposee))
+            if url.path == "/api/config/maj":
+                ecrire_conf(F_VLLM, valider_maj(d))
+                return self.json({"message": "Réglages de mise à jour enregistrés."})
+            if url.path == "/api/config/station":
+                ecrire_conf(F_STATION, valider_station(d))
+                return self.tache("optimiser", ACTIONS["optimiser"][0], ACTIONS["optimiser"][1])
+            if url.path == "/api/config/api":
+                ecrire_conf(F_STATION, valider_api(d))
+                code, _, erreurs = ia_api("appliquer")
+                if code:
+                    return self.json({"erreur": f"Echec de la configuration : {erreurs[-300:]}"}, 500)
+                return self.json({"message": "Réglages de l'API distante appliqués."})
+            if url.path == "/api/api/cle-creer":
+                nom = motif(d.get("nom"), r"[A-Za-z0-9_-]{1,32}", "Nom de la cle")
+                code, sortie, erreurs = ia_api("cle-creer", nom)
+                cles = [l for l in sortie.splitlines() if re.fullmatch(r"sk-ia-[A-Za-z0-9]{20,}", l)]
+                if code or not cles:
+                    return self.json({"erreur": erreurs[-300:] or "echec de la creation"}, 400)
+                return self.json({"message": f"Clé « {nom} » créée.", "cle": cles[-1]})
+            if url.path == "/api/api/cle-supprimer":
+                nom = motif(d.get("nom"), r"[A-Za-z0-9_-]{1,32}", "Nom de la cle")
+                code, _, erreurs = ia_api("cle-supprimer", nom)
+                if code:
+                    return self.json({"erreur": erreurs[-300:] or "echec"}, 400)
+                return self.json({"message": f"Clé « {nom} » révoquée : elle ne fonctionne plus."})
+            if url.path == "/api/api/certificat":
+                # Regenere le certificat puis redemarre la console (detache de cette requete)
+                subprocess.Popen(commande("ia-api", "certificat"), start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return self.json({"message": "Nouveau certificat en cours. La console redémarre : rechargez la page dans 10 secondes."})
+            if url.path == "/api/config/routage":
+                ecrire_conf(F_IA, valider_routage(d))
+                return self.json({"message": "Routage enregistré (pris en compte à la prochaine question)."})
+            if url.path == "/api/config/cloud":
+                cle = str(d.get("cle", "")).strip()
+                if cle:
+                    motif(cle, r"sk-ant-[A-Za-z0-9_-]{20,300}", "Clé API")
+                fichier = fichier_conf_utilisateur()
+                if cle:
+                    ecrire_conf(fichier, {"ANTHROPIC_API_KEY": cle}, mode=0o600)
+                else:
+                    lignes = []
+                    if os.path.exists(fichier):
+                        with open(fichier) as f:
+                            lignes = [l for l in f if not l.startswith("ANTHROPIC_API_KEY=")]
+                    with open(fichier, "w") as f:
+                        f.writelines(lignes)
+                try:
+                    u = pwd.getpwnam(utilisateur())
+                    os.chown(fichier, u.pw_uid, u.pw_gid)
+                    os.chown(os.path.dirname(fichier), u.pw_uid, u.pw_gid)
+                except (KeyError, PermissionError, FileNotFoundError):
+                    pass
+                return self.json({"message": "Clé enregistrée." if cle else "Clé supprimée."})
+        except Invalide as e:
+            return self.json({"erreur": str(e)}, 400)
+        self.json({"erreur": "introuvable"}, 404)
+
+    def tache(self, nom, titre, cmd):
+        if not TACHES.lancer(titre, cmd):
+            return self.json({"erreur": "Une autre opération est en cours. Attendez sa fin."}, 409)
+        return self.json({"message": f"{titre} : lancé.", "tache": nom})
+
+    def action(self, nom):
+        if nom == "redemarrer_machine":
+            threading.Timer(2, lambda: subprocess.Popen(["systemctl", "reboot"])).start()
+            return self.json({"message": "La machine redémarre. Reconnectez-vous dans 2 à 3 minutes."})
+        if nom not in ACTIONS:
+            return self.json({"erreur": "action inconnue"}, 400)
+        titre, cmd = ACTIONS[nom]
+        return self.tache(nom, titre, cmd)
+
+
+# ================================================================ interface (HTML / CSS / JS)
+
+PAGE = """<!doctype html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IA-Station</title><link rel="stylesheet" href="/app.css"></head>
+<body>
+<div id="connexion" class="ecran-connexion" hidden>
+  <form id="f-connexion" class="carte connexion">
+    <h1>IA-Station</h1><p class="discret">Console d'administration</p>
+    <label>Mot de passe<input type="password" name="mdp" autocomplete="current-password" autofocus required></label>
+    <button class="principal">Se connecter</button><p class="erreur" id="err-connexion"></p>
+  </form>
+</div>
+<div id="app" hidden>
+  <header>
+    <div class="marque"><span class="logo">&#9670;</span> IA-Station <span class="discret" id="hote"></span></div>
+    <nav id="onglets">
+      <button data-onglet="tableau" class="actif">Tableau de bord</button>
+      <button data-onglet="modele">Modèle &amp; inférence</button>
+      <button data-onglet="optim">Optimisation</button>
+      <button data-onglet="maj">Mises à jour</button>
+      <button data-onglet="routage">Routage &amp; cloud</button>
+      <button data-onglet="api">API distante</button>
+      <button data-onglet="journaux">Journaux</button>
+    </nav>
+    <button id="deconnexion" class="lien">Déconnexion</button>
+  </header>
+  <div id="bandeau" class="bandeau" hidden>
+    <span id="bandeau-texte"></span>
+    <button class="danger petit" data-action="redemarrer_machine" data-confirmer="Redémarrer la machine maintenant ? L'inférence sera interrompue 2 à 3 minutes.">Redémarrer la machine</button>
+  </div>
+  <main>
+    <section id="tableau" class="onglet">
+      <div class="grille" id="cartes-gpu"></div>
+      <div class="grille">
+        <div class="carte"><h2>Moteur vLLM</h2><dl id="vllm"></dl>
+          <div class="boutons">
+            <button data-action="redemarrer_vllm">Redémarrer vLLM</button>
+            <button data-action="bench">Mesurer les performances</button>
+          </div></div>
+        <div class="carte"><h2>Système</h2><dl id="systeme"></dl></div>
+        <div class="carte"><h2>Mises à jour</h2><dl id="resume-maj"></dl>
+          <div class="boutons"><button data-onglet-lien="maj">Gérer les mises à jour</button></div></div>
+      </div>
+    </section>
+
+    <section id="modele" class="onglet" hidden>
+      <form id="f-vllm" class="carte">
+        <h2>Modèle</h2>
+        <div id="profils" class="profils"></div>
+        <div class="champs">
+          <label>Dépôt Hugging Face<input name="modele" required placeholder="Organisation/Modele"></label>
+          <label>Contexte maximal (tokens)<input name="contexte" type="number" min="1024" step="1024" required></label>
+          <label>Options vLLM avancées<input name="options" placeholder="ex. --reasoning-parser qwen3"></label>
+        </div>
+        <h2>Performances</h2>
+        <div class="champs">
+          <label>Cache KV
+            <select name="kv"><option value="auto">Précision d'origine (qualité max)</option>
+            <option value="fp8">FP8 : 2× plus de contexte et de requêtes simultanées</option></select></label>
+          <label>Mémoire GPU réservée à vLLM<input name="gpu_mem" type="number" min="0.5" max="0.97" step="0.01" required>
+            <small>0,92 recommandé. Plus haut : plus de cache, mais risque de manque de mémoire.</small></label>
+          <label>Requêtes simultanées max<input name="max_seqs" type="number" min="1" placeholder="auto (256)">
+            <small>Baisser améliore la latence de chaque requête, monter augmente le débit total.</small></label>
+          <label>Tokens par lot<input name="max_batch" type="number" min="256" placeholder="auto">
+            <small>8192 à 16384 : lecture des longs textes plus rapide.</small></label>
+          <label class="case"><input type="checkbox" name="speculatif"> Décodage spéculatif n-gram
+            <small>Plus rapide pour resumer, corriger ou citer un texte fourni. Résultat identique.</small></label>
+        </div>
+        <p class="note">Appliquer redémarre vLLM (quelques minutes). Si le modèle ne démarre pas, l'ancienne configuration est rétablie automatiquement.</p>
+        <button class="principal">Appliquer</button>
+      </form>
+    </section>
+
+    <section id="optim" class="onglet" hidden>
+      <form id="f-station" class="carte">
+        <h2>Cartes graphiques</h2>
+        <label>Limite de consommation par carte (watts)<input name="limite_w" type="number" placeholder="valeur d'usine">
+          <small id="aide-limite"></small></label>
+        <h2>Système</h2>
+        <label class="case"><input type="checkbox" name="noyau_opti"> Options du noyau pour l'inférence
+          <small>pcie_aspm=off (bus PCIe jamais en veille), iommu=pt (transferts plus rapides entre les cartes), nmi_watchdog=0 (moins d'interruptions). Redémarrage nécessaire.</small></label>
+        <label class="case"><input type="checkbox" name="swap_off"> Désactiver le swap
+          <small>Évite les pauses dues à la pagination. Gardez au moins 64 Go de RAM.</small></label>
+        <label>Profil d'optimisation (tuned)
+          <select name="tuned">
+            <option value="accelerator-performance">Accélérateurs GPU : performance maximale, latence réduite (recommandé)</option>
+            <option value="throughput-performance">Débit maximal</option>
+            <option value="latency-performance">Latence minimale</option>
+            <option value="aucun">Aucun</option></select>
+          <small>Processeur à fréquence maximale, états de veille profonds interdits, réglages mémoire et disque.</small></label>
+        <label class="case"><input type="checkbox" name="mitigations_off"> Désactiver les protections Spectre/Meltdown
+          <small>mitigations=off : quelques % de performance processeur en plus. À réserver à une machine dédiée sur un réseau de confiance. Redémarrage nécessaire.</small></label>
+        <label class="case"><input type="checkbox" name="alleger"> Arrêter les services inutiles
+          <small>snapd, ModemManager, multipathd, apport, cloud-init après installation…</small></label>
+        <h2>Toujours appliqués</h2>
+        <ul class="liste">
+          <li>Processeur en mode performance (gouverneur et préférence énergétique)</li>
+          <li>GPU en mode persistant (pas de rechargement du pilote entre deux requêtes)</li>
+          <li>Swappiness minimale, pas de rééquilibrage NUMA</li>
+          <li>Réseau réglé pour beaucoup de clients en streaming (BBR, files d'attente élargies)</li>
+          <li>Démarrage rapide : menu de démarrage d'1 s, pas d'attente d'une interface réseau débranchée</li>
+          <li>vLLM : mémoire verrouillable illimitée, caches de compilation conservés entre les redémarrages</li>
+          <li>Le pilote NVIDIA et Docker ne sont jamais mis à jour automatiquement en cours d'utilisation</li>
+          <li>Journaux Docker et système limités en taille</li>
+        </ul>
+        <button class="principal">Appliquer</button>
+      </form>
+    </section>
+
+    <section id="maj" class="onglet" hidden>
+      <div class="carte">
+        <h2>État</h2><dl id="detail-maj"></dl>
+        <div class="boutons">
+          <button data-action="verifier_maj">Rechercher les mises à jour</button>
+          <button class="principal" data-action="maj_tout" data-confirmer="Tout mettre à jour ? vLLM sera indisponible quelques minutes ; un redémarrage peut être nécessaire ensuite.">Tout mettre à jour</button>
+        </div>
+      </div>
+      <div class="grille">
+        <div class="carte"><h3>Système Ubuntu</h3><p class="discret">Noyau, Docker, NVIDIA Container Toolkit, utilitaires.</p>
+          <button data-action="maj_systeme">Mettre à jour</button></div>
+        <div class="carte"><h3>Pilote NVIDIA</h3><p class="discret">Passage à la branche « open » la plus récente. Redémarrage nécessaire.</p>
+          <button data-action="maj_pilote" data-confirmer="Installer la dernière branche du pilote NVIDIA ? Il faudra redémarrer.">Mettre à jour</button></div>
+        <div class="carte"><h3>vLLM</h3><p class="discret">Dernière version stable, testée avec votre modèle, retour arrière automatique en cas d'échec.</p>
+          <button data-action="maj_vllm">Mettre à jour</button>
+          <button data-action="vllm_retour" data-confirmer="Revenir à la version précédente de vLLM ?">Version précédente</button></div>
+        <div class="carte"><h3>Open WebUI</h3><p class="discret">Interface de discussion. Les conversations sont conservées.</p>
+          <button data-action="maj_webui">Mettre à jour</button></div>
+        <div class="carte"><h3>SDK Anthropic</h3><p class="discret">Utilise par la commande « ia » pour le cloud.</p>
+          <button data-action="maj_sdk">Mettre à jour</button></div>
+      </div>
+      <form id="f-maj" class="carte">
+        <h2>Mise à jour automatique de vLLM</h2>
+        <label class="case"><input type="checkbox" name="maj_auto"> Installer chaque nuit les nouvelles versions publiées sur github.com/vllm-project/vllm</label>
+        <label>Jours de recul après la sortie d'une version<input name="maj_delai" type="number" min="0" max="60"></label>
+        <button class="principal">Enregistrer</button>
+      </form>
+    </section>
+
+    <section id="routage" class="onglet" hidden>
+      <form id="f-routage" class="carte">
+        <h2>Qualité des réponses locales</h2>
+        <label class="case"><input type="checkbox" name="reflexion"> Mode réflexion (Qwen3)
+          <small>Le modèle raisonne avant de répondre : meilleure qualité sur les questions difficiles, réponses plus lentes.</small></label>
+        <label>Juge des réponses locales
+          <select name="juge"><option value="aucun">Aucun (détecteurs seulement)</option>
+          <option value="local">Local (privé, gratuit)</option><option value="cloud">Claude (plus fiable, payant)</option></select></label>
+        <label>Note minimale pour garder la réponse locale (sur 5)<input name="seuil" type="number" min="1" max="5"></label>
+        <h2>Cloud (Claude)</h2>
+        <label>Modèle<select name="modele_cloud" id="modele-cloud"></select></label>
+        <label>Effort<select name="effort"><option value="low">Faible</option><option value="medium">Moyen</option>
+          <option value="high">Élevé</option><option value="xhigh">Très élevé</option><option value="max">Maximal</option></select></label>
+        <label>Modèle du juge cloud<select name="modele_juge" id="modele-juge"></select></label>
+        <button class="principal">Enregistrer</button>
+      </form>
+      <form id="f-cloud" class="carte">
+        <h2>Clé API Anthropic</h2>
+        <p class="discret" id="etat-cle"></p>
+        <label>Nouvelle clé<input name="cle" type="password" autocomplete="off" placeholder="sk-ant-..."></label>
+        <div class="boutons"><button class="principal">Enregistrer</button>
+          <button type="button" id="suppr-cle" class="danger">Supprimer la clé</button></div>
+      </form>
+    </section>
+
+    <section id="api" class="onglet" hidden>
+      <form id="f-api" class="carte">
+        <h2>Accès à l'API depuis d'autres machines</h2>
+        <p class="discret">API compatible OpenAI (chat, complétions, embeddings…), protégée par HTTPS et par clé. vLLM lui-même reste fermé au réseau.</p>
+        <label class="case"><input type="checkbox" name="active"> Activer l'API distante
+          <small>Sans clé créée, toutes les requêtes sont refusées.</small></label>
+        <label>Port HTTPS<input name="port" type="number" min="1" max="65535"></label>
+        <label class="case"><input type="checkbox" name="http"> Accepter aussi le HTTP non chiffré (port 8080)
+          <small>Pour les outils qui refusent les certificats auto-signés. Les clés circulent alors en clair : réseau de confiance uniquement.</small></label>
+        <button class="principal">Appliquer</button>
+      </form>
+      <div class="carte">
+        <h2>Clés API</h2>
+        <div id="liste-cles"></div>
+        <form id="f-cle" class="barre">
+          <input name="nom" placeholder="nom de la clé (ex. portable, n8n)" pattern="[A-Za-z0-9_-]{1,32}" required>
+          <button class="principal">Créer une clé</button>
+        </form>
+        <div id="nouvelle-cle" class="note" hidden>
+          <strong>Copiez cette clé maintenant : elle ne sera plus jamais affichée.</strong>
+          <pre id="texte-nouvelle-cle" class="journal"></pre>
+        </div>
+      </div>
+      <div class="carte">
+        <h2>Utilisation</h2>
+        <p class="discret">Adresse de l'API : <code id="url-api"></code> · modèle : <code>local</code></p>
+        <div class="boutons">
+          <a class="bouton" href="/api/certificat" download>Télécharger le certificat (ia-station.crt)</a>
+          <button type="button" id="regen-cert">Régénérer le certificat</button>
+        </div>
+        <small>Le certificat est auto-signé : donnez le fichier ia-station.crt à vos clients pour qu'ils l'acceptent. Régénérez-le si l'adresse IP de la machine change.</small>
+        <h3>curl</h3><pre id="exemple-curl" class="journal"></pre>
+        <h3>Python (SDK OpenAI)</h3><pre id="exemple-python" class="journal"></pre>
+      </div>
+    </section>
+
+    <section id="journaux" class="onglet" hidden>
+      <div class="carte">
+        <div class="barre"><select id="source-journal">
+          <option value="vllm">vLLM</option><option value="maj">Mises à jour automatiques de vLLM</option>
+          <option value="installation">Installation</option><option value="console">Console</option>
+          <option value="api">API distante (accès par clé)</option></select>
+          <button id="rafraichir-journal">Rafraîchir</button></div>
+        <pre id="texte-journal" class="journal"></pre>
+      </div>
+    </section>
+  </main>
+  <aside id="panneau-tache" class="panneau" hidden>
+    <div class="barre"><strong id="titre-tache"></strong><span id="statut-tache" class="pastille"></span>
+      <button id="fermer-tache" class="lien">Fermer</button></div>
+    <pre id="sortie-tache" class="journal"></pre>
+  </aside>
+  <div id="message" class="message" hidden></div>
+</div>
+<script src="/app.js"></script>
+</body></html>
+"""
+
+CSS = """
+[hidden]{display:none!important}
+:root{--fond:#f4f5f7;--carte:#fff;--texte:#1d2330;--discret:#667085;--bord:#e2e5ea;--accent:#2f6fde;
+--accent-texte:#fff;--danger:#c4372d;--ok:#1f8a4c;--attention:#b7791f;--journal:#0f1420;--journal-texte:#d6dbe4}
+@media (prefers-color-scheme:dark){:root{--fond:#0f1218;--carte:#171b23;--texte:#e6e8ec;--discret:#98a1b2;
+--bord:#272d38;--accent:#5b8ff0;--danger:#e5574c;--ok:#3fb56f;--attention:#e0a43a;--journal:#0a0d12}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--fond);color:var(--texte)}
+header{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:10px 20px;background:var(--carte);border-bottom:1px solid var(--bord);position:sticky;top:0;z-index:2}
+.marque{font-weight:650;font-size:17px}.logo{color:var(--accent)}
+nav{display:flex;gap:4px;flex-wrap:wrap;flex:1}nav button{background:none;border:0;padding:8px 12px;border-radius:8px;color:var(--discret);cursor:pointer;font:inherit}
+nav button.actif{background:var(--fond);color:var(--texte);font-weight:600}
+main{max-width:1200px;margin:0 auto;padding:20px}
+.grille{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-bottom:16px}
+.carte{background:var(--carte);border:1px solid var(--bord);border-radius:12px;padding:18px;margin-bottom:16px}
+.grille .carte{margin-bottom:0}
+h2{font-size:16px;margin:0 0 12px}h3{font-size:15px;margin:0 0 6px}h2:not(:first-child){margin-top:22px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:0}dt{color:var(--discret)}dd{margin:0;font-variant-numeric:tabular-nums}
+.discret,small{color:var(--discret)}small{display:block;font-size:12.5px;margin-top:3px;font-weight:400}
+label{display:block;margin:0 0 14px;font-weight:550}
+input,select{display:block;width:100%;margin-top:5px;padding:8px 10px;border:1px solid var(--bord);border-radius:8px;background:var(--fond);color:var(--texte);font:inherit}
+label.case{display:grid;grid-template-columns:auto 1fr;column-gap:10px;align-items:start}
+label.case input{width:auto;margin-top:4px}label.case small{grid-column:2}
+.champs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:0 18px}
+button{padding:8px 14px;border-radius:8px;border:1px solid var(--bord);background:var(--carte);color:var(--texte);cursor:pointer;font:inherit}
+button:hover{border-color:var(--accent)}button.principal{background:var(--accent);border-color:var(--accent);color:var(--accent-texte)}
+button.danger{color:var(--danger);border-color:var(--danger)}button.lien{border:0;background:none;color:var(--discret)}
+button.petit{padding:4px 10px}button:disabled{opacity:.5;cursor:wait}
+.boutons{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.carte>button{margin-top:10px;margin-right:6px}
+.barre{display:flex;gap:10px;align-items:center;margin-bottom:10px}.barre select{width:auto;margin:0}
+.profils{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:16px}
+.profil{border:1px solid var(--bord);border-radius:10px;padding:12px;cursor:pointer;text-align:left;background:var(--fond)}
+.profil.choisi{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.profil b{display:block;margin-bottom:4px;text-transform:capitalize}
+.profil span{font-size:13px;color:var(--discret)}
+.jauge{height:8px;border-radius:4px;background:var(--fond);overflow:hidden;margin:4px 0 10px}.jauge i{display:block;height:100%;background:var(--accent)}
+.gpu dl{margin-top:6px}.etat-ok{color:var(--ok);font-weight:600}.etat-ko{color:var(--danger);font-weight:600}.etat-att{color:var(--attention);font-weight:600}
+.note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
+.liste{margin:0 0 16px;padding-left:20px;color:var(--discret)}
+a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}
+a.bouton:hover{border-color:var(--accent)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
+.cle{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--bord)}
+.cle:last-child{border-bottom:0}.carte h3{margin-top:20px}.barre input{margin:0;flex:1}#liste-cles{margin-bottom:14px}
+.journal{background:var(--journal);color:var(--journal-texte);padding:12px;border-radius:8px;max-height:60vh;overflow:auto;font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;margin:0}
+.panneau{position:fixed;right:16px;bottom:16px;width:min(640px,calc(100vw - 32px));background:var(--carte);border:1px solid var(--bord);border-radius:12px;padding:14px;box-shadow:0 10px 30px rgba(0,0,0,.25);z-index:3}
+.panneau .journal{max-height:40vh}.pastille{font-size:12px;padding:2px 8px;border-radius:10px;background:var(--fond)}
+.bandeau{background:var(--attention);color:#1d1400;padding:10px 20px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.bandeau button{background:#fff8e8}
+.message{position:fixed;left:50%;transform:translateX(-50%);top:70px;background:var(--texte);color:var(--carte);padding:10px 16px;border-radius:8px;z-index:4;max-width:90vw}
+.message.erreur{background:var(--danger);color:#fff}
+.ecran-connexion{min-height:100vh;display:grid;place-items:center;padding:16px}.connexion{width:min(360px,100%)}
+.connexion h1{margin:0}.erreur{color:var(--danger);min-height:1em}
+#deconnexion{margin-left:auto}nav button{white-space:nowrap}
+@media (max-width:760px){header{padding:10px 16px}main{padding:16px}nav{order:3;flex:1 0 100%;overflow-x:auto;flex-wrap:nowrap}}
+"""
+
+JS = r"""
+const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+let CONFIG = null, suiviTache = null, positionTache = 0;
+
+async function api(chemin, corps) {
+  const opts = {credentials: 'same-origin', headers: {'X-IA-Console': '1'}};
+  if (corps !== undefined) { opts.method = 'POST'; opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(corps); }
+  const r = await fetch(chemin, opts);
+  const d = await r.json().catch(() => ({}));
+  if (r.status === 401 && chemin !== '/api/connexion') { afficherConnexion(); throw new Error('non connecte'); }
+  if (!r.ok) throw new Error(d.erreur || ('Erreur ' + r.status));
+  return d;
+}
+function message(texte, erreur) {
+  const m = $('#message'); m.textContent = texte; m.className = 'message' + (erreur ? ' erreur' : ''); m.hidden = false;
+  clearTimeout(message.t); message.t = setTimeout(() => m.hidden = true, erreur ? 7000 : 4000);
+}
+const go = o => o >= 1e12 ? (o / 1e12).toFixed(1) + ' To' : (o / 1e9).toFixed(0) + ' Go';
+const duree = s => { const j = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600); return (j ? j + ' j ' : '') + h + ' h'; };
+function dl(el, lignes) {
+  el.replaceChildren(...lignes.flatMap(([k, v, cls]) => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = k; dd.textContent = v ?? '-'; if (cls) dd.className = cls; return [dt, dd];
+  }));
+}
+
+function afficherConnexion() { $('#app').hidden = true; $('#connexion').hidden = false; }
+$('#f-connexion').addEventListener('submit', async e => {
+  e.preventDefault();
+  try { await api('/api/connexion', {mdp: e.target.mdp.value}); e.target.reset(); $('#err-connexion').textContent = ''; demarrer(); }
+  catch (err) { $('#err-connexion').textContent = err.message; }
+});
+$('#deconnexion').onclick = async () => { await api('/api/deconnexion', {}).catch(() => {}); afficherConnexion(); };
+
+function ouvrirOnglet(nom) {
+  $$('.onglet').forEach(s => s.hidden = s.id !== nom);
+  $$('#onglets button').forEach(b => b.classList.toggle('actif', b.dataset.onglet === nom));
+  if (nom === 'journaux') chargerJournal();
+}
+$$('#onglets button').forEach(b => b.onclick = () => ouvrirOnglet(b.dataset.onglet));
+document.addEventListener('click', e => { const l = e.target.closest('[data-onglet-lien]'); if (l) ouvrirOnglet(l.dataset.ongletLien); });
+
+// ---------------------------------------------------------------- etat
+async function rafraichir() {
+  let e; try { e = await api('/api/etat'); } catch { return; }
+  $('#hote').textContent = e.systeme.hote;
+  const g = $('#cartes-gpu');
+  g.replaceChildren(...(e.gpus.length ? e.gpus : [null]).map(x => {
+    const c = document.createElement('div'); c.className = 'carte gpu';
+    if (!x) { c.innerHTML = '<h2>Cartes graphiques</h2><p class="etat-ko">Aucune carte NVIDIA active (pilote absent ou redémarrage nécessaire).</p>'; return c; }
+    const h = document.createElement('h2'); h.textContent = `GPU ${x.index} - ${x.nom}`;
+    const pct = x.memoire_totale ? 100 * x.memoire / x.memoire_totale : 0;
+    const j = document.createElement('div'); j.className = 'jauge'; j.innerHTML = '<i></i>'; j.firstChild.style.width = pct + '%';
+    const d = document.createElement('dl');
+    dl(d, [['Mémoire', `${(x.memoire / 1024).toFixed(1)} / ${(x.memoire_totale / 1024).toFixed(1)} Go`],
+           ['Utilisation', x.utilisation + ' %'], ['Température', x.temperature + ' °C', x.temperature > 83 ? 'etat-ko' : ''],
+           ['Puissance', `${Math.round(x.puissance)} / ${Math.round(x.limite)} W`],
+           // Une carte branchee en x4 (ou moins) ralentit nettement le partage du modele entre les 2 cartes
+           ['PCIe', `Gen ${x.pcie_gen} x${x.pcie_largeur}` + (x.pcie_largeur < x.pcie_largeur_max ? ` (max x${x.pcie_largeur_max})` : '') +
+             (x.pcie_largeur < 8 ? ' : liaison lente, vérifiez le slot' : ''), x.pcie_largeur < 8 ? 'etat-ko' : ''],
+           ['Pilote', x.pilote]]);
+    c.append(h, j, d); return c;
+  }));
+  const v = e.vllm;
+  dl($('#vllm'), [
+    ['État', v.pret ? 'Prêt' : (v.service === 'active' ? 'Chargement du modèle…' : 'Arrêté (' + v.service + ')'),
+      v.pret ? 'etat-ok' : (v.service === 'active' ? 'etat-att' : 'etat-ko')],
+    ['Version', v.version], ['Modèle', v.modele], ['Contexte', v.contexte ? v.contexte + ' tokens' : null],
+    ['Requêtes', v.en_cours != null ? `${v.en_cours} en cours, ${v.en_attente} en attente` : null],
+    ['Cache KV', v.cache_kv != null ? Math.round(v.cache_kv * 100) + ' %' : null]]);
+  const s = e.systeme;
+  dl($('#systeme'), [['Noyau', s.noyau], ['Allumé depuis', duree(s.uptime)],
+    ['RAM', `${go(s.ram_totale - s.ram_dispo)} / ${go(s.ram_totale)}`], ['Swap', s.swap ? go(s.swap) : 'désactivé'],
+    ['Disque libre', `${go(s.disque_libre)} / ${go(s.disque_total)}`],
+    ['Options noyau', s.noyau_optimise ? 'actives' : 'inactives', s.noyau_optimise ? 'etat-ok' : ''],
+    ['Profil tuned', s.tuned, s.tuned === 'inactif' ? '' : 'etat-ok'], ['Protections CPU', s.mitigations]]);
+  const m = e.maj, dispo = m.disponibles;
+  const lignesMaj = [['vLLM', m.vllm || 'pas encore vérifié'],
+    ['Paquets Ubuntu', dispo ? (dispo.paquets.nombre ? dispo.paquets.nombre + ' à mettre à jour' : 'à jour') : 'non vérifié'],
+    ['Pilote NVIDIA', dispo ? dispo.pilote.installe + (dispo.pilote.nouvelle_branche ? ' -> ' + dispo.pilote.disponible + ' disponible' : ' (à jour)') : null],
+    ['Dernière recherche', dispo ? dispo.date : 'jamais']];
+  dl($('#resume-maj'), lignesMaj);
+  dl($('#detail-maj'), [...lignesMaj, ['vLLM (nouvelle version)', dispo ? dispo.vllm : null]]);
+  $('#bandeau').hidden = !s.redemarrage;
+  $('#bandeau-texte').textContent = 'Redémarrage nécessaire' + (s.raisons.length ? ' : ' + s.raisons.join(', ') : '') + '.';
+  if (e.tache && e.tache.code === null && !suiviTache) suivreTache(e.tache.nom);
+}
+
+// ---------------------------------------------------------------- taches
+function suivreTache(titre) {
+  $('#panneau-tache').hidden = false; $('#titre-tache').textContent = titre; $('#sortie-tache').textContent = '';
+  positionTache = 0; clearInterval(suiviTache);
+  const tour = async () => {
+    let t; try { t = await api('/api/tache?depuis=' + positionTache); } catch { return; }
+    if (!t.tache) return;
+    const sortie = $('#sortie-tache'), enBas = sortie.scrollTop + sortie.clientHeight >= sortie.scrollHeight - 20;
+    sortie.textContent += t.texte; positionTache = t.taille; if (enBas) sortie.scrollTop = sortie.scrollHeight;
+    const st = $('#statut-tache');
+    if (t.tache.code === null) { st.textContent = 'en cours'; st.className = 'pastille etat-att'; return; }
+    st.textContent = t.tache.code === 0 ? 'terminé' : 'échec (code ' + t.tache.code + ')';
+    st.className = 'pastille ' + (t.tache.code === 0 ? 'etat-ok' : 'etat-ko');
+    clearInterval(suiviTache); suiviTache = null; $$('button').forEach(b => b.disabled = false);
+    rafraichir(); chargerConfig();
+  };
+  suiviTache = setInterval(tour, 1000); tour();
+}
+$('#fermer-tache').onclick = () => $('#panneau-tache').hidden = true;
+async function lancerTache(promesse) {
+  try { const r = await promesse; if (r.message) message(r.message); if (r.tache) suivreTache(r.message.replace(/ : lancé\.$/, '')); }
+  catch (err) { message(err.message, true); }
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-action]'); if (!b) return;
+  if (b.dataset.confirmer && !confirm(b.dataset.confirmer)) return;
+  lancerTache(api('/api/action', {nom: b.dataset.action}));
+});
+
+// ---------------------------------------------------------------- formulaires
+const val = (f, n) => f.elements[n].type === 'checkbox' ? f.elements[n].checked : f.elements[n].value;
+const ouiNon = b => b ? 'oui' : 'non';
+async function chargerConfig() {
+  try { CONFIG = await api('/api/config'); } catch { return; }
+  const c = CONFIG, v = c.vllm, fv = $('#f-vllm');
+  fv.modele.value = v.VLLM_MODELE || ''; fv.contexte.value = v.VLLM_MAX_LEN || 32768; fv.options.value = v.VLLM_ARGS_SUP || '';
+  fv.kv.value = v.VLLM_KV_DTYPE || 'auto'; fv.gpu_mem.value = v.VLLM_GPU_MEM || 0.92;
+  fv.max_seqs.value = v.VLLM_MAX_SEQS || ''; fv.max_batch.value = v.VLLM_MAX_BATCH_TOKENS || ''; fv.speculatif.checked = v.VLLM_SPECULATIF === 'oui';
+  $('#profils').replaceChildren(...c.profils.map(p => {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'profil';
+    b.classList.toggle('choisi', p.modele === v.VLLM_MODELE);
+    const t = document.createElement('b'); t.textContent = ({rapide: 'Rapide', equilibre: 'Équilibre', qualite: 'Qualité'})[p.nom] || p.nom; const d = document.createElement('span'); d.textContent = p.description;
+    b.append(t, d);
+    b.onclick = () => { fv.modele.value = p.modele; fv.contexte.value = p.contexte; fv.kv.value = p.kv; fv.options.value = p.options;
+      $$('.profil').forEach(x => x.classList.toggle('choisi', x === b)); };
+    return b;
+  }));
+  const fs = $('#f-station'), s = c.station;
+  fs.limite_w.value = s.IA_LIMITE_W || ''; fs.noyau_opti.checked = (s.IA_NOYAU_OPTI || 'oui') === 'oui';
+  fs.swap_off.checked = (s.IA_SWAP || 'non') === 'non'; fs.alleger.checked = (s.IA_ALLEGER || 'oui') === 'oui';
+  fs.tuned.value = s.IA_TUNED_PROFIL || 'accelerator-performance'; fs.mitigations_off.checked = s.IA_MITIGATIONS === 'non';
+  const fm = $('#f-maj'); fm.maj_auto.checked = (v.VLLM_MAJ_AUTO || 'oui') === 'oui'; fm.maj_delai.value = v.VLLM_MAJ_DELAI_JOURS || 2;
+  const fr = $('#f-routage'), ia = c.ia;
+  const options = (sel, liste, vide) => sel.replaceChildren(...(vide ? [[ '', vide ]] : []).concat(liste.map(m => [m, m]))
+    .map(([valeur, texte]) => { const o = document.createElement('option'); o.value = valeur; o.textContent = texte; return o; }));
+  options($('#modele-cloud'), c.modeles_cloud); options($('#modele-juge'), c.modeles_cloud, 'Le même que le modèle cloud');
+  fr.reflexion.checked = ia.IA_REFLEXION_LOCALE === 'oui'; fr.juge.value = ia.IA_JUGE || 'local'; fr.seuil.value = ia.IA_SEUIL_JUGE || 3;
+  fr.modele_cloud.value = ia.IA_MODELE_CLOUD || c.modeles_cloud[0]; fr.effort.value = ia.IA_EFFORT_CLOUD || 'medium';
+  fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
+  afficherApi(c);
+  $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
+}
+async function aideLimite() {
+  try { const e = await api('/api/etat'); const g = e.gpus[0];
+    if (g) $('#aide-limite').textContent = `Entre ${Math.round(g.limite_min)} et ${Math.round(g.limite_max)} W (usine : ${Math.round(g.limite_usine)} W). ` +
+      'Vers 450 W, une RTX 5090 garde l\'essentiel de ses performances en chauffant bien moins.'; } catch {}
+}
+function formulaire(id, chemin, construire) {
+  $(id).addEventListener('submit', e => { e.preventDefault(); lancerTache(api(chemin, construire(e.target))); });
+}
+formulaire('#f-vllm', '/api/config/vllm', f => ({modele: val(f, 'modele'), contexte: val(f, 'contexte'), options: val(f, 'options'),
+  kv: val(f, 'kv'), gpu_mem: val(f, 'gpu_mem'), max_seqs: val(f, 'max_seqs'), max_batch: val(f, 'max_batch'), speculatif: ouiNon(val(f, 'speculatif'))}));
+formulaire('#f-station', '/api/config/station', f => ({limite_w: val(f, 'limite_w'), noyau_opti: ouiNon(val(f, 'noyau_opti')),
+  swap: ouiNon(!val(f, 'swap_off')), alleger: ouiNon(val(f, 'alleger')), tuned: val(f, 'tuned'),
+  mitigations: ouiNon(!val(f, 'mitigations_off'))}));
+formulaire('#f-maj', '/api/config/maj', f => ({maj_auto: ouiNon(val(f, 'maj_auto')), maj_delai: val(f, 'maj_delai')}));
+formulaire('#f-routage', '/api/config/routage', f => ({reflexion: ouiNon(val(f, 'reflexion')), juge: val(f, 'juge'), seuil: val(f, 'seuil'),
+  modele_cloud: val(f, 'modele_cloud'), effort: val(f, 'effort'), modele_juge: val(f, 'modele_juge')}));
+$('#f-cloud').addEventListener('submit', async e => { e.preventDefault();
+  try { message((await api('/api/config/cloud', {cle: e.target.cle.value})).message); e.target.reset(); chargerConfig(); } catch (err) { message(err.message, true); } });
+$('#suppr-cle').onclick = async () => { if (!confirm('Supprimer la clé API ?')) return;
+  try { message((await api('/api/config/cloud', {cle: ''})).message); chargerConfig(); } catch (err) { message(err.message, true); } };
+
+function afficherApi(c) {
+  const s = c.station, fa = $('#f-api');
+  fa.active.checked = (s.IA_API || 'oui') === 'oui'; fa.port.value = s.IA_API_PORT || 443; fa.http.checked = s.IA_API_HTTP === 'oui';
+  const port = (s.IA_API_PORT || '443') === '443' ? '' : ':' + s.IA_API_PORT;
+  const url = `https://${location.hostname}${port}/v1`;
+  $('#url-api').textContent = url;
+  $('#exemple-curl').textContent = `curl --cacert ia-station.crt ${url}/chat/completions \\
+  -H "Authorization: Bearer VOTRE_CLE" -H "Content-Type: application/json" \\
+  -d '{"model": "local", "messages": [{"role": "user", "content": "Bonjour"}]}'`;
+  $('#exemple-python').textContent = `import httpx
+from openai import OpenAI
+
+client = OpenAI(base_url="${url}", api_key="VOTRE_CLE",
+                http_client=httpx.Client(verify="ia-station.crt"))
+reponse = client.chat.completions.create(
+    model="local", messages=[{"role": "user", "content": "Bonjour"}])
+print(reponse.choices[0].message.content)`;
+  const liste = $('#liste-cles');
+  if (!c.api.cles.length) { liste.innerHTML = '<p class="discret">Aucune clé : l\'API refuse toutes les requêtes.</p>'; return; }
+  liste.replaceChildren(...c.api.cles.map(k => {
+    const ligne = document.createElement('div'); ligne.className = 'cle';
+    const info = document.createElement('span'); info.textContent = `${k.nom} · ${k.debut} · créée le ${k.date}`;
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'danger petit'; b.textContent = 'Révoquer';
+    b.onclick = async () => { if (!confirm(`Révoquer la clé « ${k.nom} » ? Les outils qui l'utilisent n'auront plus accès.`)) return;
+      try { message((await api('/api/api/cle-supprimer', {nom: k.nom})).message); chargerConfig(); } catch (err) { message(err.message, true); } };
+    ligne.append(info, b); return ligne;
+  }));
+}
+$('#f-api').addEventListener('submit', async e => { e.preventDefault(); const f = e.target;
+  try { message((await api('/api/config/api', {active: ouiNon(f.active.checked), port: f.port.value, http: ouiNon(f.http.checked)})).message); chargerConfig(); }
+  catch (err) { message(err.message, true); } });
+$('#f-cle').addEventListener('submit', async e => { e.preventDefault();
+  try { const r = await api('/api/api/cle-creer', {nom: e.target.nom.value});
+    $('#texte-nouvelle-cle').textContent = r.cle; $('#nouvelle-cle').hidden = false; e.target.reset(); message(r.message); chargerConfig(); }
+  catch (err) { message(err.message, true); } });
+$('#regen-cert').onclick = async () => { if (!confirm('Régénérer le certificat ? Les clients devront récupérer le nouveau fichier ia-station.crt.')) return;
+  try { message((await api('/api/api/certificat', {})).message); } catch (err) { message(err.message, true); } };
+
+async function chargerJournal() {
+  try { const j = await api('/api/journal?source=' + $('#source-journal').value);
+    const p = $('#texte-journal'); p.textContent = j.texte; p.scrollTop = p.scrollHeight; } catch (err) { message(err.message, true); }
+}
+$('#source-journal').onchange = chargerJournal; $('#rafraichir-journal').onclick = chargerJournal;
+
+async function demarrer() {
+  try { await api('/api/etat'); } catch { return; }
+  $('#connexion').hidden = true; $('#app').hidden = false;
+  await Promise.all([rafraichir(), chargerConfig(), aideLimite()]);
+  clearInterval(demarrer.t); demarrer.t = setInterval(rafraichir, 5000);
+}
+demarrer();
+"""
+
+
+# ================================================================ lancement
+
+def demander_mot_de_passe():
+    mdp = getpass.getpass("Mot de passe de la console web (8 caracteres minimum) : ")
+    if len(mdp) < 8:
+        sys.exit("8 caracteres minimum.")
+    if getpass.getpass("Confirmez : ") != mdp:
+        sys.exit("Les mots de passe different.")
+    return hacher(mdp)
+
+
+def main():
+    if "--definir-mot-de-passe" in sys.argv:
+        ecrire_conf(F_CONSOLE, {"IA_CONSOLE_HASH": demander_mot_de_passe()}, mode=0o600)
+        # Le mot de passe initial genere a l'installation n'est plus valable
+        for f in ("/root/ia-console-mot-de-passe.txt",):
+            if os.path.exists(f):
+                os.remove(f)
+        banniere = "/etc/issue.d/ia-station.issue"
+        if os.path.exists(banniere):
+            with open(banniere, "w") as f:
+                f.write("IA-Station : prete.\nConsole d'administration : https://\\4:8443\n\n")
+        return print("Mot de passe enregistre (sudo systemctl restart ia-console pour fermer les sessions ouvertes).")
+    if "--definir-mot-de-passe-sortie" in sys.argv:  # utilise par l'installateur
+        return print(demander_mot_de_passe())
+    if "--hacher" in sys.argv:  # utilise par l'installateur : lit le mot de passe sur l'entree standard
+        return print(hacher(sys.stdin.readline().rstrip("\n")))
+    c = lire_conf(F_CONSOLE)
+    if not c.get("IA_CONSOLE_HASH"):
+        sys.exit(f"Aucun mot de passe defini : sudo ia-console --definir-mot-de-passe")
+    adresse, port = c.get("IA_CONSOLE_ECOUTE", "0.0.0.0"), int(c.get("IA_CONSOLE_PORT", "8443"))
+    serveur = http.server.ThreadingHTTPServer((adresse, port), Console)
+    serveur.daemon_threads = True
+    cert, cle = f"{ETC}/console.crt", f"{ETC}/console.key"
+    protocole = "http"
+    if c.get("IA_CONSOLE_TLS", "oui") == "oui" and os.path.exists(cert):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(cert, cle)
+        serveur.socket = ctx.wrap_socket(serveur.socket, server_side=True)
+        protocole = "https"
+    print(f"Console IA-Station : {protocole}://{adresse}:{port}", flush=True)
+    serveur.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

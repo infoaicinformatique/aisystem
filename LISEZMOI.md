@@ -1,0 +1,200 @@
+# IA-Station
+
+Système d'inférence IA dédié pour **Ubuntu Server 24.04** et **2 × NVIDIA RTX 5090** (64 Go de mémoire graphique au total).
+
+Un modèle open source tourne en local avec **vLLM**, réparti sur les deux cartes. **Claude** prend le relais dans le cloud quand il le faut. Tout se règle depuis une **console web**.
+
+## Ce qui est installé
+
+| Composant | Rôle |
+|---|---|
+| Pilote NVIDIA « open » 570+ | Obligatoire pour les RTX 50xx (architecture Blackwell). |
+| Docker + NVIDIA Container Toolkit | vLLM tourne dans son image officielle. |
+| vLLM | Modèle coupé en deux, une moitié par carte (*tensor parallel* = 2), API compatible OpenAI sur le port 8000 (accessible seulement depuis la machine). |
+| Mise à jour automatique de vLLM | Suit les versions stables de github.com/vllm-project/vllm, avec test et retour arrière. |
+| Console d'administration | `https://<machine>:8443` : état, modèle, performances, optimisations, mises à jour, journaux. |
+| Commande `ia` | Assistant en terminal : local par défaut, cloud en renfort. |
+| Open WebUI | Interface de discussion : `http://<machine>:3000`. |
+| API distante | `https://<machine>/v1`, compatible OpenAI, protégée par clés (passerelle nginx). |
+
+## Installation
+
+Un seul fichier est nécessaire : **`ia-station-24.04.5.iso`**. Il contient Ubuntu Server 24.04 et tout IA-Station.
+
+1. Vérifiez le téléchargement (facultatif) :
+   ```bash
+   sha256sum -c ia-station-24.04.5.iso.sha256
+   ```
+2. Gravez l'ISO sur une clé USB de 8 Go ou plus avec Balena Etcher ou Rufus (mode DD), ou en ligne de commande (remplacez `/dev/sdX` par votre clé) :
+   ```bash
+   sudo dd if=ia-station-24.04.5.iso of=/dev/sdX bs=4M status=progress oflag=sync
+   ```
+3. Démarrez le PC sur la clé (UEFI ou BIOS). L'installeur demande seulement :
+   - le compte utilisateur (nom et mot de passe) ;
+   - le disque, qui sera **effacé** après confirmation.
+4. Au premier démarrage, IA-Station s'installe toute seule, avec un redémarrage automatique : environ 30 min, plus le téléchargement du modèle (environ 33 Go).
+   - La machine doit être reliée à **Internet**. Sinon, l'écran de connexion le signale et un nouvel essai a lieu au démarrage suivant.
+   - La partition système est agrandie à tout le disque.
+   - L'écran de connexion affiche l'avancement et l'adresse de la console.
+5. Le mot de passe initial de la console se lit avec :
+   ```bash
+   sudo cat /root/ia-console-mot-de-passe.txt
+   ```
+   Changez-le ensuite :
+   ```bash
+   sudo ia-console --definir-mot-de-passe
+   ```
+
+### Modifier IA-Station
+Les fichiers sources sont dans l'ISO (dossier `/ia-station`) et, sur la machine installée, dans `/opt/ia-station`. Pour reconstruire l'ISO après une modification, sous Linux ou WSL avec `xorriso`, et à partir de l'ISO officielle d'Ubuntu Server 24.04 (releases.ubuntu.com/24.04) :
+```bash
+./fabriquer-iso.sh ubuntu-24.04.5-live-server-amd64.iso
+```
+
+## Console web d'administration
+
+Ouvrez `https://<adresse de la machine>:8443`.
+
+Le certificat est auto-signé : le navigateur affiche un avertissement la première fois. Pour changer le mot de passe :
+```bash
+sudo ia-console --definir-mot-de-passe
+```
+
+| Onglet | Contenu |
+|---|---|
+| Tableau de bord | Les 2 cartes (mémoire, utilisation, température, consommation), état de vLLM (version, modèle, requêtes, cache KV), système, mises à jour. |
+| Modèle & inférence | Profils prêts à l'emploi ou n'importe quel modèle Hugging Face, contexte, cache KV FP8, mémoire réservée, requêtes simultanées, taille des lots, décodage spéculatif. |
+| Optimisation | Limite de consommation des cartes, options du noyau, swap, arrêt des services inutiles. |
+| Mises à jour | Système Ubuntu, pilote NVIDIA, vLLM, Open WebUI, SDK : une par une ou toutes d'un coup. Réglage de la mise à jour automatique de vLLM. |
+| Routage & cloud | Mode réflexion, juge des réponses locales, modèle et effort de Claude, clé API. |
+| Journaux | vLLM, mises à jour, installation, console. |
+
+**Sécurité de la console :**
+- accès en HTTPS avec mot de passe ;
+- connexions bloquées après 5 mots de passe faux ;
+- cookie de session protégé ;
+- seules des actions prédéfinies peuvent être lancées, jamais de commande libre ;
+- chaque valeur saisie est vérifiée avant d'être appliquée.
+
+**Changements de modèle et de réglages vLLM :** vLLM redémarre, puis doit charger le modèle et répondre à une question test. Sinon, **l'ancienne configuration est rétablie automatiquement**.
+
+## API distante
+
+Les autres machines du réseau accèdent au modèle par une API **compatible OpenAI** : `https://<machine>/v1`, avec le nom de modèle `local`.
+
+**Sécurité :**
+- vLLM reste fermé au réseau ;
+- une passerelle nginx exige une **clé API** (`Authorization: Bearer <clé>`) ;
+- le trafic est chiffré en HTTPS ;
+- seules les routes `/v1/*` sont exposées ;
+- chaque appel est journalisé avec le nom de la clé.
+
+**Mode d'emploi** (console, onglet « API distante ») :
+1. Créez une clé par outil ou par personne (« portable », « n8n »…). La clé ne s'affiche qu'une fois.
+2. Téléchargez le certificat `ia-station.crt` et donnez-le à vos clients pour qu'ils acceptent la connexion HTTPS.
+3. Révoquez une clé à tout moment : l'effet est immédiat, et les autres clés continuent de fonctionner.
+
+Exemple :
+```bash
+curl --cacert ia-station.crt https://<machine>/v1/chat/completions \
+  -H "Authorization: Bearer <clé>" -H "Content-Type: application/json" \
+  -d '{"model": "local", "messages": [{"role": "user", "content": "Bonjour"}]}'
+```
+
+Le streaming fonctionne. Pour les outils qui refusent les certificats auto-signés, un accès HTTP non chiffré (port 8080) peut être activé : réservez-le à un réseau de confiance, car les clés y circulent en clair. Si l'adresse IP de la machine change, régénérez le certificat depuis la console.
+
+En ligne de commande :
+```bash
+sudo ia-api cles
+```
+```bash
+sudo ia-api cle-creer <nom>
+```
+```bash
+sudo ia-api cle-supprimer <nom>
+```
+
+## Profils de modèle (64 Go de mémoire graphique)
+
+| Profil | Modèle | Pour quoi |
+|---|---|---|
+| `rapide` | Qwen3-30B-A3B (FP8, MoE) | Le plus rapide ; idéal pour beaucoup d'utilisateurs ou de requêtes en parallèle. |
+| `equilibre` (défaut) | Qwen3-32B (FP8) | Bon compromis entre qualité et vitesse. |
+| `qualite` | Qwen2.5-72B-Instruct (AWQ 4 bits) | Meilleure qualité, plus lent ; cache KV en FP8 pour tenir 32k tokens. |
+
+## Optimisations
+
+### Noyau et pilote
+- **Noyau HWE** (le plus récent proposé par Ubuntu 24.04) : meilleur support des processeurs, cartes mères et du PCIe 5 récents. Pour garder le noyau d'origine : `--noyau-standard`.
+- **Pilote NVIDIA « open »** de la branche la plus récente, avec des **modules précompilés et signés par Canonical** : rien à compiler, compatibles Secure Boot, toujours alignés sur le noyau. Si ces modules n'existent pas, l'installation passe par DKMS et prévient si le Secure Boot risque de bloquer le pilote.
+
+### Toujours actives
+- Profil **tuned `accelerator-performance`**, conçu pour les GPU : processeur à fréquence maximale, états de veille profonds interdits (latence réduite), réglages mémoire et disque.
+- Cartes graphiques en mode persistant.
+- Swappiness minimale, pas de rééquilibrage NUMA.
+- Réseau réglé pour beaucoup de clients en streaming : BBR, files d'attente élargies, pas de ralentissement après une pause.
+- Démarrage rapide : menu de démarrage d'1 s, pas d'attente de 2 minutes quand une interface réseau est débranchée.
+- Journaux Docker et système limités en taille.
+- Pilote NVIDIA et Docker exclus des mises à jour automatiques d'Ubuntu, car une mise à jour du pilote sans redémarrage casse vLLM.
+
+### Réglables depuis la console (onglet « Optimisation »)
+
+| Réglage | Par défaut | Effet |
+|---|---|---|
+| Options du noyau | activées | `pcie_aspm=off` (bus PCIe jamais en veille), `iommu=pt` (transferts plus rapides entre les cartes, qui passent par la mémoire de l'ordinateur), `nmi_watchdog=0` (moins d'interruptions). |
+| Profil tuned | `accelerator-performance` | Autres choix : débit maximal, latence minimale, aucun. |
+| Protections Spectre/Meltdown | conservées | `mitigations=off` donne quelques % de processeur en plus. À réserver à une machine dédiée sur un réseau de confiance. |
+| Swap | désactivé | Évite les pauses dues à la pagination. |
+| Services inutiles | arrêtés | snapd, ModemManager, multipathd, apport, cloud-init après l'installation. |
+| Limite de consommation | valeur d'usine | Vers 450 W par carte, une RTX 5090 garde l'essentiel de ses performances en chauffant bien moins. |
+
+### Côté vLLM
+- Cache des préfixes et lots de 8192 tokens.
+- Réglages NCCL pour cartes sans NVLink.
+- Mémoire verrouillable illimitée pour les tampons de CUDA et NCCL.
+- **Caches de compilation conservés** (torch.compile, Triton, FlashInfer) : les redémarrages sont bien plus rapides.
+- En option : cache KV en FP8, décodage spéculatif n-gram, nombre de requêtes simultanées.
+
+### Diagnostic
+Le tableau de bord affiche la **liaison PCIe** de chaque carte. Une carte branchée en x4 ou moins est signalée en rouge, car elle ralentit nettement le partage du modèle entre les deux cartes. Sur la plupart des cartes mères grand public, deux cartes fonctionnent en x8/x8, ce qui est normal.
+
+## Mise à jour automatique de vLLM
+
+Chaque nuit vers 4 h, la machine consulte la dernière version **stable** publiée sur GitHub. Elle ne l'installe que si :
+- la version est parue depuis au moins 2 jours (réglable) ;
+- aucune requête n'est en cours ;
+- l'image Docker correspondante est publiée.
+
+Elle redémarre alors vLLM sur la nouvelle version et pose une question test. En cas d'échec, elle revient à l'ancienne version et ne retentera plus celle-ci. Pendant la bascule, de quelques minutes, `ia` passe par le cloud.
+
+À la main :
+```bash
+sudo ia-maj-vllm --verifier
+```
+```bash
+sudo ia-maj-vllm --forcer
+```
+```bash
+sudo ia-maj-vllm --retour
+```
+
+## Commande `ia`
+
+```bash
+ia "explique-moi le fonctionnement d'un transformer"
+cat contrat.txt | ia "résume ce document"
+ia -c "question difficile"    # forcer Claude
+ia -l "question"              # forcer le local
+ia -v "question"              # afficher le routage, le juge et la vitesse
+ia                            # conversation : /local /cloud /auto /nouveau /quitter
+ia statut                     # cartes, vLLM, cloud
+ia bench                      # vitesse : 1 requête, puis 16 en parallèle
+```
+
+**Le cloud prend le relais :**
+- sur demande (`-c`) ;
+- quand le texte est trop long pour le contexte local ;
+- quand vLLM est indisponible (démarrage, mise à jour) ;
+- quand la réponse locale est mauvaise.
+
+Une réponse locale est jugée mauvaise si elle est vide, tronquée, tourne en boucle, change de langue, esquive la question, ou est mal notée par le juge. La clé API se règle dans la console, onglet « Routage & cloud ».

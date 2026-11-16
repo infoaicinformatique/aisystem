@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Applique une nouvelle configuration vLLM en toute securite (utilise par la console web).
+#
+#   ia-appliquer-vllm <fichier de configuration propose>
+#
+# La configuration actuelle est sauvegardee ; si vLLM ne charge pas le modele ou ne
+# repond pas a la question test avec la nouvelle, l'ancienne est retablie automatiquement.
+set -euo pipefail
+# shellcheck source=ia-commun.sh
+. "${IA_LIB:-/usr/local/lib/ia}/ia-commun.sh"
+PROPOSEE=${1:?fichier de configuration manquant}
+[ -f "$PROPOSEE" ] || { echo "Fichier introuvable : $PROPOSEE" >&2; exit 1; }
+
+cp "$CONF" "$CONF.precedente"
+cat "$PROPOSEE" > "$CONF"
+rm -f "$PROPOSEE"
+journal "Nouvelle configuration vLLM appliquee, redemarrage et verification (quelques minutes)..."
+if redemarrer_et_verifier; then
+  journal "OK : vLLM fonctionne avec la nouvelle configuration."
+  exit 0
+fi
+journal "ECHEC : vLLM ne fonctionne pas avec cette configuration. Retour a la precedente..."
+cat "$CONF.precedente" > "$CONF"
+if redemarrer_et_verifier; then
+  journal "Configuration precedente retablie, vLLM fonctionne."
+else
+  journal "La configuration precedente ne repond pas non plus : consultez le journal vLLM."
+fi
+exit 1

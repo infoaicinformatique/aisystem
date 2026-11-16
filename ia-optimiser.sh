@@ -111,16 +111,42 @@ fi
 
 # ------------------------------------------------------------------ services
 etape "Services inutiles pour une machine d'inference (IA_ALLEGER=$IA_ALLEGER)"
-INUTILES=(snapd.service snapd.socket snapd.seeded.service ModemManager.service multipathd.service
-  multipathd.socket apport.service motd-news.timer ua-timer.timer)
+# Liste etablie en observant une installation reelle d'Ubuntu Server 24.04 (services, timers
+# et sockets actifs). Rien de cela ne sert a l'inference.
+INUTILES=(
+  snapd.service snapd.socket snapd.seeded.service snapd.snap-repair.timer   # paquets snap
+  ModemManager.service                                                      # modems 3G/4G
+  multipathd.service multipathd.socket                                      # baies de disques SAN
+  iscsid.socket open-iscsi.service                                          # disques reseau iSCSI
+  lxd-installer.socket                                                      # conteneurs LXD
+  apport.service apport-autoreport.timer                                    # rapports de plantage
+  rsyslog.service                                                           # doublon de journald
+  sysstat.service sysstat-collect.timer sysstat-summary.timer               # statistiques toutes les 10 min
+  motd-news.timer ua-timer.timer update-notifier-download.timer update-notifier-motd.timer
+  man-db.timer fwupd-refresh.timer pollinate.service
+  e2scrub_all.timer e2scrub_reap.service    # instantanes LVM : impossibles une fois le disque entierement alloue
+)
+# Ces services se relancent a la demande via D-Bus : il faut les masquer, pas seulement les arreter
+MASQUES=(packagekit.service udisks2.service fwupd.service)
+
 for s in "${INUTILES[@]}"; do
-  systemctl list-unit-files "$s" >/dev/null 2>&1 || continue
+  systemctl cat "$s" >/dev/null 2>&1 || continue
   if [ "$IA_ALLEGER" = oui ]; then systemctl disable --now "$s" >/dev/null 2>&1 || true
   else systemctl enable --now "$s" >/dev/null 2>&1 || true; fi
 done
+for s in "${MASQUES[@]}"; do
+  if [ "$IA_ALLEGER" = oui ]; then
+    systemctl cat "$s" >/dev/null 2>&1 || continue
+    systemctl stop "$s" >/dev/null 2>&1 || true; systemctl mask "$s" >/dev/null 2>&1 || true
+  else
+    systemctl unmask "$s" >/dev/null 2>&1 || true
+  fi
+done
+[ "$IA_ALLEGER" = oui ] && echo "   ${#INUTILES[@]} services, timers et sockets arretes ; ${#MASQUES[@]} services masques"
 # cloud-init n'est utile qu'au premier demarrage (installation par cle USB)
 if [ "$IA_ALLEGER" = oui ] && [ -f /var/lib/cloud/instance/boot-finished ]; then
   touch /etc/cloud/cloud-init.disabled 2>/dev/null || true
+  systemctl disable --now cloud-init-hotplugd.socket >/dev/null 2>&1 || true
 fi
 systemctl enable --now nvidia-persistenced >/dev/null 2>&1 || true
 

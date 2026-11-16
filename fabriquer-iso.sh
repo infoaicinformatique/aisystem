@@ -3,6 +3,8 @@
 #
 #   ./fabriquer-iso.sh <ubuntu-24.04.x-live-server-amd64.iso> [sortie.iso]
 #
+# L'ISO de depart peut aussi etre une ISO IA-Station existante : ses fichiers sont remplaces.
+#
 # L'ISO produite :
 #   - demarre en UEFI et en BIOS, sur cle USB ou DVD (memes secteurs de demarrage que l'originale) ;
 #   - installe Ubuntu Server automatiquement : seuls le compte utilisateur (nom, mot de passe)
@@ -18,7 +20,7 @@ SOURCE=${1:?usage : $0 <ubuntu-24.04.x-live-server-amd64.iso> [sortie.iso]}
 SORTIE=${2:-ia-station-$(date +%Y%m%d).iso}
 ICI="$(cd "$(dirname "$0")" && pwd)"
 FICHIERS=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
-          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh fabriquer-iso.sh README.md)
+          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh fabriquer-iso.sh README.md)
 command -v xorriso >/dev/null || { echo "xorriso requis : sudo apt install xorriso" >&2; exit 1; }
 [ -f "$SOURCE" ] || { echo "ISO introuvable : $SOURCE" >&2; exit 1; }
 
@@ -86,14 +88,17 @@ grep -m1 '^menuentry' "$TRAVAIL/grub.cfg"
 
 echo "== Sommes de controle"
 ( cd "$TRAVAIL"
-  sed -i '\#\./boot/grub/grub.cfg$#d' md5sum.txt
+  sed -i -e '\#\./boot/grub/grub.cfg$#d' -e '\#\./autoinstall.yaml$#d' -e '\#\./ia-station/#d' md5sum.txt
   { md5sum grub.cfg | sed 's#  grub.cfg#  ./boot/grub/grub.cfg#'
     md5sum autoinstall.yaml | sed 's#  autoinstall.yaml#  ./autoinstall.yaml#'
     find ia-station -type f -exec md5sum {} \; | sed 's#  ia-station#  ./ia-station#'; } >> md5sum.txt )
 
 echo "== Ecriture de $SORTIE"
 rm -f "$SORTIE"
-xorriso -indev "$SOURCE" -outdev "$SORTIE" \
+# Sur une ISO IA-Station existante, l'ancien dossier /ia-station est d'abord vide
+REMPLACER=()
+xorriso -indev "$SOURCE" -ls /ia-station >/dev/null 2>&1 && REMPLACER=(-rm_r /ia-station --)
+xorriso -indev "$SOURCE" -outdev "$SORTIE" "${REMPLACER[@]}" \
   -map "$TRAVAIL/grub.cfg" /boot/grub/grub.cfg \
   -map "$TRAVAIL/md5sum.txt" /md5sum.txt \
   -map "$TRAVAIL/autoinstall.yaml" /autoinstall.yaml \

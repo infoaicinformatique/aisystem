@@ -196,6 +196,7 @@ ACTIONS = {
     "maj_sdk": ("Mise à jour du SDK Anthropic", commande("ia-maj-systeme", "--sdk")),
     "vllm_retour": ("Retour à la version précédente de vLLM", commande("ia-maj-vllm", "--retour")),
     "optimiser": ("Application des optimisations", commande("ia-optimiser")),
+    "audit": ("Vérification des services actifs", commande("ia-audit")),
     "redemarrer_vllm": ("Redémarrage de vLLM", ["systemctl", "restart", "vllm"]),
     "bench": ("Mesure des performances", commande("ia", "bench")),
 }
@@ -784,7 +785,9 @@ PAGE = """<!doctype html>
           <li>Le pilote NVIDIA et Docker ne sont jamais mis à jour automatiquement en cours d'utilisation</li>
           <li>Journaux Docker et système limités en taille</li>
         </ul>
-        <button class="principal">Appliquer</button>
+        <div class="boutons"><button class="principal">Appliquer</button>
+          <button type="button" data-action="audit">Vérifier les services</button></div>
+        <small>La vérification liste tout ce qui tourne et signale ce qui ne sert pas à l'inférence.</small>
       </form>
     </section>
 

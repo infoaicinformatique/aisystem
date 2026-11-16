@@ -145,7 +145,7 @@ sudo ia-api cle-supprimer <nom>
 | Profil tuned | `accelerator-performance` | Autres choix : débit maximal, latence minimale, aucun. |
 | Protections Spectre/Meltdown | conservées | `mitigations=off` donne quelques % de processeur en plus. À réserver à une machine dédiée sur un réseau de confiance. |
 | Swap | désactivé | Évite les pauses dues à la pagination. |
-| Services inutiles | arrêtés | snapd, ModemManager, multipathd, apport, cloud-init après l'installation. |
+| Services inutiles | arrêtés | snapd, ModemManager, multipathd, iSCSI, LXD, apport, rsyslog, sysstat, notifications de mise à jour, man-db, fwupd, packagekit, udisks2, cloud-init après l'installation. |
 | Limite de consommation | valeur d'usine | Vers 450 W par carte, une RTX 5090 garde l'essentiel de ses performances en chauffant bien moins. |
 
 ### Côté vLLM
@@ -154,6 +154,23 @@ sudo ia-api cle-supprimer <nom>
 - Mémoire verrouillable illimitée pour les tampons de CUDA et NCCL.
 - **Caches de compilation conservés** (torch.compile, Triton, FlashInfer) : les redémarrages sont bien plus rapides.
 - En option : cache KV en FP8, décodage spéculatif n-gram, nombre de requêtes simultanées.
+
+### Vérifier que seuls les services utiles tournent
+```bash
+sudo ia-audit
+```
+La même vérification est disponible dans la console : onglet « Optimisation », bouton « Vérifier les services ».
+
+L'outil classe tout ce qui est actif (services, tâches périodiques, sockets, ports ouverts, conteneurs) en trois catégories :
+- socle système indispensable ;
+- IA-Station ;
+- « à vérifier ».
+
+Il répond « CONFORME » quand il ne reste que les deux premières.
+
+Résultat mesuré sur une installation réelle de l'ISO, avec optimisations, puis après redémarrage :
+- 15 services, 6 tâches périodiques et 7 sockets, contre 20, 17 et 11 sur Ubuntu Server de base ;
+- seul SSH est ouvert sur le réseau, en plus de l'API et de la console une fois celles-ci installées.
 
 ### Diagnostic
 Le tableau de bord affiche la **liaison PCIe** de chaque carte. Une carte branchée en x4 ou moins est signalée en rouge, car elle ralentit nettement le partage du modèle entre les deux cartes. Sur la plupart des cartes mères grand public, deux cartes fonctionnent en x8/x8, ce qui est normal.

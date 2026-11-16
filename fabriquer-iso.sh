@@ -18,7 +18,7 @@ SOURCE=${1:?usage : $0 <ubuntu-24.04.x-live-server-amd64.iso> [sortie.iso]}
 SORTIE=${2:-ia-station-$(date +%Y%m%d).iso}
 ICI="$(cd "$(dirname "$0")" && pwd)"
 FICHIERS=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
-          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh fabriquer-iso.sh LISEZMOI.md)
+          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh fabriquer-iso.sh README.md)
 command -v xorriso >/dev/null || { echo "xorriso requis : sudo apt install xorriso" >&2; exit 1; }
 [ -f "$SOURCE" ] || { echo "ISO introuvable : $SOURCE" >&2; exit 1; }
 
@@ -32,7 +32,7 @@ grep -q "casper/vmlinuz" "$TRAVAIL/grub.cfg" || { echo "Ce n'est pas une ISO Ubu
 echo "== Fichiers d'IA-Station"
 mkdir -p "$TRAVAIL/ia-station"
 for f in "${FICHIERS[@]}"; do install -m 755 "$ICI/$f" "$TRAVAIL/ia-station/$f"; done
-chmod 644 "$TRAVAIL/ia-station/LISEZMOI.md"
+chmod 644 "$TRAVAIL/ia-station/README.md"
 cat > "$TRAVAIL/ia-station/ia-station-premier-demarrage.service" <<'EOF'
 [Unit]
 Description=IA-Station : installation au premier demarrage

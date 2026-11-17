@@ -528,7 +528,31 @@ def cmd_bench(paralleles=16):
     total = sum(r["tokens"] for r in resultats)
     print(f"  {paralleles} en parallele : {total / duree:7.1f} tokens/s au total "
           f"({len(resultats)} reussies, {len(erreurs)} en echec, {duree:.1f} s)")
+    enregistrer_mesure(s["tokens"] / max(s["duree_generation"], 1e-9), total / duree)
     return 0 if not erreurs else 1
+
+
+def enregistrer_mesure(un_flux, paralleles):
+    """Garde la mesure avec la configuration du moment (affichee par la console)."""
+    v = {}
+    try:
+        with open(os.environ.get("IA_VLLM_CONF", "/etc/ia/vllm.conf"), encoding="utf-8") as f:
+            for ligne in f:
+                if "=" in ligne and not ligne.startswith("#"):
+                    k, val = ligne.split("=", 1)
+                    v[k.strip()] = val.strip().strip('"')
+    except OSError:
+        pass
+    spec = v.get("VLLM_SPECULATIF", "non")
+    ligne = "\t".join([time.strftime("%Y-%m-%d %H:%M"), infos_modele()["nom"], v.get("VLLM_REPARTITION", "tp"),
+                       "ngram" if spec == "oui" else spec, v.get("VLLM_ASYNC", "auto"),
+                       f"{un_flux:.1f}", f"{paralleles:.1f}"])
+    try:
+        with open(os.environ.get("IA_MESURES", "/var/lib/ia/mesures.tsv"), "a", encoding="utf-8") as f:
+            f.write(ligne + "\n")
+        print("  Mesure enregistree (console, onglet Modele & inference).")
+    except OSError:
+        pass   # sans droit d'ecriture (utilisateur simple) : affichage seulement
 
 
 def cmd_chat(mode, verbeux, juge):

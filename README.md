@@ -116,11 +116,29 @@ sudo ia-api cle-supprimer <nom>
 
 ## Profils de modèle (64 Go de mémoire graphique)
 
-| Profil | Modèle | Pour quoi |
-|---|---|---|
-| `rapide` | Qwen3-30B-A3B (FP8, MoE) | Le plus rapide ; idéal pour beaucoup d'utilisateurs ou de requêtes en parallèle. |
-| `equilibre` (défaut) | Qwen3-32B (FP8) | Bon compromis entre qualité et vitesse. |
-| `qualite` | Qwen2.5-72B-Instruct (AWQ 4 bits) | Meilleure qualité, plus lent ; cache KV en FP8 pour tenir 32k tokens. |
+Tous les dépôts ont été vérifiés sur huggingface.co : ils sont publics et sans restriction d'accès.
+
+| Profil | Modèle | Tient sur une carte | Pour quoi |
+|---|---|---|---|
+| `rapide` | Qwen3-30B-A3B (FP8, MoE) | non | Très rapide, adapté à beaucoup de requêtes en parallèle. |
+| `rapide-4bits` | Qwen3-30B-A3B-Instruct-2507 (4 bits, environ 17 Go) | **oui** | Le plus rapide, surtout en « une copie par carte ». Sans mode réflexion. |
+| `equilibre` (défaut) | Qwen3-32B (FP8) | non | Bon compromis entre qualité et vitesse. |
+| `equilibre-4bits` | Qwen3-32B (4 bits, environ 19 Go) | de justesse | Plus rapide que le FP8, légère perte de qualité. |
+| `equilibre-nvfp4` | Qwen3-32B (NVFP4, le format 4 bits natif des RTX 50xx) | de justesse | Expérimental : à valider avec la mesure des performances. |
+| `qualite` | Qwen2.5-72B-Instruct (AWQ 4 bits) | non | Meilleure qualité, plus lent. Cache KV en FP8 pour tenir 32k tokens. |
+
+## Accélérer la génération
+
+Ces réglages se trouvent dans la console, onglet « Modèle & inférence », section « Accélération de la génération ». Chaque changement est testé : si vLLM ne démarre plus, l'ancienne configuration est rétablie automatiquement.
+
+| Réglage | Effet |
+|---|---|
+| **Répartition** | « Coupé sur les 2 cartes » (par défaut) : pour les modèles qui ne tiennent pas sur une carte. « Une copie par carte » : plus de synchronisation entre les cartes à chaque token, puisque les RTX 5090 n'ont pas de NVLink, et un débit total doublé. Le modèle doit tenir dans 32 Go, par exemple `rapide-4bits`. |
+| **Décodage spéculatif** | Le résultat est toujours identique. **EAGLE-3** : un petit modèle « brouillon » propose plusieurs tokens que le modèle principal valide, d'où un gain d'environ ×1,5 à ×2 pour un utilisateur seul ; le brouillon est prérempli selon le profil (brouillons Red Hat pour Qwen3). **n-gram** : utile pour les résumés et corrections d'un texte fourni. **MTP** : uniquement pour les modèles qui intègrent la prédiction multi-tokens. Le gain diminue quand beaucoup de requêtes arrivent en même temps. |
+| **Ordonnancement asynchrone** | Le processeur prépare l'étape suivante pendant que les cartes calculent. Actif par défaut depuis vLLM 0.14 ; la console permet de le couper. |
+| **Profils 4 bits** | Deux fois moins de données lues par token qu'en FP8. |
+
+**Mesurez après chaque changement.** Le bouton « Mesurer les performances » (ou `sudo ia bench`) enregistre le débit pour une requête et pour 16 en parallèle, avec la configuration du moment. La console affiche l'historique et met en évidence le meilleur résultat. La configuration la plus rapide dépend du modèle et de votre usage : un utilisateur seul, ou beaucoup de requêtes.
 
 ## Optimisations
 

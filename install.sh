@@ -243,7 +243,14 @@ VLLM_KV_DTYPE="auto"
 # Reglages de performance (console web, onglet Modele & inference)
 VLLM_MAX_SEQS=""
 VLLM_MAX_BATCH_TOKENS="8192"
+# Decodage speculatif : non | ngram | eagle3 | mtp
 VLLM_SPECULATIF="non"
+VLLM_SPEC_BROUILLON=""
+VLLM_SPEC_TOKENS="3"
+# Ordonnancement asynchrone : auto (actif dans vLLM >= 0.14) | non
+VLLM_ASYNC="auto"
+# Repartition : tp (modele coupe sur les cartes) | dp (une copie par carte)
+VLLM_REPARTITION="tp"
 # Nombre de cartes sur lesquelles le modele est reparti
 VLLM_TP="$TP"
 # Part de la memoire graphique reservee a vLLM (poids + cache KV)

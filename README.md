@@ -16,7 +16,8 @@ Un modèle open source tourne en local avec **vLLM**, réparti sur les deux cart
 | Commande `ia` | Assistant en terminal : local par défaut, cloud en renfort. |
 | Open WebUI | Interface de discussion : `http://<machine>:3000`. |
 | API distante | `https://<machine>/v1`, compatible OpenAI, protégée par clés (passerelle nginx). |
-| Pare-feu | Console, API, Open WebUI et SSH réservés aux réseaux privés ; tout le reste fermé. |
+| Statistiques Grafana | `https://<machine>:3001` : débit, latences, requêtes, cartes, système, sur 90 jours. |
+| Pare-feu | Console, API, Open WebUI, Grafana et SSH réservés aux réseaux privés ; tout le reste fermé. |
 | Alertes | Sur téléphone (ntfy, Telegram) ou par e-mail : panne de vLLM, carte absente ou trop chaude, disque plein, échecs. |
 
 ## Installation
@@ -167,6 +168,30 @@ sudo ia-api cle-creer <nom>
 sudo ia-api cle-supprimer <nom>
 ```
 
+## Statistiques (Grafana)
+
+Ouvrez `https://<adresse de la machine>:3001`, ou cliquez sur « Ouvrir les statistiques » dans la console. Le compte est `admin` ; son mot de passe est affiché dans la console (tableau de bord, carte « Statistiques ») et par :
+```bash
+sudo ia-stats etat
+```
+
+Le tableau de bord « IA-Station » s'ouvre directement, en français, actualisé toutes les 10 secondes :
+
+| Partie | Graphiques |
+|---|---|
+| Inférence (vLLM) | Tokens générés par seconde, vitesse d'un flux, délai avant le premier token, requêtes en cours et en attente, cache KV, latences (médiane et 95 %), cache de préfixes, taux d'acceptation du décodage spéculatif |
+| Cartes graphiques | Température, consommation et limite, utilisation, mémoire, fréquences, ventilateurs, liaison PCIe, pour chaque carte |
+| Système | Processeur (utilisation, température), mémoire vive, réseau, disque, durée de fonctionnement |
+| IA-Station | Problèmes signalés par les alertes, pare-feu, remplissage du point de retour, dernière mesure de `ia bench` |
+
+**Comment ça marche :**
+- **Prometheus** relève toutes les 15 secondes les mesures de vLLM, de la machine (node-exporter) et des cartes (`ia-metriques`, qui lit `nvidia-smi` et fonctionne avec les GeForce) ;
+- **historique** : 90 jours, 5 Go au plus, dans `/opt/ia/prometheus` ;
+- **accès réseau** : seul Grafana est joignable, en HTTPS (même certificat que la console), et le pare-feu le réserve aux réseaux autorisés ;
+- **tableaux personnels** : vous pouvez en créer d'autres dans Grafana ; ils sont conservés lors des mises à jour.
+
+Mise à jour : console, onglet « Mises à jour », carte « Statistiques ». Les statistiques se désactivent depuis la console ou à l'installation (`--sans-stats`) : elles consomment environ 300 Mo de mémoire vive et presque pas de processeur.
+
 ## Pare-feu
 
 Tous les ports de la machine sont fermés, sauf ceux-ci, ouverts **aux réseaux privés seulement** (box, réseau d'entreprise, VPN de type Tailscale) :
@@ -177,6 +202,7 @@ Tous les ports de la machine sont fermés, sauf ceux-ci, ouverts **aux réseaux 
 | 8443 | Console d'administration |
 | 443 (et 8080 si activé) | API distante |
 | 3000 | Open WebUI |
+| 3001 | Statistiques Grafana |
 
 vLLM (port 8000) n'est jamais joignable depuis le réseau. Les connexions sortantes ne sont pas filtrées : téléchargement des modèles, mises à jour, cloud.
 

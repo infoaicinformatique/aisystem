@@ -206,6 +206,8 @@ ACTIONS = {
     "instantane_retour": ("Retour à l'état d'avant la mise à jour", commande("ia-instantane", "retour")),
     "instantane_supprimer": ("Validation de la mise à jour", commande("ia-instantane", "supprimer")),
     "alertes_tester": ("Envoi d'une alerte d'essai", commande("ia-alertes", "tester")),
+    "maj_stats": ("Mise à jour des statistiques (Grafana)", commande("ia-maj-systeme", "--stats")),
+    "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
 }
 
 
@@ -371,6 +373,13 @@ def config_alertes():
     return {k: (bool(v) if k in SECRETS_ALERTES else v) for k, v in c.items()}
 
 
+def etat_stats():
+    try:
+        return json.loads(executer(commande("ia-stats", "etat", "--json"), timeout=20) or "null")
+    except ValueError:
+        return None
+
+
 def etat_parefeu():
     try:
         return json.loads(executer(commande("ia-parefeu", "etat", "--json"), timeout=15) or "null")
@@ -431,7 +440,7 @@ def configuration():
         "cloud": {"cle": ("..." + cle[-4:]) if cle else None},
         "api": {"cles": cles_api()},
         "mesures": historique_mesures(),
-        "parefeu": etat_parefeu(), "alertes": config_alertes(),
+        "parefeu": etat_parefeu(), "alertes": config_alertes(), "stats": etat_stats(),
     }
 
 
@@ -808,6 +817,10 @@ class Console(http.server.BaseHTTPRequestHandler):
                     ecrire_conf(F_STATION, {k: avant.get(k, "") for k in modifs})
                     return self.json({"erreur": (erreurs or sortie or "échec")[-400:]}, 400)
                 return self.json({"message": "Pare-feu désactivé." if modifs["IA_PAREFEU"] == "non" else "Pare-feu appliqué."})
+            if url.path == "/api/config/stats":
+                ecrire_conf(F_STATION, {"IA_STATS": choix(d.get("active"), OUI_NON, "Statistiques")})
+                return self.tache("stats_appliquer", "Statistiques : " + ("activation" if d.get("active") == "oui" else "désactivation"),
+                                  commande("ia-stats", "appliquer"))
             if url.path == "/api/config/alertes":
                 ecrire_conf(F_ALERTES, valider_alertes(d), mode=0o600)
                 return self.json({"message": "Réglages des alertes enregistrés. Envoyez un essai pour vérifier."})
@@ -908,6 +921,16 @@ PAGE = """<!doctype html>
         <div class="carte"><h2>Système</h2><dl id="systeme"></dl></div>
         <div class="carte"><h2>Mises à jour</h2><dl id="resume-maj"></dl>
           <div class="boutons"><button data-onglet-lien="maj">Gérer les mises à jour</button></div></div>
+      </div>
+      <div class="carte"><h2>Statistiques</h2>
+        <p class="discret">Historique et graphiques Grafana : débit en tokens/s, latences, requêtes, cache, températures, consommation, mémoire des cartes, processeur, réseau. 90 jours conservés.</p>
+        <dl id="etat-stats"></dl>
+        <div class="boutons">
+          <a class="bouton principal" id="lien-grafana" target="_blank" rel="noopener">Ouvrir les statistiques</a>
+          <button type="button" id="voir-mdp-grafana">Afficher le mot de passe</button>
+          <button data-action="stats_mdp" id="btn-mdp-grafana" data-confirmer="Créer un nouveau mot de passe pour Grafana ? L'ancien ne fonctionnera plus.">Nouveau mot de passe</button>
+          <button type="button" id="basculer-stats"></button>
+        </div>
       </div>
       <div class="carte"><h2>Recette</h2>
         <p class="discret" id="bilan-recette">Vérification complète de la machine : cartes, pilote, vLLM, réponses, performances, console, API, services.</p>
@@ -1037,6 +1060,8 @@ PAGE = """<!doctype html>
           <button data-action="vllm_retour" data-confirmer="Revenir à la version précédente de vLLM ?">Version précédente</button></div>
         <div class="carte"><h3>Open WebUI</h3><p class="discret">Interface de discussion. Les conversations sont conservées.</p>
           <button data-action="maj_webui">Mettre à jour</button></div>
+        <div class="carte"><h3>Statistiques</h3><p class="discret">Grafana et Prometheus. L'historique et les tableaux sont conservés.</p>
+          <button data-action="maj_stats">Mettre à jour</button></div>
         <div class="carte"><h3>SDK Anthropic</h3><p class="discret">Utilise par la commande « ia » pour le cloud.</p>
           <button data-action="maj_sdk">Mettre à jour</button></div>
       </div>
@@ -1240,7 +1265,7 @@ button.petit{padding:4px 10px}button:disabled{opacity:.5;cursor:wait}
 .note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
 .liste{margin:0 0 16px;padding-left:20px;color:var(--discret)}
 a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}
-a.bouton:hover{border-color:var(--accent)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
+a.bouton:hover{border-color:var(--accent)}a.bouton.principal{background:var(--accent);border-color:var(--accent);color:var(--accent-texte)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
 .cle{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--bord)}
 .cle:last-child{border-bottom:0}.carte h3{margin-top:20px}
 .mesures{width:100%;border-collapse:collapse;font-size:13.5px;margin:8px 0;font-variant-numeric:tabular-nums}
@@ -1441,7 +1466,7 @@ async function chargerConfig() {
   fr.reflexion.checked = ia.IA_REFLEXION_LOCALE === 'oui'; fr.juge.value = ia.IA_JUGE || 'local'; fr.seuil.value = ia.IA_SEUIL_JUGE || 3;
   fr.modele_cloud.value = ia.IA_MODELE_CLOUD || c.modeles_cloud[0]; fr.effort.value = ia.IA_EFFORT_CLOUD || 'medium';
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
-  afficherApi(c); afficherSecurite(c);
+  afficherApi(c); afficherSecurite(c); afficherStats(c.stats);
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
 async function aideLimite() {
@@ -1579,6 +1604,24 @@ function afficherSecurite(c) {
       const cb = document.createElement('input'); cb.type = 'checkbox'; cb.name = 'effacer_' + champ;
       l.append(cb, document.createTextNode(' effacer la valeur enregistrée')); etat.append(l); }
   }
+}
+function afficherStats(st) {
+  const actif = st && st.active, ok = actif && st.grafana === 'running';
+  dl($('#etat-stats'), !st ? [['État', 'indisponible', 'etat-ko']] : !actif ? [['État', 'désactivées']] : [
+    ['État', ok ? 'en service' : 'Grafana : ' + st.grafana, ok ? 'etat-ok' : 'etat-ko'],
+    ['Collecte', st.prometheus === 'running' && st.systeme === 'running' && st.metriques !== 'failed' ? 'active' : 'incomplète (voir la recette)',
+      st.prometheus === 'running' ? '' : 'etat-att'],
+    ['Adresse', `https://${location.hostname}:${st.port}`], ['Compte', 'admin'], ['Mot de passe', '••••••••••']]);
+  $('#lien-grafana').href = st ? `https://${location.hostname}:${st.port}/` : '#';
+  $('#lien-grafana').hidden = $('#voir-mdp-grafana').hidden = $('#btn-mdp-grafana').hidden = !actif;
+  $('#basculer-stats').textContent = actif ? 'Désactiver' : 'Activer les statistiques';
+  $('#basculer-stats').className = actif ? '' : 'principal';
+  $('#voir-mdp-grafana').onclick = () => { const dd = [...$('#etat-stats').querySelectorAll('dd')].pop();
+    if (dd && st) dd.textContent = dd.textContent.startsWith('•') ? st.mot_de_passe : '••••••••••'; };
+  $('#basculer-stats').onclick = () => {
+    if (actif && !confirm('Désactiver les statistiques ? L\'historique est conservé et revient si vous les réactivez.')) return;
+    lancerTache(api('/api/config/stats', {active: actif ? 'non' : 'oui'}).then(r => { setTimeout(chargerConfig, 20000); return r; }));
+  };
 }
 function majChampReseaux() { $('#champ-reseaux').hidden = $('#f-parefeu').mode.value !== 'liste'; }
 $('#f-parefeu').mode.onchange = majChampReseaux;

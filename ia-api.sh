@@ -142,6 +142,7 @@ case "${1:-}" in
     if [ -z "${IA_NGINX_TEST:-}" ]; then
       [ -f "$SITE" ] && recharger_nginx
       systemctl --no-block restart ia-console 2>/dev/null || true
+      [ -x "${IA_BIN:-/usr/local/bin}/ia-stats" ] && "${IA_BIN:-/usr/local/bin}/ia-stats" certificat || true
     fi ;;
   *) sed -n '2,17p' "$0"; exit 1 ;;
 esac

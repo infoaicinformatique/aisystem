@@ -7,6 +7,7 @@
 #     --profil rapide|equilibre|qualite       modele de depart (defaut : equilibre)
 #     --limite-puissance <watts>              plafond de consommation par carte (ex. 450)
 #     --sans-webui                            pas d'interface web
+#     --sans-stats                            pas de statistiques Grafana
 #     --noyau-standard                        garder le noyau d'origine (defaut : noyau HWE, plus recent)
 #     --redemarrer-auto                       redemarre seul si le pilote vient d'etre installe
 #
@@ -21,17 +22,18 @@ set -Eeuo pipefail
 # Pas de point de retour automatique (crochet apt d'ia-instantane) pendant l'installation
 export IA_SANS_POINT=1
 
-DRY=0 WEBUI=1 PROFIL=equilibre LIMITE_W="" AUTO_REBOOT=0 REPRISE=0 HWE=oui
+DRY=0 WEBUI=1 STATS=1 PROFIL=equilibre LIMITE_W="" AUTO_REBOOT=0 REPRISE=0 HWE=oui
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
     --sans-webui) WEBUI=0 ;;
+    --sans-stats) STATS=0 ;;
     --noyau-standard) HWE=non ;;
     --profil) PROFIL="${2:?profil manquant}"; shift ;;
     --limite-puissance) LIMITE_W="${2:?nombre de watts manquant}"; shift ;;
     --redemarrer-auto) AUTO_REBOOT=1 ;;
     --reprise) REPRISE=1 ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "Option inconnue : $1" >&2; exit 1 ;;
   esac
   shift
@@ -40,7 +42,7 @@ done
 ICI="$(cd "$(dirname "$0")" && pwd)"
 SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh
-         ia-parefeu.sh ia-alertes.py)
+         ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -97,6 +99,8 @@ IA_API_HTTP="non"
 IA_PAREFEU="oui"
 IA_PAREFEU_RESEAUX="local"
 IA_PAREFEU_API_PARTOUT="non"
+# Statistiques Grafana (https://<machine>:3001)
+IA_STATS="$( [ "$STATS" = 1 ] && echo oui || echo non )"
 EOF
 elif [ -n "$LIMITE_W" ] && [ "$DRY" = 0 ]; then
   sed -i "s/^IA_LIMITE_W=.*/IA_LIMITE_W=\"$LIMITE_W\"/" /etc/ia/station.conf
@@ -105,6 +109,9 @@ fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_PAREFEU=' /etc/ia/station.conf; then
   printf '%s\n' '# Pare-feu : SSH, console, API et Open WebUI accessibles depuis les reseaux prives seulement' \
     'IA_PAREFEU="oui"' 'IA_PAREFEU_RESEAUX="local"' 'IA_PAREFEU_API_PARTOUT="non"' >> /etc/ia/station.conf
+fi
+if [ "$DRY" = 0 ] && ! grep -q '^IA_STATS=' /etc/ia/station.conf; then
+  printf '%s\n' '# Statistiques Grafana (https://<machine>:3001)' "IA_STATS=\"$( [ "$STATS" = 1 ] && echo oui || echo non )\"" >> /etc/ia/station.conf
 fi
 if [ ! -f /etc/ia/alertes.conf ]; then
   ecrire /etc/ia/alertes.conf 600 <<'EOF'
@@ -292,11 +299,12 @@ EOF
 EOF
 fi
 run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu; do
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats; do
   run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
 done
 run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
 run install -m 755 /opt/ia-station/ia-alertes.py /usr/local/bin/ia-alertes
+run install -m 755 /opt/ia-station/ia-metriques.py /usr/local/bin/ia-metriques
 run mkdir -p /opt/ia/huggingface /opt/ia/cache/vllm /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
 
 ecrire /etc/systemd/system/vllm.service <<'EOF'
@@ -398,6 +406,19 @@ AccuracySec=15s
 
 [Install]
 WantedBy=timers.target
+EOF
+ecrire /etc/systemd/system/ia-metriques.service <<'EOF'
+[Unit]
+Description=IA-Station : mesures des cartes graphiques et de la machine pour les statistiques (Prometheus)
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/ia-metriques
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
 EOF
 ecrire /etc/systemd/system/ia-parefeu.service <<'EOF'
 [Unit]
@@ -538,6 +559,13 @@ run rm -f /etc/nginx/sites-enabled/default
 run systemctl enable nginx
 run /usr/local/bin/ia-api appliquer
 
+# ------------------------------------------------------------------ statistiques
+if [ "$STATS" = 1 ] || grep -q '^IA_STATS="oui"' /etc/ia/station.conf 2>/dev/null; then
+  etape "Statistiques : Grafana (https://<machine>:3001) et Prometheus"
+  if [ "$DRY" = 1 ]; then note "[simulation] ia-stats appliquer"
+  else run /usr/local/bin/ia-stats appliquer || note "Statistiques indisponibles pour l'instant (sudo ia-stats appliquer)"; fi
+fi
+
 # ------------------------------------------------------------------ pare-feu
 etape "Pare-feu : acces reserve aux reseaux prives"
 if [ "$DRY" = 1 ]; then
@@ -605,6 +633,8 @@ note "Mises a jour vLLM : automatiques chaque nuit."
 note "Recette automatique des que le modele est charge (resultat sur l'ecran de connexion ; sudo ia-recette)."
 [ "$WEBUI" = 1 ] && note "Interface web : http://localhost:3000"
 note "API distante : https://${IP:-<adresse>}/v1 (creez une cle dans la console, onglet API distante)"
+grep -q '^IA_STATS="oui"' /etc/ia/station.conf 2>/dev/null && \
+  note "Statistiques : https://${IP:-<adresse>}:3001 (compte admin, mot de passe : sudo ia-stats etat, ou la console)"
 note "Pare-feu : acces depuis les reseaux prives seulement. Alertes sur telephone : console, onglet Securite & alertes."
 note "Cloud : ajoutez votre cle dans $CONF_UTIL"
 exit 0

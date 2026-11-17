@@ -7,6 +7,7 @@
 #   ia-maj-systeme --vllm       derniere version stable de vLLM (testee, retour arriere si echec)
 #   ia-maj-systeme --webui      derniere version d'Open WebUI
 #   ia-maj-systeme --sdk        SDK Python d'Anthropic (commande « ia »)
+#   ia-maj-systeme --stats      statistiques : Grafana, Prometheus (historique conserve)
 #   ia-maj-systeme --tout       tout ce qui precede, dans le bon ordre
 #
 # Le pilote et le noyau ne sont actifs qu'apres un redemarrage : dans ce cas, la mise a jour
@@ -100,6 +101,11 @@ maj_webui() {
   echo "Open WebUI a jour (conversations conservees)."
 }
 
+maj_stats() {
+  etape "Statistiques (Grafana, Prometheus)"
+  "$BIN/ia-stats" maj
+}
+
 maj_sdk() {
   etape "SDK Anthropic (commande ia)"
   /opt/ia/venv/bin/pip install -q --upgrade anthropic
@@ -136,13 +142,14 @@ case "${1:-}" in
   --vllm) maj_vllm ;;
   --webui) maj_webui ;;
   --sdk) maj_sdk ;;
+  --stats) maj_stats ;;
   --tout)
     # D'abord ce qui a son propre retour arriere (et dont les images Docker rempliraient le point
     # de retour), puis le point de retour et le systeme, le noyau et le pilote
-    maj_sdk; maj_webui; maj_vllm; maj_systeme; maj_pilote
+    maj_sdk; maj_webui; maj_stats; maj_vllm; maj_systeme; maj_pilote
     verifier >/dev/null
     etape "Termine"
     redemarrage_requis && echo "Redemarrez la machine pour activer le nouveau noyau ou pilote." || echo "Tout est a jour."
     ;;
-  *) sed -n '2,13p' "$0"; exit 1 ;;
+  *) sed -n '2,14p' "$0"; exit 1 ;;
 esac

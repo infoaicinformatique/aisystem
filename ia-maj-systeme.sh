@@ -30,7 +30,20 @@ redemarrage_requis() { [ -f /var/run/reboot-required ]; }
 marquer_redemarrage() { touch /var/run/reboot-required; echo "IA-Station : $1" >> /var/run/reboot-required.pkgs; }
 gpu_utilisable() { nvidia-smi >/dev/null 2>&1; }   # echoue si pilote et module noyau ne correspondent plus
 
+# Point de retour avant toute mise a jour du systeme, du noyau ou du pilote
+point_de_retour() {
+  [ "${POINT_FAIT:-0}" = 1 ] && return 0
+  etape "Point de retour avant la mise a jour"
+  if "$BIN/ia-instantane" creer "avant la mise à jour du $(date '+%F %H:%M')"; then
+    echo "En cas de probleme : console, onglet Mises a jour, « Revenir a l'etat d'avant »."
+  else
+    echo "ATTENTION : pas de point de retour possible, la mise a jour continue sans filet."
+  fi
+  POINT_FAIT=1
+}
+
 maj_systeme() {
+  point_de_retour
   etape "Paquets Ubuntu"
   local avant; avant=$(paquets_nvidia)
   apt-get update -q
@@ -49,6 +62,7 @@ maj_pilote() {
   local actuel dispo; actuel=$(pilote_installe); dispo=$(pilote_dispo)
   echo "Installe : ${actuel:-aucun}   Plus recent disponible : ${dispo:-aucun}"
   if [ -n "$dispo" ] && [ "$(branche "$dispo")" -gt "$(branche "$actuel")" ]; then
+    point_de_retour
     # Modules signes pour le noyau en place (Secure Boot), sinon DKMS
     local saveur=generic modules
     dpkg -s linux-generic-hwe-24.04 >/dev/null 2>&1 && saveur=generic-hwe-24.04
@@ -119,7 +133,9 @@ case "${1:-}" in
   --webui) maj_webui ;;
   --sdk) maj_sdk ;;
   --tout)
-    maj_systeme; maj_pilote; maj_sdk; maj_webui; maj_vllm
+    # D'abord ce qui a son propre retour arriere (et dont les images Docker rempliraient le point
+    # de retour), puis le point de retour et le systeme, le noyau et le pilote
+    maj_sdk; maj_webui; maj_vllm; maj_systeme; maj_pilote
     verifier >/dev/null
     etape "Termine"
     redemarrage_requis && echo "Redemarrez la machine pour activer le nouveau noyau ou pilote." || echo "Tout est a jour."

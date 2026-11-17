@@ -199,6 +199,10 @@ ACTIONS = {
     "audit": ("Vérification des services actifs", commande("ia-audit")),
     "redemarrer_vllm": ("Redémarrage de vLLM", ["systemctl", "restart", "vllm"]),
     "bench": ("Mesure des performances", commande("ia", "bench")),
+    "recette": ("Recette de la machine", commande("ia-recette")),
+    "instantane_creer": ("Création d'un point de retour", commande("ia-instantane", "creer", "point de retour manuel")),
+    "instantane_retour": ("Retour à l'état d'avant la mise à jour", commande("ia-instantane", "retour")),
+    "instantane_supprimer": ("Validation de la mise à jour", commande("ia-instantane", "supprimer")),
 }
 
 
@@ -324,6 +328,21 @@ def etat_maj():
     except (OSError, ValueError):
         pass
     return e
+
+
+def etat_recette():
+    try:
+        with open(f"{ETAT}/recette/derniere.json", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def etat_instantane():
+    try:
+        return json.loads(executer(commande("ia-instantane", "etat", "--json"), timeout=15) or "null")
+    except ValueError:
+        return None
 
 
 def profils():
@@ -571,7 +590,8 @@ class Console(http.server.BaseHTTPRequestHandler):
         q = parse_qs(url.query)
         if url.path == "/api/etat":
             return self.json({"gpus": etat_gpus(), "vllm": etat_vllm(), "systeme": etat_systeme(),
-                              "maj": etat_maj(), **TACHES.etat(10 ** 9)})
+                              "maj": etat_maj(), "recette": etat_recette(), "instantane": etat_instantane(),
+                              **TACHES.etat(10 ** 9)})
         if url.path == "/api/config":
             return self.json(configuration())
         if url.path == "/api/tache":
@@ -752,6 +772,11 @@ PAGE = """<!doctype html>
         <div class="carte"><h2>Mises à jour</h2><dl id="resume-maj"></dl>
           <div class="boutons"><button data-onglet-lien="maj">Gérer les mises à jour</button></div></div>
       </div>
+      <div class="carte"><h2>Recette</h2>
+        <p class="discret" id="bilan-recette">Vérification complète de la machine : cartes, pilote, vLLM, réponses, performances, console, API, services.</p>
+        <ul id="points-recette" class="liste"></ul>
+        <div class="boutons"><button data-action="recette">Lancer la recette</button></div>
+      </div>
     </section>
 
     <section id="modele" class="onglet" hidden>
@@ -847,6 +872,17 @@ PAGE = """<!doctype html>
     </section>
 
     <section id="maj" class="onglet" hidden>
+      <div class="carte">
+        <h2>Retour arrière système</h2>
+        <p class="discret">Avant chaque mise à jour du système, du noyau ou du pilote, un point de retour est créé. Si la machine fonctionne moins bien ensuite, vous revenez exactement à l'état d'avant. Ce qui a été écrit entre-temps (modèles téléchargés, conversations, journaux) est alors perdu.</p>
+        <dl id="etat-instantane"></dl>
+        <div class="boutons">
+          <button class="danger" data-action="instantane_retour" id="btn-retour" data-confirmer="Revenir à l'état d'avant la mise à jour ? Tout ce qui a été écrit depuis sera perdu. La machine devra redémarrer.">Revenir à l'état d'avant</button>
+          <button data-action="instantane_supprimer" id="btn-valider" data-confirmer="Valider la mise à jour et supprimer le point de retour ?">Valider la mise à jour</button>
+          <button data-action="instantane_creer" id="btn-creer">Créer un point de retour</button>
+        </div>
+        <small>Le point de retour est supprimé automatiquement au bout de 7 jours, ou s'il se remplit à 80 % (il deviendrait inutilisable).</small>
+      </div>
       <div class="carte">
         <h2>État</h2><dl id="detail-maj"></dl>
         <div class="boutons">
@@ -1098,9 +1134,33 @@ async function rafraichir() {
     ['Dernière recherche', dispo ? dispo.date : 'jamais']];
   dl($('#resume-maj'), lignesMaj);
   dl($('#detail-maj'), [...lignesMaj, ['vLLM (nouvelle version)', dispo ? dispo.vllm : null]]);
+  afficherRecette(e.recette); afficherInstantane(e.instantane);
   $('#bandeau').hidden = !s.redemarrage;
   $('#bandeau-texte').textContent = 'Redémarrage nécessaire' + (s.raisons.length ? ' : ' + s.raisons.join(', ') : '') + '.';
   if (e.tache && e.tache.code === null && !suiviTache) suivreTache(e.tache.nom);
+}
+
+function afficherRecette(r) {
+  const liste = $('#points-recette');
+  if (!r) { liste.replaceChildren(); return; }
+  $('#bilan-recette').textContent = `Dernière recette le ${r.date} : ${r.ok} OK, ${r.attention} attention, ${r.echec} échec(s).`;
+  $('#bilan-recette').className = r.echec ? 'etat-ko' : (r.attention ? 'etat-att' : 'etat-ok');
+  liste.replaceChildren(...r.lignes.filter(l => l.statut === 'ECHEC' || l.statut === 'ATTENTION').map(l => {
+    const li = document.createElement('li'); li.textContent = `${l.statut === 'ECHEC' ? 'Échec' : 'Attention'} : ${l.verification} - ${l.detail}`;
+    li.className = l.statut === 'ECHEC' ? 'etat-ko' : 'etat-att'; return li; }));
+}
+function afficherInstantane(i) {
+  const d = $('#etat-instantane'); if (!d) return;
+  const existe = i && i.existe, attente = i && i.en_attente;
+  if (!i || !i.possible) dl(d, [['État', 'indisponible (partition système hors LVM)', 'etat-ko']]);
+  else if (attente) dl(d, [['État', 'retour en attente : redémarrez la machine', 'etat-att']]);
+  else if (i.finalisation) dl(d, [['État', 'retour effectué, finalisation en arrière-plan (quelques minutes)', 'etat-ok']]);
+  else if (existe) dl(d, [['Point de retour', i.libelle], ['Créé le', i.date], ['Noyau à ce moment', i.noyau],
+    ['Rempli à', i.remplissage + ' %', i.remplissage >= 60 ? 'etat-att' : ''], ...(i.invalide ? [['État', 'plein, inutilisable', 'etat-ko']] : [])]);
+  else dl(d, [['Point de retour', 'aucun'], ['Espace réservé', (i.reserve_go ?? '?') + ' Go']]);
+  if (i && i.retour_effectue) d.append(...(() => { const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = 'Dernier retour'; dd.textContent = i.retour_effectue; return [dt, dd]; })());
+  $('#btn-retour').hidden = !existe || i.invalide; $('#btn-valider').hidden = !existe; $('#btn-creer').hidden = !i || !i.possible || attente || i.finalisation;
 }
 
 // ---------------------------------------------------------------- taches

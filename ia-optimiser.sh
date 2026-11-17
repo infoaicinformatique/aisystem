@@ -124,7 +124,7 @@ INUTILES=(
   sysstat.service sysstat-collect.timer sysstat-summary.timer               # statistiques toutes les 10 min
   motd-news.timer ua-timer.timer update-notifier-download.timer update-notifier-motd.timer
   man-db.timer fwupd-refresh.timer pollinate.service
-  e2scrub_all.timer e2scrub_reap.service    # instantanes LVM : impossibles une fois le disque entierement alloue
+  e2scrub_all.timer e2scrub_reap.service    # ses instantanes LVM consommeraient la reserve du retour arriere
 )
 # Ces services se relancent a la demande via D-Bus : il faut les masquer, pas seulement les arreter
 MASQUES=(packagekit.service udisks2.service fwupd.service)

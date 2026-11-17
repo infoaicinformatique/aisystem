@@ -37,7 +37,7 @@ done
 
 ICI="$(cd "$(dirname "$0")" && pwd)"
 SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
-         ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh)
+         ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -96,22 +96,27 @@ elif [ -n "$LIMITE_W" ] && [ "$DRY" = 0 ]; then
 fi
 
 # ------------------------------------------------------------------ espace disque
-# L'installeur d'Ubuntu ne donne a la partition systeme (LVM) que la moitie du disque.
-# Les modeles (33 a 70 Go chacun) et les images Docker ont besoin de tout l'espace.
-etape "Espace disque : partition systeme etendue a tout le disque"
+# L'installeur d'Ubuntu ne donne a la partition systeme (LVM) que la moitie du disque. Les modeles
+# (33 a 70 Go chacun) et les images Docker ont besoin de place : on l'agrandit, en gardant une
+# reserve (10 % du disque, entre 8 et 40 Go) pour le point de retour pris avant les mises a jour.
+etape "Espace disque : partition systeme agrandie, reserve pour le retour arriere"
 RACINE=$(findmnt -no SOURCE / 2>/dev/null || true)
 if [ "$DRY" = 1 ]; then
-  note "[simulation] lvextend -r -l +100%FREE <volume racine> si de l'espace LVM est libre"
+  note "[simulation] lvextend -r -L +<espace libre - reserve> <volume racine>"
 elif [ -n "$RACINE" ] && lvs "$RACINE" >/dev/null 2>&1; then
   VG=$(lvs --noheadings -o vg_name "$RACINE" | tr -d ' ')
-  LIBRE=$(vgs --noheadings --units g --nosuffix -o vg_free "$VG" | tr -d ' ')
-  if awk -v l="$LIBRE" 'BEGIN { exit !(l + 0 > 1) }'; then
-    lvextend -r -l +100%FREE "$RACINE" >/dev/null && note "Partition systeme agrandie de ${LIBRE} Go : $(df -h --output=size / | tail -1 | tr -d ' ') au total"
+  # LC_ALL=C : sinon LVM ecrit « 40,00 » en francais
+  TOTAL=$(LC_ALL=C vgs --noheadings --units g --nosuffix -o vg_size "$VG" | tr -d ' ' | cut -d. -f1)
+  LIBRE=$(LC_ALL=C vgs --noheadings --units g --nosuffix -o vg_free "$VG" | tr -d ' ' | cut -d. -f1)
+  RESERVE=$(( TOTAL / 10 )); [ "$RESERVE" -gt 40 ] && RESERVE=40; [ "$RESERVE" -lt 8 ] && RESERVE=8
+  AJOUT=$(( LIBRE - RESERVE ))
+  if [ "$AJOUT" -gt 1 ]; then
+    lvextend -r -L "+${AJOUT}G" "$RACINE" >/dev/null && note "Partition systeme agrandie de ${AJOUT} Go ($(df -h --output=size / | tail -1 | tr -d ' ') au total), ${RESERVE} Go reserves au retour arriere"
   else
-    note "Deja a la taille maximale ($(df -h --output=size / | tail -1 | tr -d ' '))"
+    note "Partition systeme deja agrandie ($(df -h --output=size / | tail -1 | tr -d ' ')), ${LIBRE} Go libres pour le retour arriere"
   fi
 else
-  note "Partition systeme hors LVM : rien a faire ($(df -h --output=avail / | tail -1 | tr -d ' ') libres)"
+  note "Partition systeme hors LVM : retour arriere systeme indisponible ($(df -h --output=avail / | tail -1 | tr -d ' ') libres)"
 fi
 
 # ------------------------------------------------------------------ acces Internet
@@ -266,7 +271,7 @@ EOF
 EOF
 fi
 run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit; do
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette; do
   run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
 done
 run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
@@ -313,8 +318,46 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+ecrire /etc/systemd/system/ia-instantane-surveiller.service <<'EOF'
+[Unit]
+Description=IA-Station : termine un retour arriere, supprime un point de retour presque plein ou trop ancien
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-instantane surveiller
+EOF
+ecrire /etc/systemd/system/ia-instantane-surveiller.timer <<'EOF'
+[Unit]
+Description=IA-Station : surveillance horaire du point de retour systeme
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target
+EOF
+ecrire /etc/systemd/system/ia-recette-initiale.service <<'EOF'
+[Unit]
+Description=IA-Station : recette apres l'installation (une seule fois)
+After=vllm.service ia-console.service nginx.service
+Wants=vllm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-recette --attendre --banniere
+ExecStartPost=/bin/systemctl disable ia-recette-initiale.service
+StandardOutput=append:/var/log/ia-station.log
+StandardError=append:/var/log/ia-station.log
+TimeoutStartSec=infinity
+SuccessExitStatus=1
+
+[Install]
+WantedBy=multi-user.target
+EOF
 run systemctl daemon-reload
 run systemctl enable --now ia-maj-vllm.timer
+run systemctl enable --now ia-instantane-surveiller.timer
 
 if [ "$DRY" = 0 ] && ! grep -q '^VLLM_MODELE="..*"' /etc/ia/vllm.conf; then
   /usr/local/bin/ia-modele "$PROFIL" >/dev/null
@@ -466,6 +509,9 @@ run rm -f /var/lib/ia/reprise
 run systemctl disable ia-station-reprise.service
 run systemctl enable vllm
 run systemctl restart vllm
+# Recette complete des que vLLM a charge le modele ; resultat sur l'ecran de connexion
+run systemctl enable ia-recette-initiale.service
+run systemctl start --no-block ia-recette-initiale.service
 
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 if [ -f /root/ia-console-mot-de-passe.txt ]; then
@@ -479,6 +525,7 @@ note "vLLM charge le modele sur $TP carte(s) : comptez quelques minutes (journal
 note "Ensuite :  ia \"bonjour\"     ia statut     ia bench"
 note "Tout se regle depuis la console : modele, performances, optimisations, mises a jour."
 note "Mises a jour vLLM : automatiques chaque nuit."
+note "Recette automatique des que le modele est charge (resultat sur l'ecran de connexion ; sudo ia-recette)."
 [ "$WEBUI" = 1 ] && note "Interface web : http://localhost:3000"
 note "API distante : https://${IP:-<adresse>}/v1 (creez une cle dans la console, onglet API distante)"
 note "Cloud : ajoutez votre cle dans $CONF_UTIL"

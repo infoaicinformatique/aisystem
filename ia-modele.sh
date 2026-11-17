@@ -40,6 +40,7 @@ if [ $# -eq 0 ]; then
   echo
   echo "Usage : sudo ia-modele <profil>   ou   sudo ia-modele <depot HF> [contexte] [options vLLM]"
   echo "Plus simple : la console web, onglet « Modele & inference »."
+  echo "Reglages calcules pour les modeles deja telecharges : ia-prereglages"
   exit 0
 fi
 

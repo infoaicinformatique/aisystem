@@ -103,6 +103,38 @@ Testé sur une installation réelle de l'ISO :
 - **Retour après une mise à jour du noyau.** Installation du noyau 7.0, d'un paquet et d'un fichier témoins, redémarrage sur le nouveau noyau, retour arrière, puis redémarrage. La machine est revenue sur son noyau 6.8 et les trois témoins avaient disparu.
 - **Coupure de courant.** Une coupure de courant juste après la demande de retour ne l'empêche pas : il s'effectue au démarrage suivant.
 
+## Sauvegarde de la configuration
+
+Le retour arrière protège d'une mauvaise mise à jour, mais pas d'une panne de disque ni d'une réinstallation. Pour cela, faites une **sauvegarde** : console, onglet « Mises à jour », carte « Sauvegarde de la configuration ».
+
+**Contenu :**
+- tous les réglages : modèle et préréglages, console (mot de passe et certificat), clés de l'API, pare-feu, alertes, Grafana ;
+- la clé Anthropic de la commande `ia` ;
+- les mesures et recettes ;
+- les conversations et documents d'Open WebUI (facultatif) ;
+- les tableaux et comptes Grafana.
+
+Les modèles n'y sont pas, car ils se retéléchargent, ni l'historique des statistiques. Une sauvegarde pèse donc peu.
+
+**Chiffrement :** AES-256, avec une clé dérivée de votre mot de passe. Le mot de passe n'est conservé nulle part : sans lui, la sauvegarde est illisible, y compris pour vous. Les 10 dernières sauvegardes sont gardées dans `/var/lib/ia/sauvegardes`. **Téléchargez-les** depuis la console pour les garder hors de la machine.
+
+**Restaurer**, sur cette machine ou sur une nouvelle installation :
+1. Si la sauvegarde vient d'ailleurs, envoyez le fichier `.sauvegarde` depuis la console.
+2. Cliquez sur « Restaurer » et donnez son mot de passe.
+3. IA-Station fait d'abord une sauvegarde de l'état actuel, puis restaure tout et réapplique les réglages. Il garde ce qui dépend de la machine : version de vLLM, nombre de cartes, utilisateur. Il refuse un pare-feu qui couperait votre accès.
+4. La console redémarre : reconnectez-vous avec le mot de passe de console de la sauvegarde.
+
+En ligne de commande :
+```bash
+sudo ia-sauvegarde creer
+```
+```bash
+sudo ia-sauvegarde liste
+```
+```bash
+sudo ia-sauvegarde restaurer <fichier>
+```
+
 ## Console web d'administration
 
 Ouvrez `https://<adresse de la machine>:8443`.
@@ -265,6 +297,31 @@ Tous les dépôts ont été vérifiés sur huggingface.co : ils sont publics et 
 | `equilibre-4bits` | Qwen3-32B (4 bits, environ 19 Go) | de justesse | Plus rapide que le FP8, légère perte de qualité. |
 | `equilibre-nvfp4` | Qwen3-32B (NVFP4, le format 4 bits natif des RTX 50xx) | de justesse | Expérimental : à valider avec la mesure des performances. |
 | `qualite` | Qwen2.5-72B-Instruct (AWQ 4 bits) | non | Meilleure qualité, plus lent. Cache KV en FP8 pour tenir 32k tokens. |
+
+## Gestion des modèles
+
+Console, onglet « Modèle & inférence », carte « Gestion des modèles » :
+- **Place sur le disque** : espace libre et modèles présents, avec leur taille réelle.
+- **Catalogue** : 17 modèles vérifiés, publics, qui tiennent sur les deux cartes. Généralistes (Qwen3-32B en FP8, 4 bits, NVFP4), rapides (Qwen3-30B-A3B, gpt-oss-20b), raisonnement, code, qualité (72B, Llama 3.3 70B), vision (Qwen3-VL, Gemma 3) et brouillons EAGLE-3. Un modèle sans assez de place est grisé.
+- **Autre dépôt Hugging Face** : n'importe quel modèle, en saisissant son nom (Organisation/Modèle).
+- **Téléchargement en arrière-plan** : progression, débit, temps restant. Il peut être arrêté, puis repris là où il s'était arrêté. Un seul à la fois ; la console reste utilisable pendant ce temps.
+- **Suppression** d'un modèle inutilisé, qui libère réellement la place. Le modèle en service ne peut pas être supprimé.
+- **Jeton Hugging Face** pour les modèles à accès restreint (Llama, Gemma d'origine...) : enregistré dans `/etc/ia/vllm.env`, lisible par root seulement.
+
+Avant de télécharger, IA-Station vérifie l'accès au dépôt et la place libre, en gardant 10 Go de marge. Seuls les fichiers utiles à vLLM sont récupérés : pas les doublons « original/ » ni les formats GGUF. Le téléchargement se fait avec la même bibliothèque que vLLM (dans son image), donc vLLM retrouve le modèle tel quel au démarrage.
+
+Une fois téléchargé, le modèle apparaît dans « Modèles installés : préréglages », prêt à être appliqué.
+
+En ligne de commande :
+```bash
+ia-modeles
+```
+```bash
+sudo ia-modeles telecharger Qwen/Qwen3-14B-FP8
+```
+```bash
+sudo ia-modeles supprimer Qwen/Qwen3-14B-FP8
+```
 
 ## Préréglages des modèles installés
 

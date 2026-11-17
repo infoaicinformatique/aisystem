@@ -9,6 +9,7 @@ pour pouvoir appliquer les reglages : elle n'execute que des actions predefinies
 avec des valeurs verifiees, jamais de commande libre.
 """
 import getpass
+import glob
 import hashlib
 import ipaddress
 import hmac
@@ -21,6 +22,7 @@ import secrets
 import shutil
 import ssl
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -373,6 +375,44 @@ def config_alertes():
     return {k: (bool(v) if k in SECRETS_ALERTES else v) for k, v in c.items()}
 
 
+def lancer_outil(*cmd, timeout=90):
+    """Lance un outil d'IA-Station ; renvoie (code, sortie, erreurs)."""
+    try:
+        r = subprocess.run(commande(*cmd), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def json_outil(*cmd, timeout=60):
+    try:
+        return json.loads(executer(commande(*cmd), timeout=timeout) or "null")
+    except ValueError:
+        return None
+
+
+def etat_telechargements():
+    """Progression des telechargements (fichiers tenus a jour par ia-modeles), lue a chaque rafraichissement."""
+    res = []
+    for f in sorted(glob.glob(f"{ETAT}/telechargements/*.json")):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                e = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if e.get("etat") == "en_cours" and e.get("pid"):
+            try:
+                os.kill(int(e["pid"]), 0)
+            except (OSError, ValueError):
+                e["etat"], e["message"] = "echec", "interrompu : relancez pour reprendre"
+        res.append({k: e.get(k) for k in ("depot", "etat", "total", "recu", "message", "maj")})
+    return res
+
+
+DOSSIER_SAUVEGARDES = f"{ETAT}/sauvegardes"
+NOM_SAUVEGARDE = r"[A-Za-z0-9._-]{1,120}\.sauvegarde"
+
+
 def prereglages_installes():
     try:
         return json.loads(executer(commande("ia-prereglages", "--json"), timeout=40) or "null")
@@ -449,6 +489,8 @@ def configuration():
         "mesures": historique_mesures(),
         "parefeu": etat_parefeu(), "alertes": config_alertes(), "stats": etat_stats(),
         "installes": prereglages_installes(),
+        "modeles": json_outil("ia-modeles", "liste", "--json"),
+        "sauvegardes": json_outil("ia-sauvegarde", "liste", "--json") or [],
     }
 
 
@@ -716,12 +758,27 @@ class Console(http.server.BaseHTTPRequestHandler):
         if url.path == "/api/etat":
             return self.json({"gpus": etat_gpus(), "vllm": etat_vllm(), "systeme": etat_systeme(),
                               "maj": etat_maj(), "recette": etat_recette(), "instantane": etat_instantane(),
-                              "alertes": etat_alertes(),
+                              "alertes": etat_alertes(), "telechargements": etat_telechargements(),
                               **TACHES.etat(10 ** 9)})
         if url.path == "/api/config":
             return self.json({**configuration(), "client": self.client_address[0]})
         if url.path == "/api/tache":
             return self.json(TACHES.etat(int((q.get("depuis") or ["0"])[0] or 0)))
+        if url.path == "/api/sauvegarde/fichier":
+            nom = (q.get("nom") or [""])[0]
+            chemin = os.path.join(DOSSIER_SAUVEGARDES, nom)
+            if not re.fullmatch(NOM_SAUVEGARDE, nom) or not os.path.isfile(chemin):
+                return self.json({"erreur": "sauvegarde introuvable"}, 404)
+            taille = os.path.getsize(chemin)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(taille))
+            self.send_header("Content-Disposition", f'attachment; filename="{nom}"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            with open(chemin, "rb") as f:
+                shutil.copyfileobj(f, self.wfile, 1024 * 1024)
+            return
         if url.path == "/api/certificat":
             try:
                 with open(f"{ETC}/console.crt", "rb") as f:
@@ -750,6 +807,8 @@ class Console(http.server.BaseHTTPRequestHandler):
         if self.headers.get("X-IA-Console") != "1":
             return self.json({"erreur": "requete refusee"}, 403)
         ip = self.client_address[0]
+        if url.path == "/api/sauvegarde/envoyer":
+            return self.recevoir_sauvegarde()
         try:
             d = self.corps()
             if url.path == "/api/connexion":
@@ -825,6 +884,50 @@ class Console(http.server.BaseHTTPRequestHandler):
                     ecrire_conf(F_STATION, {k: avant.get(k, "") for k in modifs})
                     return self.json({"erreur": (erreurs or sortie or "échec")[-400:]}, 400)
                 return self.json({"message": "Pare-feu désactivé." if modifs["IA_PAREFEU"] == "non" else "Pare-feu appliqué."})
+            if url.path in ("/api/modeles/telecharger", "/api/modeles/annuler", "/api/modeles/supprimer"):
+                depot = motif(d.get("depot"), r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}", "Dépôt")
+                action = url.path.rsplit("/", 1)[1]
+                code, sortie, erreurs = lancer_outil("ia-modeles", action, depot, *(["--detache"] if action == "telecharger" else []))
+                if code:
+                    return self.json({"erreur": erreurs or sortie or "échec"}, 400)
+                return self.json({"message": sortie})
+            if url.path == "/api/modeles/jeton":
+                jeton = str(d.get("jeton", "")).strip()
+                if jeton:
+                    motif(jeton, r"hf_[A-Za-z0-9]{20,100}", "Jeton Hugging Face")
+                fichier = f"{ETC}/vllm.env"
+                lignes = []
+                if os.path.exists(fichier):
+                    with open(fichier, encoding="utf-8") as f:
+                        lignes = [l.rstrip("\n") for l in f if not re.match(r"\s*HF_TOKEN=", l)]
+                if jeton:
+                    lignes.append(f"HF_TOKEN={jeton}")
+                with open(fichier + ".tmp", "w", encoding="utf-8") as f:
+                    f.write("\n".join(lignes) + "\n")
+                os.chmod(fichier + ".tmp", 0o600)
+                os.replace(fichier + ".tmp", fichier)
+                return self.json({"message": "Jeton enregistré (pris en compte au prochain démarrage de vLLM)." if jeton else "Jeton supprimé."})
+            if url.path in ("/api/sauvegarde/creer", "/api/sauvegarde/restaurer"):
+                mdp = str(d.get("mdp", ""))
+                if not 8 <= len(mdp) <= 200 or "\n" in mdp:
+                    raise Invalide("Mot de passe de la sauvegarde : 8 caractères au moins.")
+                os.makedirs(DOSSIER_SAUVEGARDES, mode=0o700, exist_ok=True)
+                fd, fichier_mdp = tempfile.mkstemp(dir=DOSSIER_SAUVEGARDES, prefix=".mdp-")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:   # lu puis detruit par ia-sauvegarde
+                    f.write(mdp)
+                options = [] if d.get("conversations", "oui") == "oui" else ["--sans-conversations"]
+                if url.path.endswith("creer"):
+                    return self.tache("sauvegarde", "Sauvegarde de la configuration",
+                                      commande("ia-sauvegarde", "creer", "--mot-de-passe-fichier", fichier_mdp, *options))
+                nom = motif(d.get("nom"), NOM_SAUVEGARDE, "Sauvegarde")
+                r = self.tache("restauration", "Restauration d'une sauvegarde",
+                               commande("ia-sauvegarde", "restaurer", nom, "--mot-de-passe-fichier", fichier_mdp,
+                                        "--client", self.client_address[0], *options))
+                return r
+            if url.path == "/api/sauvegarde/supprimer":
+                nom = motif(d.get("nom"), NOM_SAUVEGARDE, "Sauvegarde")
+                code, sortie, erreurs = lancer_outil("ia-sauvegarde", "supprimer", nom)
+                return self.json({"erreur": erreurs}, 400) if code else self.json({"message": sortie})
             if url.path == "/api/config/prereglage":
                 depot = motif(d.get("depot"), r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", "Modèle")
                 nom = choix(d.get("nom"), ("equilibre", "reactivite", "debit", "long"), "Préréglage")
@@ -873,6 +976,40 @@ class Console(http.server.BaseHTTPRequestHandler):
         except Invalide as e:
             return self.json({"erreur": str(e)}, 400)
         self.json({"erreur": "introuvable"}, 404)
+
+    def recevoir_sauvegarde(self):
+        """Reception d'une sauvegarde envoyee depuis le navigateur (pour la restaurer sur cette machine)."""
+        if not session_valide(self.jeton()):
+            return self.json({"erreur": "non connecte"}, 401)
+        n = int(self.headers.get("Content-Length") or 0)
+        if not 16 <= n <= 8 * 1024 ** 3:
+            return self.json({"erreur": "Fichier vide ou trop gros (8 Go au plus)."}, 400)
+        os.makedirs(DOSSIER_SAUVEGARDES, mode=0o700, exist_ok=True)
+        base = re.sub(r"[^A-Za-z0-9._-]+", "-", self.headers.get("X-Nom", "envoi"))[:80].strip("-.") or "envoi"
+        base = re.sub(r"\.sauvegarde$", "", base)
+        nom = f"{base}-recu-{time.strftime('%Y%m%d-%H%M%S')}.sauvegarde"
+        chemin = os.path.join(DOSSIER_SAUVEGARDES, nom)
+        debut = self.rfile.read(8)
+        if debut != b"Salted__":   # en-tete de tout fichier chiffre par openssl
+            return self.json({"erreur": "Ce fichier n'est pas une sauvegarde d'IA-Station."}, 400)
+        reste = n - 8
+        try:
+            with open(chemin, "wb") as f:
+                os.chmod(chemin, 0o600)
+                f.write(debut)
+                while reste > 0:
+                    bloc = self.rfile.read(min(reste, 1024 * 1024))
+                    if not bloc:
+                        raise OSError("envoi interrompu")
+                    f.write(bloc)
+                    reste -= len(bloc)
+        except OSError as e:
+            try:
+                os.remove(chemin)
+            except OSError:
+                pass
+            return self.json({"erreur": f"Réception impossible : {e}"}, 500)
+        return self.json({"message": f"Sauvegarde reçue : {nom}. Choisissez-la dans la liste pour la restaurer.", "nom": nom})
 
     def tache(self, nom, titre, cmd):
         if not TACHES.lancer(titre, cmd):
@@ -953,6 +1090,25 @@ PAGE = """<!doctype html>
     </section>
 
     <section id="modele" class="onglet" hidden>
+      <div class="carte">
+        <h2>Gestion des modèles</h2>
+        <div id="disque-modeles"></div>
+        <div id="telechargements"></div>
+        <h3>Sur la machine</h3>
+        <div id="modeles-machine"></div>
+        <h3>Catalogue</h3>
+        <p class="discret">Modèles vérifiés, publics, qui tiennent sur vos cartes. Le téléchargement se fait en arrière-plan ; la console reste utilisable.</p>
+        <div id="catalogue" class="profils"></div>
+        <form id="f-depot" class="barre">
+          <input name="depot" placeholder="Autre dépôt Hugging Face (ex. Organisation/Modèle)" pattern="[A-Za-z0-9][A-Za-z0-9._\\-]*/[A-Za-z0-9][A-Za-z0-9._\\-]*" required>
+          <button class="principal">Télécharger</button>
+        </form>
+        <form id="f-jeton" class="barre">
+          <input name="jeton" type="password" autocomplete="off" placeholder="Jeton Hugging Face (modèles à accès restreint : Llama, Gemma...)">
+          <button>Enregistrer le jeton</button>
+        </form>
+        <small id="etat-jeton"></small>
+      </div>
       <div class="carte">
         <h2>Modèles installés : préréglages</h2>
         <p class="discret">Pour chaque modèle déjà téléchargé, des réglages calculés d'après sa taille, sa quantification, son contexte maximal et la mémoire de vos cartes. Un clic applique le préréglage ; si vLLM ne démarre pas, l'ancienne configuration revient toute seule.</p>
@@ -1060,6 +1216,30 @@ PAGE = """<!doctype html>
           <button data-action="instantane_creer" id="btn-creer">Créer un point de retour</button>
         </div>
         <small>Le point de retour est supprimé automatiquement 7 jours après le redémarrage sur la mise à jour, ou s'il se remplit à 80 % (il deviendrait inutilisable).</small>
+      </div>
+      <div class="carte">
+        <h2>Sauvegarde de la configuration</h2>
+        <p class="discret">Une archive chiffrée de tous vos réglages (modèle, console, clés de l'API, pare-feu, alertes, clé du cloud), des conversations d'Open WebUI et des tableaux Grafana, à restaurer sur cette machine ou sur une nouvelle installation. Les modèles n'y sont pas : ils se retéléchargent. Téléchargez-la pour la garder hors de la machine.</p>
+        <form id="f-sauvegarde">
+          <div class="champs">
+            <label>Mot de passe de la sauvegarde<input name="mdp" type="password" minlength="8" autocomplete="new-password" required>
+              <small>Il n'est conservé nulle part : sans lui, la sauvegarde est illisible.</small></label>
+            <label>Confirmez<input name="mdp2" type="password" minlength="8" autocomplete="new-password" required></label>
+          </div>
+          <label class="case"><input type="checkbox" name="conversations" checked> Inclure les conversations et documents d'Open WebUI</label>
+          <button class="principal">Créer une sauvegarde</button>
+        </form>
+        <h3>Sauvegardes sur la machine</h3>
+        <div id="liste-sauvegardes"></div>
+        <form id="f-restaurer" class="note" hidden>
+          <strong id="titre-restaurer"></strong>
+          <p>La restauration remplace les réglages, les conversations et les tableaux actuels (une sauvegarde de l'état actuel est faite avant). Ce qui dépend de la machine est gardé : version de vLLM, nombre de cartes, utilisateur. La console redémarre ensuite : reconnectez-vous avec le mot de passe de la console de la sauvegarde.</p>
+          <label>Mot de passe de cette sauvegarde<input name="mdp" type="password" autocomplete="off" required></label>
+          <label class="case"><input type="checkbox" name="conversations" checked> Restaurer aussi les conversations d'Open WebUI</label>
+          <div class="boutons"><button class="danger">Restaurer</button><button type="button" id="annuler-restaurer">Annuler</button></div>
+        </form>
+        <h3>Restaurer une sauvegarde venant d'ailleurs</h3>
+        <div class="barre"><input type="file" id="fichier-sauvegarde" accept=".sauvegarde"><button type="button" id="envoyer-sauvegarde">Envoyer sur la machine</button></div>
       </div>
       <div class="carte">
         <h2>État</h2><dl id="detail-maj"></dl>
@@ -1280,7 +1460,12 @@ button.petit{padding:4px 10px}button:disabled{opacity:.5;cursor:wait}
 .profil span{font-size:13px;color:var(--discret)}
 .installe{border-top:1px solid var(--bord);padding:14px 0 4px}.installe:first-child{border-top:0;padding-top:0}
 .installe h3{margin:0 0 2px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;word-break:break-all}
-.installe .profils{margin:10px 0 6px}.profil .details{display:block;margin-top:6px;font-size:12.5px}
+.installe .profils{margin:10px 0 6px}
+.ligne-modele{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--bord);flex-wrap:wrap}
+.ligne-modele:last-child{border-bottom:0}.ligne-modele span{word-break:break-all}.ligne-modele small{display:inline;margin-left:6px}
+.progression{padding:10px 12px;border:1px solid var(--bord);border-radius:10px;margin:10px 0}.progression .jauge{margin:8px 0 4px}
+#catalogue .profil:disabled{opacity:.55;cursor:default}#catalogue .profil .details{display:block}
+.barre input[type=file]{padding:6px}.profil .details{display:block;margin-top:6px;font-size:12.5px}
 .profil .applique{color:var(--ok);font-weight:600}.installe .lien{padding:0;font-size:13px;text-decoration:underline;cursor:pointer}
 .jauge{height:8px;border-radius:4px;background:var(--fond);overflow:hidden;margin:4px 0 10px}.jauge i{display:block;height:100%;background:var(--accent)}
 .gpu dl{margin-top:6px}.etat-ok{color:var(--ok);font-weight:600}.etat-ko{color:var(--danger);font-weight:600}.etat-att{color:var(--attention);font-weight:600}
@@ -1392,6 +1577,7 @@ async function rafraichir() {
   dl($('#resume-maj'), lignesMaj);
   dl($('#detail-maj'), [...lignesMaj, ['vLLM (nouvelle version)', dispo ? dispo.vllm : null]]);
   afficherRecette(e.recette); afficherInstantane(e.instantane); afficherAlertes(e.alertes);
+  afficherTelechargements(e.telechargements);
   $('#bandeau').hidden = !s.redemarrage;
   $('#bandeau-texte').textContent = 'Redémarrage nécessaire' + (s.raisons.length ? ' : ' + s.raisons.join(', ') : '') + '.';
   if (e.tache && e.tache.code === null && !suiviTache) suivreTache(e.tache.nom);
@@ -1489,6 +1675,7 @@ async function chargerConfig() {
   fr.modele_cloud.value = ia.IA_MODELE_CLOUD || c.modeles_cloud[0]; fr.effort.value = ia.IA_EFFORT_CLOUD || 'medium';
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
+  afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes);
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
 async function aideLimite() {
@@ -1627,6 +1814,124 @@ function afficherSecurite(c) {
       l.append(cb, document.createTextNode(' effacer la valeur enregistrée')); etat.append(l); }
   }
 }
+// ---------------------------------------------------------------- gestion des modeles
+const go1 = o => (o / 1e9).toLocaleString('fr-FR', {maximumFractionDigits: 1}) + ' Go';
+let etatsTelech = {}, vitesses = {};
+function appelModele(chemin, depot, confirmation) {
+  if (confirmation && !confirm(confirmation)) return;
+  api(chemin, {depot}).then(r => { message(r.message); chargerConfig(); rafraichir(); }).catch(err => message(err.message, true));
+}
+function afficherTelechargements(liste) {
+  const zone = $('#telechargements'); if (!zone) return;
+  liste = (liste || []).filter(t => t.etat !== 'termine' || Date.now() / 1000 - (t.maj || 0) < 60);
+  let fini = false;
+  zone.replaceChildren(...liste.map(t => {
+    const avant = etatsTelech[t.depot];
+    if (avant && avant.etat === 'en_cours' && t.etat !== 'en_cours') fini = true;
+    if (avant && t.etat === 'en_cours' && t.maj > avant.maj) vitesses[t.depot] = Math.max(0, (t.recu - avant.recu) / (t.maj - avant.maj));
+    etatsTelech[t.depot] = t;
+    const pct = t.total ? Math.min(100, 100 * (t.recu || 0) / t.total) : 0;
+    const bloc = document.createElement('div'); bloc.className = 'progression';
+    const titre = document.createElement('strong'); titre.textContent = t.depot;
+    const j = document.createElement('div'); j.className = 'jauge'; j.innerHTML = '<i></i>'; j.firstChild.style.width = pct + '%';
+    const info = document.createElement('small'); const v = vitesses[t.depot];
+    info.textContent = ({en_cours: 'Téléchargement', termine: 'Terminé', echec: 'Échec', annule: 'Arrêté'})[t.etat] +
+      ` : ${go1(t.recu || 0)} sur ${go1(t.total || 0)} (${Math.floor(pct)} %)` +
+      (t.etat === 'en_cours' && v ? ` · ${(v / 1e6).toFixed(0)} Mo/s · reste environ ${Math.ceil((t.total - t.recu) / v / 60)} min` : '') +
+      (t.message ? ' · ' + t.message : '');
+    info.className = t.etat === 'echec' ? 'etat-ko' : (t.etat === 'termine' ? 'etat-ok' : '');
+    const boutons = document.createElement('div'); boutons.className = 'boutons';
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'petit';
+    if (t.etat === 'en_cours') { b.textContent = 'Arrêter'; b.onclick = () => appelModele('/api/modeles/annuler', t.depot); }
+    else if (t.etat !== 'termine') { b.textContent = 'Reprendre'; b.onclick = () => appelModele('/api/modeles/telecharger', t.depot); }
+    else b.hidden = true;
+    boutons.append(b); bloc.append(titre, j, info, boutons); return bloc;
+  }));
+  if (fini) chargerConfig();
+}
+function afficherModeles(m) {
+  if (!m) { $('#disque-modeles').innerHTML = '<p class="etat-ko">Inventaire indisponible.</p>'; return; }
+  const d = m.disque, pct = d.total ? 100 * (1 - d.libre / d.total) : 0;
+  $('#disque-modeles').innerHTML = '';
+  const j = document.createElement('div'); j.className = 'jauge'; j.innerHTML = '<i></i>'; j.firstChild.style.width = pct + '%';
+  const t = document.createElement('small'); t.textContent = `Disque : ${go1(d.libre)} libres sur ${go1(d.total)}.`;
+  $('#disque-modeles').append(j, t);
+  if (m.point_de_retour) { const a = document.createElement('p'); a.className = 'etat-att';
+    a.textContent = 'Un point de retour système existe : un gros téléchargement le remplit (il est supprimé s\'il dépasse 80 %). Validez la mise à jour avant si possible.';
+    $('#disque-modeles').append(a); }
+  $('#modeles-machine').replaceChildren(...(m.modeles.length ? m.modeles.map(x => {
+    const l = document.createElement('div'); l.className = 'ligne-modele';
+    const n = document.createElement('span'); n.textContent = x.depot;
+    const i = document.createElement('small');
+    i.textContent = `${go1(x.octets)} · ${x.nature}` + (x.en_service ? ' · en service' : '') + (x.telechargement ? ' · téléchargement en cours' : (!x.complet ? ' · incomplet' : ''));
+    i.className = x.en_service ? 'etat-ok' : (!x.complet && !x.telechargement ? 'etat-att' : '');
+    n.append(i);
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'danger petit'; b.textContent = 'Supprimer';
+    b.disabled = x.en_service || x.telechargement; b.title = x.en_service ? 'Modèle en service : choisissez-en d\'abord un autre' : '';
+    b.onclick = () => appelModele('/api/modeles/supprimer', x.depot, `Supprimer ${x.depot} (${go1(x.octets)}) du disque ?`);
+    l.append(n, b); return l;
+  }) : [Object.assign(document.createElement('p'), {className: 'discret', textContent: 'Aucun modèle téléchargé.'})]));
+  $('#catalogue').replaceChildren(...m.catalogue.map(c => {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'profil';
+    const t = document.createElement('b'); t.textContent = c.depot.split('/')[1];
+    const desc = document.createElement('span'); desc.textContent = c.description;
+    const det = document.createElement('span'); det.className = 'details';
+    const place = c.taille_go * 1e9 + 10e9 <= d.libre;
+    det.textContent = `${c.categorie} · ${c.taille_go.toLocaleString('fr-FR')} Go · ` + (c.installe ? 'installé' : (place ? 'télécharger' : 'place insuffisante'));
+    if (c.installe) det.classList.add('applique');
+    b.disabled = c.installe || !place; b.title = c.depot;
+    b.onclick = () => appelModele('/api/modeles/telecharger', c.depot, `Télécharger ${c.depot} (${c.taille_go.toLocaleString('fr-FR')} Go) ?`);
+    b.append(t, desc, det); return b;
+  }));
+  $('#etat-jeton').textContent = m.jeton_hf ? 'Jeton Hugging Face enregistré.' : 'Aucun jeton : seuls les modèles publics sont accessibles.';
+}
+$('#f-depot').addEventListener('submit', e => { e.preventDefault(); appelModele('/api/modeles/telecharger', e.target.depot.value.trim()); e.target.reset(); });
+$('#f-jeton').addEventListener('submit', async e => { e.preventDefault();
+  try { message((await api('/api/modeles/jeton', {jeton: e.target.jeton.value})).message); e.target.reset(); chargerConfig(); }
+  catch (err) { message(err.message, true); } });
+
+// ---------------------------------------------------------------- sauvegardes
+function afficherSauvegardes(liste) {
+  const zone = $('#liste-sauvegardes');
+  if (!liste.length) { zone.innerHTML = '<p class="discret">Aucune sauvegarde pour l\'instant.</p>'; return; }
+  zone.replaceChildren(...liste.map(s => {
+    const l = document.createElement('div'); l.className = 'ligne-modele';
+    const n = document.createElement('span'); n.textContent = s.date;
+    const i = document.createElement('small'); i.textContent = `${(s.octets / 1e6).toLocaleString('fr-FR', {maximumFractionDigits: 1})} Mo · ${s.nom}`; n.append(i);
+    const bs = document.createElement('div'); bs.className = 'boutons'; bs.style.marginTop = '0';
+    const tel = document.createElement('a'); tel.className = 'bouton'; tel.textContent = 'Télécharger';
+    tel.href = '/api/sauvegarde/fichier?nom=' + encodeURIComponent(s.nom); tel.download = s.nom;
+    const res = document.createElement('button'); res.type = 'button'; res.textContent = 'Restaurer';
+    res.onclick = () => { const f = $('#f-restaurer'); f.hidden = false; f.dataset.nom = s.nom;
+      $('#titre-restaurer').textContent = `Restaurer la sauvegarde du ${s.date}`; f.mdp.value = ''; f.mdp.focus(); };
+    const sup = document.createElement('button'); sup.type = 'button'; sup.className = 'danger petit'; sup.textContent = 'Supprimer';
+    sup.onclick = async () => { if (!confirm(`Supprimer la sauvegarde du ${s.date} ?`)) return;
+      try { message((await api('/api/sauvegarde/supprimer', {nom: s.nom})).message); chargerConfig(); } catch (err) { message(err.message, true); } };
+    bs.append(tel, res, sup); l.append(n, bs); return l;
+  }));
+}
+$('#f-sauvegarde').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  if (f.mdp.value !== f.mdp2.value) { message('Les deux mots de passe diffèrent.', true); return; }
+  lancerTache(api('/api/sauvegarde/creer', {mdp: f.mdp.value, conversations: ouiNon(f.conversations.checked)}).then(r => { f.reset(); return r; }));
+});
+$('#f-restaurer').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  if (!confirm('Restaurer cette sauvegarde ? Les réglages et conversations actuels seront remplacés (une sauvegarde de l\'état actuel est faite avant).')) return;
+  lancerTache(api('/api/sauvegarde/restaurer', {nom: f.dataset.nom, mdp: f.mdp.value, conversations: ouiNon(f.conversations.checked)})
+    .then(r => { f.hidden = true; f.mdp.value = ''; return r; }));
+});
+$('#annuler-restaurer').onclick = () => { $('#f-restaurer').hidden = true; };
+$('#envoyer-sauvegarde').onclick = async () => {
+  const fichier = $('#fichier-sauvegarde').files[0];
+  if (!fichier) { message('Choisissez d\'abord un fichier .sauvegarde.', true); return; }
+  try {
+    const r = await fetch('/api/sauvegarde/envoyer', {method: 'POST', credentials: 'same-origin', body: fichier,
+      headers: {'X-IA-Console': '1', 'Content-Type': 'application/octet-stream', 'X-Nom': fichier.name.replace(/[^A-Za-z0-9._-]/g, '-')}});
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.erreur || ('Erreur ' + r.status));
+    message(d.message); $('#fichier-sauvegarde').value = ''; chargerConfig();
+  } catch (err) { message(err.message, true); }
+};
+
 const TEXTE_SPEC = {eagle3: 'EAGLE-3', mtp: 'MTP', ngram: 'n-gram', non: 'sans spéculatif'};
 function afficherInstalles(inv) {
   const zone = $('#liste-installes');

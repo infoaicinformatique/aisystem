@@ -42,7 +42,8 @@ done
 ICI="$(cd "$(dirname "$0")" && pwd)"
 SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh
-         ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py)
+         ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
+         ia-modeles.py ia-sauvegarde.py)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -306,6 +307,8 @@ run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
 run install -m 755 /opt/ia-station/ia-alertes.py /usr/local/bin/ia-alertes
 run install -m 755 /opt/ia-station/ia-metriques.py /usr/local/bin/ia-metriques
 run install -m 755 /opt/ia-station/ia-prereglages.py /usr/local/bin/ia-prereglages
+run install -m 755 /opt/ia-station/ia-modeles.py /usr/local/bin/ia-modeles
+run install -m 755 /opt/ia-station/ia-sauvegarde.py /usr/local/bin/ia-sauvegarde
 run mkdir -p /opt/ia/huggingface /opt/ia/cache/vllm /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
 
 ecrire /etc/systemd/system/vllm.service <<'EOF'

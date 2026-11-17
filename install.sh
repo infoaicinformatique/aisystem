@@ -37,7 +37,7 @@ done
 
 ICI="$(cd "$(dirname "$0")" && pwd)"
 SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
-         ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh)
+         ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -243,7 +243,14 @@ VLLM_KV_DTYPE="auto"
 # Reglages de performance (console web, onglet Modele & inference)
 VLLM_MAX_SEQS=""
 VLLM_MAX_BATCH_TOKENS="8192"
+# Decodage speculatif : non | ngram | eagle3 | mtp
 VLLM_SPECULATIF="non"
+VLLM_SPEC_BROUILLON=""
+VLLM_SPEC_TOKENS="3"
+# Ordonnancement asynchrone : auto (actif dans vLLM >= 0.14) | non
+VLLM_ASYNC="auto"
+# Repartition : tp (modele coupe sur les cartes) | dp (une copie par carte)
+VLLM_REPARTITION="tp"
 # Nombre de cartes sur lesquelles le modele est reparti
 VLLM_TP="$TP"
 # Part de la memoire graphique reservee a vLLM (poids + cache KV)
@@ -259,7 +266,7 @@ EOF
 EOF
 fi
 run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api; do
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit; do
   run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
 done
 run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console

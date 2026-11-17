@@ -196,6 +196,7 @@ ACTIONS = {
     "maj_sdk": ("Mise à jour du SDK Anthropic", commande("ia-maj-systeme", "--sdk")),
     "vllm_retour": ("Retour à la version précédente de vLLM", commande("ia-maj-vllm", "--retour")),
     "optimiser": ("Application des optimisations", commande("ia-optimiser")),
+    "audit": ("Vérification des services actifs", commande("ia-audit")),
     "redemarrer_vllm": ("Redémarrage de vLLM", ["systemctl", "restart", "vllm"]),
     "bench": ("Mesure des performances", commande("ia", "bench")),
 }
@@ -329,8 +330,9 @@ def profils():
     liste = []
     for ligne in executer(commande("ia-modele", "--liste-brute")).splitlines():
         p = ligne.split("|")
-        if len(p) == 6:
-            liste.append({"nom": p[0], "modele": p[1], "contexte": p[2], "kv": p[3], "options": p[4], "description": p[5]})
+        if len(p) == 8:
+            liste.append({"nom": p[0], "modele": p[1], "contexte": p[2], "kv": p[3], "options": p[4],
+                          "brouillon": p[5], "une_carte": p[6], "description": p[7]})
     return liste
 
 
@@ -376,7 +378,19 @@ def configuration():
         "profils": profils(), "modeles_cloud": MODELES_CLOUD,
         "cloud": {"cle": ("..." + cle[-4:]) if cle else None},
         "api": {"cles": cles_api()},
+        "mesures": historique_mesures(),
     }
+
+
+def historique_mesures():
+    """Dernieres mesures de « ia bench », avec la configuration du moment."""
+    try:
+        with open(f"{ETAT}/mesures.tsv", encoding="utf-8") as f:
+            lignes = [l.rstrip("\n").split("\t") for l in f if l.strip()]
+    except OSError:
+        return []
+    cles = ["date", "modele", "repartition", "speculatif", "async", "un_flux", "paralleles"]
+    return [dict(zip(cles, l)) for l in lignes[-15:] if len(l) == len(cles)][::-1]
 
 
 # ================================================================ validation
@@ -434,7 +448,23 @@ def valider_vllm(d):
         "VLLM_GPU_MEM": decimal(d.get("gpu_mem"), 0.5, 0.97, "Mémoire GPU"),
         "VLLM_MAX_SEQS": entier(d.get("max_seqs"), 1, 2048, "Requêtes simultanées", vide_ok=True),
         "VLLM_MAX_BATCH_TOKENS": entier(d.get("max_batch"), 256, 262144, "Tokens par lot", vide_ok=True),
-        "VLLM_SPECULATIF": choix(d.get("speculatif"), OUI_NON, "Décodage spéculatif"),
+        **valider_acceleration(d),
+    }
+
+
+def valider_acceleration(d):
+    spec = choix(d.get("speculatif"), ("non", "ngram", "eagle3", "mtp"), "Décodage spéculatif")
+    brouillon = str(d.get("brouillon", "")).strip()
+    if spec == "eagle3" and not brouillon:
+        raise Invalide("Modèle brouillon EAGLE-3 : obligatoire pour EAGLE-3")
+    if brouillon:
+        brouillon = motif(brouillon, r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", "Modèle brouillon EAGLE-3")
+    return {
+        "VLLM_SPECULATIF": spec,
+        "VLLM_SPEC_BROUILLON": brouillon,
+        "VLLM_SPEC_TOKENS": entier(d.get("spec_tokens"), 1, 8, "Tokens proposés par étape"),
+        "VLLM_REPARTITION": choix(d.get("repartition"), ("tp", "dp"), "Répartition sur les cartes"),
+        "VLLM_ASYNC": choix(d.get("async"), ("auto", "non"), "Ordonnancement asynchrone"),
     }
 
 
@@ -744,9 +774,35 @@ PAGE = """<!doctype html>
             <small>Baisser améliore la latence de chaque requête, monter augmente le débit total.</small></label>
           <label>Tokens par lot<input name="max_batch" type="number" min="256" placeholder="auto">
             <small>8192 à 16384 : lecture des longs textes plus rapide.</small></label>
-          <label class="case"><input type="checkbox" name="speculatif"> Décodage spéculatif n-gram
-            <small>Plus rapide pour resumer, corriger ou citer un texte fourni. Résultat identique.</small></label>
         </div>
+        <h2>Accélération de la génération</h2>
+        <div class="champs">
+          <label>Répartition sur les cartes
+            <select name="repartition">
+              <option value="tp">Coupé sur les 2 cartes</option>
+              <option value="dp">Une copie par carte</option></select>
+            <small id="aide-repartition">Sans NVLink, un modèle coupé oblige les cartes à se synchroniser à chaque token. Une copie par carte évite cette synchronisation et double le débit total, mais le modèle doit tenir dans 32 Go.</small></label>
+          <label>Décodage spéculatif
+            <select name="speculatif">
+              <option value="non">Aucun</option>
+              <option value="eagle3">EAGLE-3 (modèle brouillon)</option>
+              <option value="ngram">n-gram (textes fournis)</option>
+              <option value="mtp">MTP (intégré au modèle)</option></select>
+            <small>Résultat identique. EAGLE-3 : ×1,5 à ×2 pour un utilisateur seul ; n-gram : résumés et corrections ; MTP : modèles qui l'intègrent. Le gain diminue sous forte charge.</small></label>
+          <label id="champ-brouillon">Modèle brouillon EAGLE-3<input name="brouillon" placeholder="Organisation/Modèle">
+            <small>Prérempli selon le profil. Il doit avoir été entraîné pour le modèle principal.</small></label>
+          <label>Tokens proposés par étape<input name="spec_tokens" type="number" min="1" max="8">
+            <small>3 est un bon point de départ ; plus haut aide un utilisateur seul, moins quand la charge monte.</small></label>
+          <label>Ordonnancement asynchrone
+            <select name="async">
+              <option value="auto">Actif (défaut)</option>
+              <option value="non">Désactivé</option></select>
+            <small>Le processeur prépare l'étape suivante pendant que les cartes calculent. Actif par défaut depuis vLLM 0.14.</small></label>
+        </div>
+        <h3>Mesures enregistrées</h3>
+        <div id="mesures"></div>
+        <div class="boutons"><button type="button" data-action="bench">Mesurer les performances</button></div>
+        <small>Mesurez après chaque changement : la meilleure configuration dépend du modèle et de votre usage.</small>
         <p class="note">Appliquer redémarre vLLM (quelques minutes). Si le modèle ne démarre pas, l'ancienne configuration est rétablie automatiquement.</p>
         <button class="principal">Appliquer</button>
       </form>
@@ -784,7 +840,9 @@ PAGE = """<!doctype html>
           <li>Le pilote NVIDIA et Docker ne sont jamais mis à jour automatiquement en cours d'utilisation</li>
           <li>Journaux Docker et système limités en taille</li>
         </ul>
-        <button class="principal">Appliquer</button>
+        <div class="boutons"><button class="principal">Appliquer</button>
+          <button type="button" data-action="audit">Vérifier les services</button></div>
+        <small>La vérification liste tout ce qui tourne et signale ce qui ne sert pas à l'inférence.</small>
       </form>
     </section>
 
@@ -940,7 +998,10 @@ button.petit{padding:4px 10px}button:disabled{opacity:.5;cursor:wait}
 a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}
 a.bouton:hover{border-color:var(--accent)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
 .cle{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--bord)}
-.cle:last-child{border-bottom:0}.carte h3{margin-top:20px}.barre input{margin:0;flex:1}#liste-cles{margin-bottom:14px}
+.cle:last-child{border-bottom:0}.carte h3{margin-top:20px}
+.mesures{width:100%;border-collapse:collapse;font-size:13.5px;margin:8px 0;font-variant-numeric:tabular-nums}
+.mesures th,.mesures td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--bord)}
+.mesures th{color:var(--discret);font-weight:600}#mesures{overflow-x:auto}.barre input{margin:0;flex:1}#liste-cles{margin-bottom:14px}
 .journal{background:var(--journal);color:var(--journal-texte);padding:12px;border-radius:8px;max-height:60vh;overflow:auto;font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;margin:0}
 .panneau{position:fixed;right:16px;bottom:16px;width:min(640px,calc(100vw - 32px));background:var(--carte);border:1px solid var(--bord);border-radius:12px;padding:14px;box-shadow:0 10px 30px rgba(0,0,0,.25);z-index:3}
 .panneau .journal{max-height:40vh}.pastille{font-size:12px;padding:2px 8px;border-radius:10px;background:var(--fond)}
@@ -1079,13 +1140,22 @@ async function chargerConfig() {
   const c = CONFIG, v = c.vllm, fv = $('#f-vllm');
   fv.modele.value = v.VLLM_MODELE || ''; fv.contexte.value = v.VLLM_MAX_LEN || 32768; fv.options.value = v.VLLM_ARGS_SUP || '';
   fv.kv.value = v.VLLM_KV_DTYPE || 'auto'; fv.gpu_mem.value = v.VLLM_GPU_MEM || 0.92;
-  fv.max_seqs.value = v.VLLM_MAX_SEQS || ''; fv.max_batch.value = v.VLLM_MAX_BATCH_TOKENS || ''; fv.speculatif.checked = v.VLLM_SPECULATIF === 'oui';
+  fv.max_seqs.value = v.VLLM_MAX_SEQS || ''; fv.max_batch.value = v.VLLM_MAX_BATCH_TOKENS || '';
+  fv.speculatif.value = v.VLLM_SPECULATIF === 'oui' ? 'ngram' : (v.VLLM_SPECULATIF || 'non');
+  fv.brouillon.value = v.VLLM_SPEC_BROUILLON || ''; fv.spec_tokens.value = v.VLLM_SPEC_TOKENS || 3;
+  fv.repartition.value = v.VLLM_REPARTITION || 'tp'; fv.async.value = v.VLLM_ASYNC || 'auto';
+  majChampsAcceleration(); afficherMesures(c.mesures || []);
   $('#profils').replaceChildren(...c.profils.map(p => {
     const b = document.createElement('button'); b.type = 'button'; b.className = 'profil';
     b.classList.toggle('choisi', p.modele === v.VLLM_MODELE);
-    const t = document.createElement('b'); t.textContent = ({rapide: 'Rapide', equilibre: 'Équilibre', qualite: 'Qualité'})[p.nom] || p.nom; const d = document.createElement('span'); d.textContent = p.description;
+    const t = document.createElement('b'); t.textContent = ({rapide: 'Rapide', 'rapide-4bits': 'Rapide 4 bits', equilibre: 'Équilibre',
+      'equilibre-4bits': 'Équilibre 4 bits', 'equilibre-nvfp4': 'Équilibre NVFP4', qualite: 'Qualité'})[p.nom] || p.nom; const d = document.createElement('span'); d.textContent = p.description;
     b.append(t, d);
     b.onclick = () => { fv.modele.value = p.modele; fv.contexte.value = p.contexte; fv.kv.value = p.kv; fv.options.value = p.options;
+      fv.brouillon.value = p.brouillon;
+      if (!p.brouillon && fv.speculatif.value === 'eagle3') { fv.speculatif.value = 'non'; message('EAGLE-3 désactivé : pas de modèle brouillon pour ce profil.'); }
+      if (p.une_carte === 'non' && fv.repartition.value === 'dp') { fv.repartition.value = 'tp'; message('Ce modèle ne tient pas sur une carte : retour au modèle coupé sur les deux cartes.'); }
+      majChampsAcceleration(p.une_carte);
       $$('.profil').forEach(x => x.classList.toggle('choisi', x === b)); };
     return b;
   }));
@@ -1113,7 +1183,36 @@ function formulaire(id, chemin, construire) {
   $(id).addEventListener('submit', e => { e.preventDefault(); lancerTache(api(chemin, construire(e.target))); });
 }
 formulaire('#f-vllm', '/api/config/vllm', f => ({modele: val(f, 'modele'), contexte: val(f, 'contexte'), options: val(f, 'options'),
-  kv: val(f, 'kv'), gpu_mem: val(f, 'gpu_mem'), max_seqs: val(f, 'max_seqs'), max_batch: val(f, 'max_batch'), speculatif: ouiNon(val(f, 'speculatif'))}));
+  kv: val(f, 'kv'), gpu_mem: val(f, 'gpu_mem'), max_seqs: val(f, 'max_seqs'), max_batch: val(f, 'max_batch'),
+  speculatif: val(f, 'speculatif'), brouillon: val(f, 'brouillon'), spec_tokens: val(f, 'spec_tokens'),
+  repartition: val(f, 'repartition'), async: val(f, 'async')}));
+function majChampsAcceleration(uneCarte) {
+  const f = $('#f-vllm');
+  $('#champ-brouillon').hidden = f.speculatif.value !== 'eagle3';
+  if (uneCarte === 'serre' && f.repartition.value === 'dp')
+    message('Une copie par carte : ce modèle tient de justesse, gardez le cache KV en FP8.');
+}
+$('#f-vllm').speculatif.addEventListener('change', () => majChampsAcceleration());
+$('#f-vllm').repartition.addEventListener('change', () => majChampsAcceleration());
+function afficherMesures(liste) {
+  const zone = $('#mesures');
+  if (!liste.length) { zone.innerHTML = '<p class="discret">Aucune mesure pour l\'instant.</p>'; return; }
+  const t = document.createElement('table'); t.className = 'mesures';
+  const entete = ['Date', 'Modèle', 'Répartition', 'Spéculatif', 'Async', '1 requête', '16 en parallèle'];
+  t.innerHTML = '<thead><tr>' + entete.map(h => `<th>${h}</th>`).join('') + '</tr></thead>';
+  const corps = document.createElement('tbody');
+  const meilleur = Math.max(...liste.map(m => parseFloat(m.un_flux) || 0));
+  liste.forEach(m => {
+    const tr = document.createElement('tr');
+    [m.date, m.modele.split('/').pop(), m.repartition === 'dp' ? 'une copie par carte' : 'coupé sur 2 cartes',
+     m.speculatif, m.async, m.un_flux + ' tok/s', m.paralleles + ' tok/s'].forEach((v, i) => {
+      const td = document.createElement('td'); td.textContent = v;
+      if (i === 5 && parseFloat(m.un_flux) === meilleur) td.className = 'etat-ok';
+      tr.append(td); });
+    corps.append(tr);
+  });
+  t.append(corps); zone.replaceChildren(t);
+}
 formulaire('#f-station', '/api/config/station', f => ({limite_w: val(f, 'limite_w'), noyau_opti: ouiNon(val(f, 'noyau_opti')),
   swap: ouiNon(!val(f, 'swap_off')), alleger: ouiNon(val(f, 'alleger')), tuned: val(f, 'tuned'),
   mitigations: ouiNon(!val(f, 'mitigations_off'))}));

@@ -116,11 +116,29 @@ sudo ia-api cle-supprimer <nom>
 
 ## Profils de modèle (64 Go de mémoire graphique)
 
-| Profil | Modèle | Pour quoi |
-|---|---|---|
-| `rapide` | Qwen3-30B-A3B (FP8, MoE) | Le plus rapide ; idéal pour beaucoup d'utilisateurs ou de requêtes en parallèle. |
-| `equilibre` (défaut) | Qwen3-32B (FP8) | Bon compromis entre qualité et vitesse. |
-| `qualite` | Qwen2.5-72B-Instruct (AWQ 4 bits) | Meilleure qualité, plus lent ; cache KV en FP8 pour tenir 32k tokens. |
+Tous les dépôts ont été vérifiés sur huggingface.co : ils sont publics et sans restriction d'accès.
+
+| Profil | Modèle | Tient sur une carte | Pour quoi |
+|---|---|---|---|
+| `rapide` | Qwen3-30B-A3B (FP8, MoE) | non | Très rapide, adapté à beaucoup de requêtes en parallèle. |
+| `rapide-4bits` | Qwen3-30B-A3B-Instruct-2507 (4 bits, environ 17 Go) | **oui** | Le plus rapide, surtout en « une copie par carte ». Sans mode réflexion. |
+| `equilibre` (défaut) | Qwen3-32B (FP8) | non | Bon compromis entre qualité et vitesse. |
+| `equilibre-4bits` | Qwen3-32B (4 bits, environ 19 Go) | de justesse | Plus rapide que le FP8, légère perte de qualité. |
+| `equilibre-nvfp4` | Qwen3-32B (NVFP4, le format 4 bits natif des RTX 50xx) | de justesse | Expérimental : à valider avec la mesure des performances. |
+| `qualite` | Qwen2.5-72B-Instruct (AWQ 4 bits) | non | Meilleure qualité, plus lent. Cache KV en FP8 pour tenir 32k tokens. |
+
+## Accélérer la génération
+
+Ces réglages se trouvent dans la console, onglet « Modèle & inférence », section « Accélération de la génération ». Chaque changement est testé : si vLLM ne démarre plus, l'ancienne configuration est rétablie automatiquement.
+
+| Réglage | Effet |
+|---|---|
+| **Répartition** | « Coupé sur les 2 cartes » (par défaut) : pour les modèles qui ne tiennent pas sur une carte. « Une copie par carte » : plus de synchronisation entre les cartes à chaque token, puisque les RTX 5090 n'ont pas de NVLink, et un débit total doublé. Le modèle doit tenir dans 32 Go, par exemple `rapide-4bits`. |
+| **Décodage spéculatif** | Le résultat est toujours identique. **EAGLE-3** : un petit modèle « brouillon » propose plusieurs tokens que le modèle principal valide, d'où un gain d'environ ×1,5 à ×2 pour un utilisateur seul ; le brouillon est prérempli selon le profil (brouillons Red Hat pour Qwen3). **n-gram** : utile pour les résumés et corrections d'un texte fourni. **MTP** : uniquement pour les modèles qui intègrent la prédiction multi-tokens. Le gain diminue quand beaucoup de requêtes arrivent en même temps. |
+| **Ordonnancement asynchrone** | Le processeur prépare l'étape suivante pendant que les cartes calculent. Actif par défaut depuis vLLM 0.14 ; la console permet de le couper. |
+| **Profils 4 bits** | Deux fois moins de données lues par token qu'en FP8. |
+
+**Mesurez après chaque changement.** Le bouton « Mesurer les performances » (ou `sudo ia bench`) enregistre le débit pour une requête et pour 16 en parallèle, avec la configuration du moment. La console affiche l'historique et met en évidence le meilleur résultat. La configuration la plus rapide dépend du modèle et de votre usage : un utilisateur seul, ou beaucoup de requêtes.
 
 ## Optimisations
 
@@ -145,7 +163,7 @@ sudo ia-api cle-supprimer <nom>
 | Profil tuned | `accelerator-performance` | Autres choix : débit maximal, latence minimale, aucun. |
 | Protections Spectre/Meltdown | conservées | `mitigations=off` donne quelques % de processeur en plus. À réserver à une machine dédiée sur un réseau de confiance. |
 | Swap | désactivé | Évite les pauses dues à la pagination. |
-| Services inutiles | arrêtés | snapd, ModemManager, multipathd, apport, cloud-init après l'installation. |
+| Services inutiles | arrêtés | snapd, ModemManager, multipathd, iSCSI, LXD, apport, rsyslog, sysstat, notifications de mise à jour, man-db, fwupd, packagekit, udisks2, cloud-init après l'installation. |
 | Limite de consommation | valeur d'usine | Vers 450 W par carte, une RTX 5090 garde l'essentiel de ses performances en chauffant bien moins. |
 
 ### Côté vLLM
@@ -154,6 +172,23 @@ sudo ia-api cle-supprimer <nom>
 - Mémoire verrouillable illimitée pour les tampons de CUDA et NCCL.
 - **Caches de compilation conservés** (torch.compile, Triton, FlashInfer) : les redémarrages sont bien plus rapides.
 - En option : cache KV en FP8, décodage spéculatif n-gram, nombre de requêtes simultanées.
+
+### Vérifier que seuls les services utiles tournent
+```bash
+sudo ia-audit
+```
+La même vérification est disponible dans la console : onglet « Optimisation », bouton « Vérifier les services ».
+
+L'outil classe tout ce qui est actif (services, tâches périodiques, sockets, ports ouverts, conteneurs) en trois catégories :
+- socle système indispensable ;
+- IA-Station ;
+- « à vérifier ».
+
+Il répond « CONFORME » quand il ne reste que les deux premières.
+
+Résultat mesuré sur une installation réelle de l'ISO, avec optimisations, puis après redémarrage :
+- 15 services, 6 tâches périodiques et 7 sockets, contre 20, 17 et 11 sur Ubuntu Server de base ;
+- seul SSH est ouvert sur le réseau, en plus de l'API et de la console une fois celles-ci installées.
 
 ### Diagnostic
 Le tableau de bord affiche la **liaison PCIe** de chaque carte. Une carte branchée en x4 ou moins est signalée en rouge, car elle ralentit nettement le partage du modèle entre les deux cartes. Sur la plupart des cartes mères grand public, deux cartes fonctionnent en x8/x8, ce qui est normal.

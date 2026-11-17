@@ -51,6 +51,55 @@ Les fichiers sources sont dans l'ISO (dossier `/ia-station`) et, sur la machine 
 ./fabriquer-iso.sh ubuntu-24.04.5-live-server-amd64.iso
 ```
 
+## Recette : vérifier que tout fonctionne
+
+À la fin de l'installation, dès que le modèle est chargé, une **recette** vérifie automatiquement la machine de bout en bout. Son résultat s'affiche sur l'écran de connexion. Vous pouvez la relancer à tout moment :
+```bash
+sudo ia-recette
+```
+Elle est aussi disponible dans la console : tableau de bord, bouton « Lancer la recette ».
+
+| Domaine | Vérifications |
+|---|---|
+| Système | Version d'Ubuntu, noyau, espace disque, réserve pour le retour arrière, redémarrage en attente |
+| Cartes graphiques | Nombre de cartes, pilote (570 minimum), liaison PCIe (x8 minimum), température, mode persistant, cartes visibles depuis Docker |
+| vLLM | Service actif, modèle chargé et conforme à la configuration, réponse complète, streaming, performances |
+| Services | Console, passerelle API (refus sans clé, accès avec une clé de test supprimée ensuite, certificat valide), Open WebUI, tâches planifiées, `ia-audit` |
+
+Chaque point est noté OK, ATTENTION, ÉCHEC ou INFO. Les rapports sont conservés dans `/var/lib/ia/recette/`. Options utiles :
+- `--rapide` : sans la mesure des performances ;
+- `--attendre` : attend que le modèle soit chargé.
+
+## Retour arrière système
+
+Avant chaque mise à jour du **système, du noyau ou du pilote NVIDIA**, IA-Station crée un **point de retour** : un instantané LVM de la partition système, plus une copie de `/boot` et `/boot/efi`. Si la machine fonctionne moins bien après la mise à jour, il suffit d'un clic dans la console (onglet « Mises à jour », « Revenir à l'état d'avant »), puis d'un redémarrage. La machine retrouve **exactement** son état d'avant : paquets, noyau, pilote, configuration.
+
+Les commandes équivalentes :
+```bash
+sudo ia-instantane etat
+```
+```bash
+sudo ia-instantane retour
+```
+puis :
+```bash
+sudo reboot
+```
+
+À savoir :
+- **Ce qui est perdu au retour.** Tout ce qui a été écrit depuis le point de retour : modèles téléchargés, conversations, journaux.
+- **La réserve de disque.** L'installation garde 10 % du disque libre pour les points de retour (entre 8 et 40 Go).
+- **Un seul point de retour à la fois.** Chaque nouvelle mise à jour remplace le précédent.
+- **Durée de vie.** Le point de retour est supprimé une fois la mise à jour validée (bouton « Valider la mise à jour »), au bout de 7 jours, ou dès qu'il est rempli à 80 % (il deviendrait inutilisable).
+- **Pas de point de retour pour vLLM, Open WebUI et le SDK.** Leurs mises à jour ont leur propre retour arrière et passent avant le point de retour, pour ne pas le remplir.
+- **Si la machine ne démarre plus du tout après une mise à jour du noyau.** Choisissez l'ancien noyau dans le menu de démarrage (touche Échap ou Maj au démarrage, « Advanced options »), puis lancez le retour arrière.
+
+Au redémarrage, la remise en état se fait en quelques minutes, en arrière-plan. La machine est utilisable pendant ce temps.
+
+Testé sur une installation réelle de l'ISO :
+- **Retour après une mise à jour du noyau.** Installation du noyau 7.0, d'un paquet et d'un fichier témoins, redémarrage sur le nouveau noyau, retour arrière, puis redémarrage. La machine est revenue sur son noyau 6.8 et les trois témoins avaient disparu.
+- **Coupure de courant.** Une coupure de courant juste après la demande de retour ne l'empêche pas : il s'effectue au démarrage suivant.
+
 ## Console web d'administration
 
 Ouvrez `https://<adresse de la machine>:8443`.

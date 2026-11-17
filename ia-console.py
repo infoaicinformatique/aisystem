@@ -373,6 +373,13 @@ def config_alertes():
     return {k: (bool(v) if k in SECRETS_ALERTES else v) for k, v in c.items()}
 
 
+def prereglages_installes():
+    try:
+        return json.loads(executer(commande("ia-prereglages", "--json"), timeout=40) or "null")
+    except ValueError:
+        return None
+
+
 def etat_stats():
     try:
         return json.loads(executer(commande("ia-stats", "etat", "--json"), timeout=20) or "null")
@@ -441,6 +448,7 @@ def configuration():
         "api": {"cles": cles_api()},
         "mesures": historique_mesures(),
         "parefeu": etat_parefeu(), "alertes": config_alertes(), "stats": etat_stats(),
+        "installes": prereglages_installes(),
     }
 
 
@@ -817,6 +825,11 @@ class Console(http.server.BaseHTTPRequestHandler):
                     ecrire_conf(F_STATION, {k: avant.get(k, "") for k in modifs})
                     return self.json({"erreur": (erreurs or sortie or "échec")[-400:]}, 400)
                 return self.json({"message": "Pare-feu désactivé." if modifs["IA_PAREFEU"] == "non" else "Pare-feu appliqué."})
+            if url.path == "/api/config/prereglage":
+                depot = motif(d.get("depot"), r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", "Modèle")
+                nom = choix(d.get("nom"), ("equilibre", "reactivite", "debit", "long"), "Préréglage")
+                return self.tache("appliquer_vllm", f"Préréglage pour {depot.split('/')[-1]}",
+                                  commande("ia-prereglages", "appliquer", depot, nom))
             if url.path == "/api/config/stats":
                 ecrire_conf(F_STATION, {"IA_STATS": choix(d.get("active"), OUI_NON, "Statistiques")})
                 return self.tache("stats_appliquer", "Statistiques : " + ("activation" if d.get("active") == "oui" else "désactivation"),
@@ -940,6 +953,11 @@ PAGE = """<!doctype html>
     </section>
 
     <section id="modele" class="onglet" hidden>
+      <div class="carte">
+        <h2>Modèles installés : préréglages</h2>
+        <p class="discret">Pour chaque modèle déjà téléchargé, des réglages calculés d'après sa taille, sa quantification, son contexte maximal et la mémoire de vos cartes. Un clic applique le préréglage ; si vLLM ne démarre pas, l'ancienne configuration revient toute seule.</p>
+        <div id="liste-installes"></div>
+      </div>
       <form id="f-vllm" class="carte">
         <h2>Modèle</h2>
         <div id="profils" class="profils"></div>
@@ -1260,6 +1278,10 @@ button.petit{padding:4px 10px}button:disabled{opacity:.5;cursor:wait}
 .profil{border:1px solid var(--bord);border-radius:10px;padding:12px;cursor:pointer;text-align:left;background:var(--fond)}
 .profil.choisi{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.profil b{display:block;margin-bottom:4px;text-transform:capitalize}
 .profil span{font-size:13px;color:var(--discret)}
+.installe{border-top:1px solid var(--bord);padding:14px 0 4px}.installe:first-child{border-top:0;padding-top:0}
+.installe h3{margin:0 0 2px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;word-break:break-all}
+.installe .profils{margin:10px 0 6px}.profil .details{display:block;margin-top:6px;font-size:12.5px}
+.profil .applique{color:var(--ok);font-weight:600}.installe .lien{padding:0;font-size:13px;text-decoration:underline;cursor:pointer}
 .jauge{height:8px;border-radius:4px;background:var(--fond);overflow:hidden;margin:4px 0 10px}.jauge i{display:block;height:100%;background:var(--accent)}
 .gpu dl{margin-top:6px}.etat-ok{color:var(--ok);font-weight:600}.etat-ko{color:var(--danger);font-weight:600}.etat-att{color:var(--attention);font-weight:600}
 .note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
@@ -1466,7 +1488,7 @@ async function chargerConfig() {
   fr.reflexion.checked = ia.IA_REFLEXION_LOCALE === 'oui'; fr.juge.value = ia.IA_JUGE || 'local'; fr.seuil.value = ia.IA_SEUIL_JUGE || 3;
   fr.modele_cloud.value = ia.IA_MODELE_CLOUD || c.modeles_cloud[0]; fr.effort.value = ia.IA_EFFORT_CLOUD || 'medium';
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
-  afficherApi(c); afficherSecurite(c); afficherStats(c.stats);
+  afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
 async function aideLimite() {
@@ -1604,6 +1626,56 @@ function afficherSecurite(c) {
       const cb = document.createElement('input'); cb.type = 'checkbox'; cb.name = 'effacer_' + champ;
       l.append(cb, document.createTextNode(' effacer la valeur enregistrée')); etat.append(l); }
   }
+}
+const TEXTE_SPEC = {eagle3: 'EAGLE-3', mtp: 'MTP', ngram: 'n-gram', non: 'sans spéculatif'};
+function afficherInstalles(inv) {
+  const zone = $('#liste-installes');
+  if (!inv) { zone.innerHTML = '<p class="etat-ko">Inventaire indisponible.</p>'; return; }
+  if (!inv.modeles.length) { zone.innerHTML = '<p class="discret">Aucun modèle téléchargé pour l\'instant : choisissez un profil ci-dessous, il sera téléchargé au premier lancement.</p>'; return; }
+  zone.replaceChildren(...inv.modeles.map(m => {
+    const bloc = document.createElement('div'); bloc.className = 'installe';
+    const h = document.createElement('h3'); h.textContent = m.depot;
+    if (m.actuel) { const b = document.createElement('span'); b.className = 'pastille etat-ok'; b.textContent = 'en service'; h.append(b); }
+    const infos = document.createElement('small');
+    infos.textContent = `${m.taille_go.toLocaleString('fr-FR')} Go · ${m.quantification}` + (m.moe ? ` · MoE ${m.moe} experts` : '') +
+      ` · contexte jusqu'à ${m.contexte_max.toLocaleString('fr-FR')} tokens` + (m.mtp ? ' · MTP intégré' : '');
+    bloc.append(h, infos);
+    if (m.remarque) { const p = document.createElement('p'); p.className = 'etat-att'; p.textContent = m.remarque; bloc.append(p); }
+    const grille = document.createElement('div'); grille.className = 'profils';
+    for (const p of m.prereglages) {
+      const r = p.reglages, e = p.estimation;
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'profil';
+      b.classList.toggle('choisi', m.prereglage_actuel === p.nom);
+      const t = document.createElement('b'); t.textContent = p.titre;
+      const d = document.createElement('span'); d.textContent = p.description;
+      const det = document.createElement('span'); det.className = 'details';
+      det.textContent = `${(+r.VLLM_MAX_LEN / 1024)}k tokens · cache ${r.VLLM_KV_DTYPE === 'fp8' ? 'FP8' : 'précision d\'origine'} · ` +
+        `${r.VLLM_REPARTITION === 'dp' ? 'une copie par carte' : 'coupé sur les cartes'} · ${TEXTE_SPEC[r.VLLM_SPECULATIF] || r.VLLM_SPECULATIF} · ` +
+        `place pour ~${e.requetes_courantes} requêtes de 4k tokens`;
+      b.append(t, d, det);
+      if (m.prereglage_actuel === p.nom) { const a = document.createElement('span'); a.className = 'details applique'; a.textContent = 'Appliqué'; b.append(a); }
+      b.onclick = () => {
+        if (!confirm(`Appliquer « ${p.titre} » à ${m.depot} ? vLLM redémarre (quelques minutes).`)) return;
+        lancerTache(api('/api/config/prereglage', {depot: m.depot, nom: p.nom}));
+      };
+      grille.append(b);
+    }
+    if (m.prereglages.length) {
+      const ajuster = document.createElement('button'); ajuster.type = 'button'; ajuster.className = 'lien';
+      ajuster.textContent = 'Partir d\'un préréglage et l\'ajuster à la main';
+      ajuster.onclick = () => { const p = m.prereglages.find(x => x.nom === (m.prereglage_actuel || 'equilibre')) || m.prereglages[0];
+        remplirAvecPrereglage(p.reglages); $('#f-vllm').scrollIntoView({behavior: 'smooth'}); message('Réglages repris dans le formulaire : ajustez puis « Appliquer ».'); };
+      bloc.append(grille, ajuster);
+    }
+    return bloc;
+  }));
+}
+function remplirAvecPrereglage(r) {
+  const f = $('#f-vllm');
+  f.modele.value = r.VLLM_MODELE; f.contexte.value = r.VLLM_MAX_LEN; f.kv.value = r.VLLM_KV_DTYPE; f.options.value = r.VLLM_ARGS_SUP;
+  f.max_seqs.value = r.VLLM_MAX_SEQS; f.max_batch.value = r.VLLM_MAX_BATCH_TOKENS; f.repartition.value = r.VLLM_REPARTITION;
+  f.speculatif.value = r.VLLM_SPECULATIF; f.brouillon.value = r.VLLM_SPEC_BROUILLON; f.spec_tokens.value = r.VLLM_SPEC_TOKENS;
+  f.async.value = r.VLLM_ASYNC; majChampsAcceleration();
 }
 function afficherStats(st) {
   const actif = st && st.active, ok = actif && st.grafana === 'running';

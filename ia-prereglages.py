@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Prereglages vLLM calcules pour chaque modele telecharge sur la machine.
+
+  ia-prereglages                                  modeles installes et leurs prereglages
+  ia-prereglages --json                           la meme chose pour la console web
+  ia-prereglages appliquer <depot> <prereglage>   applique (retour automatique si vLLM ne demarre pas)
+
+Pour chaque modele present dans le cache Hugging Face (/opt/ia/huggingface), la configuration
+du modele (couches, tetes d'attention, quantification, contexte maximal, MoE, MTP) et la memoire
+des cartes graphiques donnent la place des poids, celle qui reste pour le cache KV, et donc le
+contexte et le nombre de requetes simultanees possibles. Prereglages proposes :
+
+  equilibre    le meilleur compromis pour un usage courant
+  reactivite   une personne a la fois : reponses les plus rapides (decodage speculatif)
+  debit        beaucoup de requetes en parallele (API, plusieurs utilisateurs)
+  long         le plus long contexte possible (gros documents)
+
+Un prereglage impossible (modele trop gros, contexte sans interet) n'est pas propose.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+HUB = os.environ.get("IA_HF_HUB", "/opt/ia/huggingface/hub")
+CONF = os.environ.get("IA_VLLM_CONF", "/etc/ia/vllm.conf")
+BIN = os.environ.get("IA_BIN", "/usr/local/bin")
+GIO = 1024 ** 3
+# Memoire que vLLM garde par carte en plus des poids et du cache KV : activations, graphes CUDA, NCCL
+RESERVE_CARTE = 2.5 * GIO
+CONTEXTE_COURANT = 32768
+REQUETE_TYPE = 4096   # taille d'une requete courante (question + reponse), pour les estimations
+TYPES_SANS_KV_FP8 = {"gpt_oss"}   # attention a « sinks » : cache KV FP8 non pris en charge
+
+# Brouillons EAGLE-3 publies pour des modeles connus (telecharges au premier lancement si absents)
+BROUILLONS_CONNUS = {
+    "qwen3-32b": "RedHatAI/Qwen3-32B-speculator.eagle3",
+    "qwen3-30b-a3b-instruct-2507": "RedHatAI/Qwen3-30B-A3B-Instruct-2507-speculator.eagle3",
+}
+
+TITRES = {
+    "equilibre": "Équilibré",
+    "reactivite": "Réactivité",
+    "debit": "Débit",
+    "long": "Long contexte",
+}
+
+
+def lire_conf():
+    valeurs = {}
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            for ligne in f:
+                ligne = ligne.strip()
+                if ligne and not ligne.startswith("#") and "=" in ligne:
+                    k, v = ligne.split("=", 1)
+                    valeurs[k.strip()] = v.strip().strip('"')
+    except OSError:
+        pass
+    return valeurs
+
+
+def cartes(conf):
+    """Memoire de chaque carte (octets), lue par nvidia-smi ; a defaut, la configuration."""
+    force = os.environ.get("IA_GPU_MEMOIRE_MIO")
+    if force:
+        return [int(x) * 1024 * 1024 for x in force.split(",")]
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=20)
+        valeurs = [int(float(l)) * 1024 * 1024 for l in r.stdout.split() if l.strip()]
+        if r.returncode == 0 and valeurs:
+            return valeurs
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return [32607 * 1024 * 1024] * int(conf.get("VLLM_TP") or 2)   # RTX 5090
+
+
+def nom_court(depot):
+    """« RedHatAI/Qwen3-32B-quantized.w4a16 » -> « qwen3-32b » : le modele d'origine, sans quantification."""
+    n = depot.split("/")[-1].lower()
+    suffixes = r"[-_.](fp8(-dynamic)?|awq|gptq(-int[48])?|nvfp4|mxfp4|quantized|w4a16|w8a8|w8a16|int4|int8|bf16|fp16|gguf)$"
+    precedent = None
+    while precedent != n:
+        precedent, n = n, re.sub(suffixes, "", n)
+    return n
+
+
+def quantification(cfg):
+    q = cfg.get("quantization_config") or {}
+    m = (q.get("quant_method") or "").lower()
+    if not m:
+        return "16 bits (non quantifié)"
+    if m == "compressed-tensors":
+        fmt = (q.get("format") or "").lower()
+        if "nvfp4" in fmt:
+            return "NVFP4 (4 bits natif RTX 50xx)"
+        if "float" in fmt:
+            return "FP8"
+        bits = {str(g.get("weights", {}).get("num_bits")) for g in (q.get("config_groups") or {}).values()}
+        return f"{'/'.join(sorted(bits)) or '?'} bits (compressed-tensors)"
+    return {"fp8": "FP8", "awq": "AWQ 4 bits", "gptq": f"GPTQ {q.get('bits', 4)} bits", "mxfp4": "MXFP4 (4 bits)",
+            "bitsandbytes": "bitsandbytes", "modelopt": "NVFP4 / FP8 (ModelOpt)"}.get(m, m)
+
+
+def options_modele(depot, type_):
+    """Analyse du raisonnement et appels d'outils (API compatible OpenAI) selon la famille du modele."""
+    n = depot.lower()
+    opts = []
+    if "thinking-2507" in n or "qwq" in n or "deepseek-r1" in n:
+        opts.append("--reasoning-parser deepseek_r1")
+    elif type_.startswith("qwen3") and "instruct-2507" not in n and "coder" not in n and type_ != "qwen3_next":
+        opts.append("--reasoning-parser qwen3")
+    if type_.startswith(("qwen2", "qwen3")):
+        opts.append("--enable-auto-tool-choice --tool-call-parser " + ("qwen3_coder" if "coder" in n else "hermes"))
+    elif type_ == "llama" and "llama-3" in n:
+        opts.append("--enable-auto-tool-choice --tool-call-parser llama3_json")
+    return " ".join(opts)
+
+
+def lire_modele(dossier):
+    """Infos d'un modele du cache, ou None si ce n'est pas un modele de langage complet."""
+    depot = os.path.basename(dossier)[len("models--"):].replace("--", "/", 1)
+    configs = sorted(glob.glob(f"{dossier}/snapshots/*/config.json"), key=os.path.getmtime)
+    if not configs:
+        return None
+    try:
+        with open(configs[-1], encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return None
+    instantane = os.path.dirname(configs[-1])
+    poids = sum(os.path.getsize(p) for p in glob.glob(f"{instantane}/*.safetensors") + glob.glob(f"{instantane}/*.bin")
+                if os.path.exists(p))
+    incomplet = bool(glob.glob(f"{dossier}/blobs/*.incomplete"))
+    archis = " ".join(cfg.get("architectures") or [])
+    if cfg.get("speculators_model_type") or "Eagle" in archis or "eagle" in depot.lower():
+        verif = ((cfg.get("speculators_config") or {}).get("verifier") or {}).get("name_or_path", "")
+        return {"depot": depot, "brouillon_pour": verif, "poids": poids}
+    t = cfg.get("text_config") or cfg
+    if not t.get("num_hidden_layers") or not re.search(r"ForCausalLM|ForConditionalGeneration", archis):
+        return None
+    couches = t["num_hidden_layers"]
+    tetes = t.get("num_attention_heads") or 1
+    tetes_kv = t.get("num_key_value_heads") or tetes
+    dim_tete = t.get("head_dim") or (t.get("hidden_size", 0) // tetes)
+    # Couches qui gardent tout le contexte (les autres : fenetre glissante ou attention lineaire)
+    if t.get("layer_types"):
+        couches_kv = sum(1 for x in t["layer_types"] if x == "full_attention")
+    elif t.get("full_attention_interval"):
+        couches_kv = couches // t["full_attention_interval"]
+    else:
+        couches_kv = couches
+    mla = bool(t.get("kv_lora_rank"))
+    if mla:   # DeepSeek : cache compresse, identique sur chaque carte
+        kv_valeurs = couches_kv * (t["kv_lora_rank"] + t.get("qk_rope_head_dim", 64))
+    else:
+        kv_valeurs = 2 * couches_kv * tetes_kv * dim_tete
+    type_ = t.get("model_type") or cfg.get("model_type") or ""
+    experts = t.get("num_experts") or t.get("num_local_experts") or t.get("n_routed_experts")
+    return {
+        "depot": depot, "poids": poids, "incomplet": incomplet, "type": type_,
+        "quantification": quantification(cfg), "contexte_max": int(t.get("max_position_embeddings") or 32768),
+        "moe": int(experts) if experts else None, "kv_valeurs_par_token": kv_valeurs, "mla": mla,
+        "tetes_kv": tetes_kv, "mtp": bool(t.get("num_nextn_predict_layers") or t.get("mtp_num_hidden_layers")
+                                        or type_ == "qwen3_next"),
+        "options": options_modele(depot, type_), "kv_fp8": type_ not in TYPES_SANS_KV_FP8,
+    }
+
+
+def capacite(m, memoires, util, repartition, kv):
+    """Tokens que le cache KV peut contenir (au total, toutes copies confondues) ; None si le modele ne tient pas."""
+    n = len(memoires)
+    octets = 1 if kv == "fp8" else 2
+    utile = min(memoires) * util - RESERVE_CARTE
+    par_token = m["kv_valeurs_par_token"] * octets
+    if repartition == "dp" and n > 1:
+        libre = utile - m["poids"] * 1.02
+        return None if libre <= 0 else int(libre / par_token) * n
+    # Modele coupe : poids et tetes KV partages entre les cartes (sauf cache MLA, recopie partout)
+    libre = utile - m["poids"] * 1.03 / n
+    if libre <= 0:
+        return None
+    partage = 1 if m["mla"] else min(n, max(1, m["tetes_kv"]))
+    return int(libre / (par_token / partage))
+
+
+def arrondi(x, pas=1024):
+    return int(x // pas * pas)
+
+
+def prereglages(m, memoires, conf, brouillons):
+    util = float(conf.get("VLLM_GPU_MEM") or 0.92)
+    n = len(memoires)
+    ctx_courant = min(m["contexte_max"], CONTEXTE_COURANT)
+    kv_fp8 = "fp8" if m["kv_fp8"] else "auto"
+    brouillon = brouillons.get(nom_court(m["depot"]))
+    spec = ("eagle3", brouillon) if brouillon else (("mtp", "") if m["mtp"] else ("non", ""))
+    if capacite(m, memoires, util, "tp", kv_fp8) is None:
+        return [], (f"trop gros : {m['poids'] / 1e9:.0f} Go de poids pour {n} carte(s) de "
+                    f"{min(memoires) / GIO:.0f} Go (prenez une version quantifiée en 4 bits)")
+    # Une copie par carte : seulement si chaque carte garde de la place pour au moins 8 requetes courantes
+    dp_possible = n > 1 and (capacite(m, memoires, util, "dp", kv_fp8) or 0) >= n * 8 * min(ctx_courant, 16384)
+    liste = []
+
+    def ajouter(nom, description, repartition, kv, ctx, seqs, lot, speculatif, minimum_requetes=1, pleins_auto=2):
+        # Precision d'origine si le cache tient au moins « pleins_auto » contextes pleins, sinon FP8
+        if kv == "auto" and (capacite(m, memoires, util, repartition, "auto") or 0) < ctx * max(pleins_auto, minimum_requetes):
+            kv = kv_fp8   # pas assez de place en precision d'origine : cache KV FP8
+        cap = capacite(m, memoires, util, repartition, kv)
+        if cap is None:
+            return
+        par_copie = cap // (n if repartition == "dp" else 1)
+        ctx = min(ctx, arrondi(par_copie / minimum_requetes))
+        if ctx < 4096:
+            return
+        reglages = {
+            "VLLM_MODELE": m["depot"], "VLLM_MAX_LEN": str(ctx), "VLLM_KV_DTYPE": kv, "VLLM_ARGS_SUP": m["options"],
+            "VLLM_REPARTITION": repartition, "VLLM_MAX_SEQS": str(seqs), "VLLM_MAX_BATCH_TOKENS": str(lot),
+            "VLLM_SPECULATIF": speculatif[0], "VLLM_SPEC_BROUILLON": speculatif[1], "VLLM_SPEC_TOKENS": "3",
+            "VLLM_ASYNC": "auto",
+        }
+        liste.append({
+            "nom": nom, "titre": TITRES[nom], "description": description, "reglages": reglages,
+            "estimation": {"tokens_cache": cap, "requetes_courantes": cap // REQUETE_TYPE,
+                           "requetes_contexte_plein": cap // ctx},
+        })
+
+    repart_eq = "dp" if dp_possible and m["poids"] < 0.35 * min(memoires) else "tp"
+    ajouter("equilibre", "Le meilleur compromis pour un usage courant : contexte de 32k, cache en précision d'origine si la place le permet.",
+            repart_eq, "auto", ctx_courant, 64, 8192, spec)
+    ajouter("reactivite", "Une personne à la fois : modèle coupé sur les cartes et décodage spéculatif, pour les réponses les plus rapides.",
+            "tp", "auto", ctx_courant, 16, 8192, spec if spec[0] != "non" else ("ngram", ""), pleins_auto=1)
+    ajouter("debit", "Beaucoup de requêtes en parallèle (API, plusieurs utilisateurs) : "
+            + ("une copie du modèle par carte, " if dp_possible else "") + "cache FP8, sans décodage spéculatif.",
+            "dp" if dp_possible else "tp", kv_fp8, min(m["contexte_max"], 16384), 256, 16384, ("non", ""))
+    long_ctx = m["contexte_max"]
+    if long_ctx > ctx_courant:
+        ajouter("long", "Gros documents : le plus long contexte possible (au moins 2 à la fois), cache FP8.",
+                "tp", kv_fp8, long_ctx, 8, 8192, ("non", ""), minimum_requetes=2)
+        if liste and liste[-1]["nom"] == "long" and int(liste[-1]["reglages"]["VLLM_MAX_LEN"]) <= ctx_courant:
+            liste.pop()   # pas plus long que l'equilibre : sans interet
+    return liste, None
+
+
+def inventaire():
+    conf = lire_conf()
+    memoires = cartes(conf)
+    trouves = [x for x in (lire_modele(d) for d in sorted(glob.glob(f"{HUB}/models--*"))) if x]
+    brouillons = dict(BROUILLONS_CONNUS)
+    installes = {}
+    for b in trouves:
+        if "brouillon_pour" in b:
+            installes[b["depot"]] = b
+            if b["brouillon_pour"]:
+                brouillons[nom_court(b["brouillon_pour"])] = b["depot"]
+    modeles = []
+    for m in trouves:
+        if "brouillon_pour" in m:
+            continue
+        liste, raison = prereglages(m, memoires, conf, brouillons) if not m["incomplet"] else ([], "téléchargement en cours ou interrompu")
+        actuel = m["depot"] == conf.get("VLLM_MODELE")
+        modeles.append({
+            "depot": m["depot"], "taille_go": round(m["poids"] / 1e9, 1), "quantification": m["quantification"],
+            "type": m["type"], "moe": m["moe"], "contexte_max": m["contexte_max"], "mtp": m["mtp"],
+            "actuel": actuel, "prereglages": liste, "remarque": raison,
+            "prereglage_actuel": next((p["nom"] for p in liste if actuel and all(
+                conf.get(k, "") == v for k, v in p["reglages"].items())), None),
+        })
+    return {"cartes": [round(x / GIO, 1) for x in memoires], "modeles": modeles,
+            "brouillons": sorted(installes)}
+
+
+def appliquer(depot, nom):
+    inv = inventaire()
+    m = next((x for x in inv["modeles"] if x["depot"] == depot), None)
+    if not m:
+        sys.exit(f"Modèle non installé : {depot}")
+    p = next((x for x in m["prereglages"] if x["nom"] == nom), None)
+    if not p:
+        sys.exit(f"Préréglage indisponible pour ce modèle : {nom}" + (f" ({m['remarque']})" if m["remarque"] else ""))
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            lignes = f.read().splitlines()
+    except OSError:
+        sys.exit(f"{CONF} introuvable : lancez d'abord install.sh")
+    restantes = dict(p["reglages"])
+    for i, ligne in enumerate(lignes):
+        cle = ligne.split("=", 1)[0].strip() if "=" in ligne and not ligne.lstrip().startswith("#") else None
+        if cle in restantes:
+            lignes[i] = f'{cle}="{restantes.pop(cle)}"'
+    lignes += [f'{k}="{v}"' for k, v in restantes.items()]
+    proposee = f"{CONF}.proposee"
+    with open(proposee, "w", encoding="utf-8") as f:
+        f.write("\n".join(lignes) + "\n")
+    r = p["reglages"]
+    print(f"Préréglage « {p['titre']} » pour {depot} : contexte {r['VLLM_MAX_LEN']} tokens, cache KV {r['VLLM_KV_DTYPE']}, "
+          f"{'une copie par carte' if r['VLLM_REPARTITION'] == 'dp' else 'modèle coupé sur les cartes'}, "
+          f"décodage spéculatif {r['VLLM_SPECULATIF']}, {r['VLLM_MAX_SEQS']} requêtes simultanées au plus.", flush=True)
+    os.execv(f"{BIN}/ia-appliquer-vllm", [f"{BIN}/ia-appliquer-vllm", proposee])
+
+
+def afficher():
+    inv = inventaire()
+    print(f"Cartes : {len(inv['cartes'])} x {min(inv['cartes'] or [0]):.0f} Go")
+    if not inv["modeles"]:
+        print("Aucun modèle téléchargé (choisissez-en un dans la console, onglet Modèle & inférence).")
+    for m in inv["modeles"]:
+        print(f"\n{m['depot']}{'   <- actuel' if m['actuel'] else ''}")
+        print(f"  {m['taille_go']} Go, {m['quantification']}" + (f", MoE {m['moe']} experts" if m["moe"] else "")
+              + f", contexte jusqu'à {m['contexte_max']} tokens")
+        if m["remarque"]:
+            print(f"  {m['remarque']}")
+        for p in m["prereglages"]:
+            r, e = p["reglages"], p["estimation"]
+            print(f"  {p['nom']:11} {p['titre']:14} contexte {int(r['VLLM_MAX_LEN']):>7}  KV {r['VLLM_KV_DTYPE']:4}  "
+                  f"{'1 copie/carte' if r['VLLM_REPARTITION'] == 'dp' else 'coupé       '}  spéculatif {r['VLLM_SPECULATIF']:6}  "
+                  f"~{e['requetes_courantes']} requêtes de 4k tokens en cache"
+                  + ("  <- appliqué" if p["nom"] == m["prereglage_actuel"] else ""))
+    if inv["brouillons"]:
+        print(f"\nModèles brouillons (EAGLE-3) installés : {', '.join(inv['brouillons'])}")
+    print("\nAppliquer : sudo ia-prereglages appliquer <dépôt> <préréglage>   (ou console, onglet Modèle & inférence)")
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--json"]:
+        print(json.dumps(inventaire(), ensure_ascii=False))
+    elif args[:1] == ["appliquer"] and len(args) == 3:
+        appliquer(args[1], args[2])
+    elif not args:
+        afficher()
+    else:
+        print(__doc__.strip())
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

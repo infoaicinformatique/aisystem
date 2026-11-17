@@ -266,6 +266,33 @@ Tous les dépôts ont été vérifiés sur huggingface.co : ils sont publics et 
 | `equilibre-nvfp4` | Qwen3-32B (NVFP4, le format 4 bits natif des RTX 50xx) | de justesse | Expérimental : à valider avec la mesure des performances. |
 | `qualite` | Qwen2.5-72B-Instruct (AWQ 4 bits) | non | Meilleure qualité, plus lent. Cache KV en FP8 pour tenir 32k tokens. |
 
+## Préréglages des modèles installés
+
+Pour chaque modèle **déjà téléchargé** sur la machine, IA-Station calcule des réglages adaptés à vos deux cartes. Il lit la configuration du modèle (couches, têtes d'attention, quantification, contexte maximal, MoE, MTP) et la mémoire des cartes, puis en déduit la place prise par les poids, celle qui reste pour le cache KV, et donc le contexte et le nombre de requêtes simultanées possibles.
+
+| Préréglage | Pour | Réglages typiques |
+|---|---|---|
+| Équilibré | Usage courant | Contexte de 32k, cache en précision d'origine si la place le permet, EAGLE-3 ou MTP s'ils existent pour ce modèle |
+| Réactivité | Une personne à la fois | Modèle coupé sur les 2 cartes, décodage spéculatif (EAGLE-3, MTP, sinon n-gram), 16 requêtes au plus |
+| Débit | API, plusieurs utilisateurs | Une copie par carte si le modèle tient dans 32 Go, cache FP8, 256 requêtes, sans décodage spéculatif |
+| Long contexte | Gros documents | Le plus long contexte que le modèle et la mémoire permettent (au moins 2 à la fois), cache FP8 |
+
+Chaque préréglage indique combien de requêtes de 4 000 tokens tiennent en mémoire. Les préréglages impossibles ne sont pas proposés ; un modèle trop gros pour les cartes est signalé. Les options d'analyse du raisonnement et d'appel d'outils (API compatible OpenAI) sont ajoutées selon la famille du modèle (Qwen, Llama). Les brouillons EAGLE-3 téléchargés sont reconnus automatiquement.
+
+Dans la console (onglet « Modèle & inférence », carte « Modèles installés ») :
+- **un clic applique un préréglage** : vLLM redémarre, et l'ancienne configuration revient toute seule si le modèle ne démarre pas ;
+- **« Partir d'un préréglage et l'ajuster à la main »** recopie ses réglages dans le formulaire.
+
+En ligne de commande :
+```bash
+ia-prereglages
+```
+```bash
+sudo ia-prereglages appliquer <dépôt> <equilibre|reactivite|debit|long>
+```
+
+Ce sont des estimations : mesurez ensuite avec « Mesurer les performances » pour comparer.
+
 ## Accélérer la génération
 
 Ces réglages se trouvent dans la console, onglet « Modèle & inférence », section « Accélération de la génération ». Chaque changement est testé : si vLLM ne démarre plus, l'ancienne configuration est rétablie automatiquement.

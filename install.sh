@@ -18,6 +18,8 @@
 # Si le pilote doit etre installe, un redemarrage est necessaire : l'installation
 # reprend alors toute seule au demarrage suivant (service ia-station-reprise).
 set -Eeuo pipefail
+# Pas de point de retour automatique (crochet apt d'ia-instantane) pendant l'installation
+export IA_SANS_POINT=1
 
 DRY=0 WEBUI=1 PROFIL=equilibre LIMITE_W="" AUTO_REBOOT=0 REPRISE=0 HWE=oui
 while [ $# -gt 0 ]; do
@@ -37,7 +39,8 @@ done
 
 ICI="$(cd "$(dirname "$0")" && pwd)"
 SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
-         ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh)
+         ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh
+         ia-parefeu.sh ia-alertes.py)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -90,9 +93,27 @@ IA_MITIGATIONS="oui"
 IA_API="oui"
 IA_API_PORT="443"
 IA_API_HTTP="non"
+# Pare-feu : SSH, console, API et Open WebUI accessibles depuis les reseaux prives seulement
+IA_PAREFEU="oui"
+IA_PAREFEU_RESEAUX="local"
+IA_PAREFEU_API_PARTOUT="non"
 EOF
 elif [ -n "$LIMITE_W" ] && [ "$DRY" = 0 ]; then
   sed -i "s/^IA_LIMITE_W=.*/IA_LIMITE_W=\"$LIMITE_W\"/" /etc/ia/station.conf
+fi
+# Mise a niveau d'une installation anterieure : reglages ajoutes depuis
+if [ "$DRY" = 0 ] && ! grep -q '^IA_PAREFEU=' /etc/ia/station.conf; then
+  printf '%s\n' '# Pare-feu : SSH, console, API et Open WebUI accessibles depuis les reseaux prives seulement' \
+    'IA_PAREFEU="oui"' 'IA_PAREFEU_RESEAUX="local"' 'IA_PAREFEU_API_PARTOUT="non"' >> /etc/ia/station.conf
+fi
+if [ ! -f /etc/ia/alertes.conf ]; then
+  ecrire /etc/ia/alertes.conf 600 <<'EOF'
+# Alertes (ntfy, Telegram, e-mail) : a renseigner dans la console, onglet Securite & alertes
+IA_ALERTES_NTFY_SERVEUR="https://ntfy.sh"
+IA_ALERTES_NTFY_SUJET=""
+IA_ALERTES_TEMP_MAX="85"
+IA_ALERTES_DISQUE_MIN="10"
+EOF
 fi
 
 # ------------------------------------------------------------------ espace disque
@@ -130,7 +151,7 @@ fi
 etape "Paquets de base"
 run apt-get update -q
 run apt-get install -y -q curl ca-certificates gnupg git jq pciutils htop btop nvtop \
-  python3 python3-venv ubuntu-drivers-common mokutil nginx
+  python3 python3-venv ubuntu-drivers-common mokutil nginx nftables
 # tuned : profils d'optimisation systeme maintenus (accelerator-performance pour les GPU)
 run apt-get install -y -q tuned || note "tuned indisponible : optimisations manuelles seulement"
 
@@ -271,10 +292,11 @@ EOF
 EOF
 fi
 run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette; do
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu; do
   run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
 done
 run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
+run install -m 755 /opt/ia-station/ia-alertes.py /usr/local/bin/ia-alertes
 run mkdir -p /opt/ia/huggingface /opt/ia/cache/vllm /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
 
 ecrire /etc/systemd/system/vllm.service <<'EOF'
@@ -355,9 +377,51 @@ SuccessExitStatus=1
 [Install]
 WantedBy=multi-user.target
 EOF
+ecrire /etc/systemd/system/ia-alertes.service <<'EOF'
+[Unit]
+Description=IA-Station : verification et envoi des alertes
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-alertes verifier
+TimeoutStartSec=5min
+EOF
+ecrire /etc/systemd/system/ia-alertes.timer <<'EOF'
+[Unit]
+Description=IA-Station : surveillance de la machine toutes les 2 minutes (alertes)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
+EOF
+ecrire /etc/systemd/system/ia-parefeu.service <<'EOF'
+[Unit]
+Description=IA-Station : pare-feu (nftables)
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# --force : au demarrage, aucune session n'est ouverte, il n'y a personne a proteger de l'enfermement
+ExecStart=/usr/local/bin/ia-parefeu appliquer --force
+ExecReload=/usr/local/bin/ia-parefeu appliquer --force
+
+[Install]
+WantedBy=multi-user.target
+EOF
 run systemctl daemon-reload
 run systemctl enable --now ia-maj-vllm.timer
 run systemctl enable --now ia-instantane-surveiller.timer
+run systemctl enable --now ia-alertes.timer
 
 if [ "$DRY" = 0 ] && ! grep -q '^VLLM_MODELE="..*"' /etc/ia/vllm.conf; then
   /usr/local/bin/ia-modele "$PROFIL" >/dev/null
@@ -474,6 +538,19 @@ run rm -f /etc/nginx/sites-enabled/default
 run systemctl enable nginx
 run /usr/local/bin/ia-api appliquer
 
+# ------------------------------------------------------------------ pare-feu
+etape "Pare-feu : acces reserve aux reseaux prives"
+if [ "$DRY" = 1 ]; then
+  note "[simulation] ia-parefeu appliquer"
+elif /usr/local/bin/ia-parefeu appliquer; then
+  run systemctl enable ia-parefeu.service
+else
+  # Installation lancee par SSH depuis une adresse publique : on ne coupe pas l'acces
+  sed -i 's/^IA_PAREFEU=.*/IA_PAREFEU="non"/' /etc/ia/station.conf
+  run systemctl disable ia-parefeu.service 2>/dev/null || true
+  note "Pare-feu NON active (il bloquerait votre adresse). Reglez les reseaux autorises dans la console."
+fi
+
 # ------------------------------------------------------------------ demarrage ou redemarrage
 ecrire /etc/systemd/system/ia-station-reprise.service <<'EOF'
 [Unit]
@@ -528,5 +605,6 @@ note "Mises a jour vLLM : automatiques chaque nuit."
 note "Recette automatique des que le modele est charge (resultat sur l'ecran de connexion ; sudo ia-recette)."
 [ "$WEBUI" = 1 ] && note "Interface web : http://localhost:3000"
 note "API distante : https://${IP:-<adresse>}/v1 (creez une cle dans la console, onglet API distante)"
+note "Pare-feu : acces depuis les reseaux prives seulement. Alertes sur telephone : console, onglet Securite & alertes."
 note "Cloud : ajoutez votre cle dans $CONF_UTIL"
 exit 0

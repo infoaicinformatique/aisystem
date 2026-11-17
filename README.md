@@ -16,6 +16,8 @@ Un modèle open source tourne en local avec **vLLM**, réparti sur les deux cart
 | Commande `ia` | Assistant en terminal : local par défaut, cloud en renfort. |
 | Open WebUI | Interface de discussion : `http://<machine>:3000`. |
 | API distante | `https://<machine>/v1`, compatible OpenAI, protégée par clés (passerelle nginx). |
+| Pare-feu | Console, API, Open WebUI et SSH réservés aux réseaux privés ; tout le reste fermé. |
+| Alertes | Sur téléphone (ntfy, Telegram) ou par e-mail : panne de vLLM, carte absente ou trop chaude, disque plein, échecs. |
 
 ## Installation
 
@@ -72,7 +74,7 @@ Chaque point est noté OK, ATTENTION, ÉCHEC ou INFO. Les rapports sont conserv�
 
 ## Retour arrière système
 
-Avant chaque mise à jour du **système, du noyau ou du pilote NVIDIA**, IA-Station crée un **point de retour** : un instantané LVM de la partition système, plus une copie de `/boot` et `/boot/efi`. Si la machine fonctionne moins bien après la mise à jour, il suffit d'un clic dans la console (onglet « Mises à jour », « Revenir à l'état d'avant »), puis d'un redémarrage. La machine retrouve **exactement** son état d'avant : paquets, noyau, pilote, configuration.
+Avant chaque mise à jour du **système, du noyau ou du pilote NVIDIA**, IA-Station crée un **point de retour**, y compris quand le noyau ou le pilote sont installés à la main avec `apt`. Ce point de retour est un instantané LVM de la partition système, plus une copie de `/boot` et `/boot/efi`. Si la machine fonctionne moins bien après la mise à jour, il suffit d'un clic dans la console (onglet « Mises à jour », « Revenir à l'état d'avant »), puis d'un redémarrage. La machine retrouve **exactement** son état d'avant : paquets, noyau, pilote, configuration.
 
 Les commandes équivalentes :
 ```bash
@@ -90,7 +92,7 @@ sudo reboot
 - **Ce qui est perdu au retour.** Tout ce qui a été écrit depuis le point de retour : modèles téléchargés, conversations, journaux.
 - **La réserve de disque.** L'installation garde 10 % du disque libre pour les points de retour (entre 8 et 40 Go).
 - **Un seul point de retour à la fois.** Chaque nouvelle mise à jour remplace le précédent.
-- **Durée de vie.** Le point de retour est supprimé une fois la mise à jour validée (bouton « Valider la mise à jour »), au bout de 7 jours, ou dès qu'il est rempli à 80 % (il deviendrait inutilisable).
+- **Durée de vie.** Le point de retour est supprimé une fois la mise à jour validée (bouton « Valider la mise à jour »), 7 jours après le premier démarrage sur la mise à jour, ou dès qu'il est rempli à 80 % (il deviendrait inutilisable).
 - **Pas de point de retour pour vLLM, Open WebUI et le SDK.** Leurs mises à jour ont leur propre retour arrière et passent avant le point de retour, pour ne pas le remplir.
 - **Si la machine ne démarre plus du tout après une mise à jour du noyau.** Choisissez l'ancien noyau dans le menu de démarrage (touche Échap ou Maj au démarrage, « Advanced options »), puis lancez le retour arrière.
 
@@ -116,6 +118,8 @@ sudo ia-console --definir-mot-de-passe
 | Optimisation | Limite de consommation des cartes, options du noyau, swap, arrêt des services inutiles. |
 | Mises à jour | Système Ubuntu, pilote NVIDIA, vLLM, Open WebUI, SDK : une par une ou toutes d'un coup. Réglage de la mise à jour automatique de vLLM. |
 | Routage & cloud | Mode réflexion, juge des réponses locales, modèle et effort de Claude, clé API. |
+| API distante | Clés d'accès, certificat, exemples d'utilisation. |
+| Sécurité & alertes | Pare-feu (réseaux autorisés, API ouverte à Internet), canaux d'alerte, problèmes en cours, dernières alertes. |
 | Journaux | vLLM, mises à jour, installation, console. |
 
 **Sécurité de la console :**
@@ -163,6 +167,66 @@ sudo ia-api cle-creer <nom>
 sudo ia-api cle-supprimer <nom>
 ```
 
+## Pare-feu
+
+Tous les ports de la machine sont fermés, sauf ceux-ci, ouverts **aux réseaux privés seulement** (box, réseau d'entreprise, VPN de type Tailscale) :
+
+| Port | Service |
+|---|---|
+| 22 | SSH |
+| 8443 | Console d'administration |
+| 443 (et 8080 si activé) | API distante |
+| 3000 | Open WebUI |
+
+vLLM (port 8000) n'est jamais joignable depuis le réseau. Les connexions sortantes ne sont pas filtrées : téléchargement des modèles, mises à jour, cloud.
+
+Réglages dans la console, onglet « Sécurité & alertes » :
+- **Réseaux autorisés.** Réseaux privés (recommandé), seulement certaines adresses (par exemple `192.168.1.0/24 203.0.113.7`), ou tout le monde.
+- **API accessible depuis n'importe où.** Pour utiliser l'API depuis Internet, avec une redirection de port sur votre box. Elle reste protégée par HTTPS et par clé ; la console, SSH et Open WebUI restent réservés aux réseaux autorisés.
+
+**Protection contre l'enfermement dehors :** un réglage qui bloquerait votre propre adresse est refusé, dans la console comme en ligne de commande, où sont vérifiées les adresses des sessions SSH ouvertes. Les connexions déjà ouvertes ne sont jamais coupées. Depuis la machine elle-même, l'accès reste toujours possible.
+
+En ligne de commande :
+```bash
+sudo ia-parefeu etat
+```
+```bash
+sudo ia-parefeu desactiver
+```
+
+## Alertes
+
+IA-Station vérifie la machine toutes les 2 minutes et vous prévient sur votre téléphone ou par e-mail :
+
+| Problème | Signalé |
+|---|---|
+| vLLM ne répond plus | après 15 minutes (le chargement d'un modèle n'est pas une panne) |
+| Carte graphique absente ou pilote inaccessible | après 3 minutes |
+| Carte au-dessus de la température maximale (85 °C par défaut) | si cela dure plus d'une minute et demie |
+| Disque presque plein (moins de 10 % libre par défaut) | immédiatement |
+| Service d'IA-Station en échec | immédiatement |
+| Mise à jour de vLLM ratée | immédiatement |
+| Recette avec au moins un échec | immédiatement |
+| Mises à jour du noyau ou du pilote en attente | rappel chaque semaine |
+| Redémarrage nécessaire depuis plus d'un jour | rappel tous les 3 jours |
+
+Un problème qui dure est rappelé toutes les 6 heures, et son retour à la normale est annoncé.
+
+**Canaux** (console, onglet « Sécurité & alertes » ; plusieurs peuvent fonctionner ensemble) :
+- **ntfy**, gratuit, sans compte : installez l'application ntfy (Android ou iPhone), cliquez sur « Générer un nom de sujet », puis abonnez-vous à ce sujet dans l'application. Le nom du sujet fait office de mot de passe. Un serveur ntfy privé est aussi possible.
+- **Telegram** : créez un robot avec @BotFather, collez son jeton, envoyez-lui un message, puis cliquez sur « Trouver l'identifiant ».
+- **E-mail** : serveur d'envoi de votre messagerie (port 587 ou 465), utilisateur, mot de passe, destinataire(s).
+
+Le bouton « Envoyer un essai » vérifie chaque canal. Les jetons et mots de passe sont stockés dans `/etc/ia/alertes.conf`, lisible par root seulement, et ne sont jamais réaffichés.
+
+En ligne de commande :
+```bash
+sudo ia-alertes tester
+```
+```bash
+sudo ia-alertes envoyer "Titre" "Message"
+```
+
 ## Profils de modèle (64 Go de mémoire graphique)
 
 Tous les dépôts ont été vérifiés sur huggingface.co : ils sont publics et sans restriction d'accès.
@@ -202,7 +266,7 @@ Ces réglages se trouvent dans la console, onglet « Modèle & inférence », se
 - Réseau réglé pour beaucoup de clients en streaming : BBR, files d'attente élargies, pas de ralentissement après une pause.
 - Démarrage rapide : menu de démarrage d'1 s, pas d'attente de 2 minutes quand une interface réseau est débranchée.
 - Journaux Docker et système limités en taille.
-- Pilote NVIDIA et Docker exclus des mises à jour automatiques d'Ubuntu, car une mise à jour du pilote sans redémarrage casse vLLM.
+- Noyau, pilote NVIDIA et Docker exclus des mises à jour automatiques d'Ubuntu. Une mise à jour du pilote sans redémarrage casse vLLM, et un noyau installé la nuit sans ses modules NVIDIA laisserait la machine sans cartes au redémarrage suivant. Ils s'installent depuis la console, avec un point de retour ; une alerte prévient quand il y en a en attente. Les autres correctifs de sécurité s'installent seuls chaque nuit.
 
 ### Réglables depuis la console (onglet « Optimisation »)
 

@@ -9,6 +9,8 @@
 #   ia-instantane surveiller        lance au demarrage puis chaque heure : termine un retour arriere,
 #                                   supprime un point de retour presque plein (il deviendrait
 #                                   inutilisable) ou trop ancien
+#   ia-instantane avant-apt         appele par apt avant d'installer des paquets (liste sur l'entree
+#                                   standard) : point de retour si le noyau ou le pilote change
 #
 # L'instantane couvre la partition systeme (LVM). /boot et /boot/efi, hors LVM, sont sauvegardes
 # a cote et restaures avec lui : sinon le noyau recent resterait sans ses modules et la machine
@@ -16,6 +18,10 @@
 # Tout ce qui a ete ecrit apres l'instantane (modeles telecharges, journaux, conversations) est
 # perdu lors d'un retour.
 set -euo pipefail
+if [ "${1:-}" = avant-apt ]; then
+  PAQUETS=$(cat 2>/dev/null || true)   # lire toute la liste envoyee par apt, quoi qu'il arrive
+  trap 'exit 0' EXIT                    # ne jamais faire echouer une installation
+fi
 # Les outils LVM ecrivent les nombres selon la langue (« 40,00 » en francais) : format neutre impose
 export LC_ALL=C
 NOM=ia-avant-maj
@@ -154,8 +160,14 @@ case "${1:-}" in
       if invalide; then supprimer; echo "Point de retour plein, supprime."
       elif [ "$(remplissage)" -ge "$SEUIL" ]; then
         P=$(remplissage); supprimer; echo "Point de retour rempli a ${P} %, supprime avant qu'il ne devienne inutilisable."
-      elif [ -f "$DOSSIER/info" ] && [ $(( ( $(date +%s) - $(date -d "$(info date)" +%s) ) / 86400 )) -ge "$JOURS" ]; then
-        supprimer; echo "Point de retour de plus de $JOURS jours, supprime (mise a jour consideree comme validee)."
+      elif [ -f "$DOSSIER/info" ]; then
+        # Compte a partir du dernier demarrage s'il a suivi la creation : un noyau ou un pilote
+        # n'est reellement eprouve qu'une fois la machine redemarree dessus
+        DEBUT=$(date -d "$(info date)" +%s); BOOT=$(date -d "$(uptime -s)" +%s)
+        [ "$BOOT" -gt "$DEBUT" ] && DEBUT=$BOOT
+        if [ $(( ( $(date +%s) - DEBUT ) / 86400 )) -ge "$JOURS" ]; then
+          supprimer; echo "Point de retour en service depuis plus de $JOURS jours, supprime (mise a jour consideree comme validee)."
+        fi
       fi
     else
       # Apres un retour termine (ou un instantane disparu), on nettoie les sauvegardes restantes
@@ -163,5 +175,18 @@ case "${1:-}" in
     fi
     ;;
 
-  *) sed -n '2,17p' "$0"; exit 1 ;;
+  avant-apt)
+    # Deja fait par ia-maj-systeme, ou installation d'IA-Station en cours
+    [ "${IA_SANS_POINT:-0}" = 1 ] && exit 0
+    SENSIBLES=$(sed 's#.*/##; s/_.*//' <<< "$PAQUETS" | grep -E '^(linux-(image|modules|headers)|nvidia-|libnvidia-)' \
+      | sort -u | head -4 | paste -sd' ' - || true)
+    [ -n "$SENSIBLES" ] || exit 0
+    # Un point de retour de moins de 24 h couvre deja cette serie de mises a jour
+    if existe && ! invalide && [ -f "$DOSSIER/info" ] \
+       && [ $(( $(date +%s) - $(date -d "$(info date)" +%s 2>/dev/null || echo 0) )) -lt 86400 ]; then exit 0; fi
+    echo "IA-Station : point de retour avant l'installation de : $SENSIBLES"
+    "$0" creer "avant l'installation de $SENSIBLES" || echo "IA-Station : point de retour impossible, l'installation continue."
+    ;;
+
+  *) sed -n '2,19p' "$0"; exit 1 ;;
 esac

@@ -40,6 +40,7 @@ point_de_retour() {
     echo "ATTENTION : pas de point de retour possible, la mise a jour continue sans filet."
   fi
   POINT_FAIT=1
+  export IA_SANS_POINT=1   # le crochet apt d'ia-instantane n'a pas a en refaire un
 }
 
 maj_systeme() {
@@ -108,16 +109,19 @@ maj_sdk() {
 verifier() {
   etape "Recherche des mises a jour"
   apt-get update -q >/dev/null
-  local paquets nb actuel dispo vllm pilote_maj=false
+  local paquets nb sensibles actuel dispo vllm pilote_maj=false
   paquets=$(apt list --upgradable 2>/dev/null | grep / | cut -d/ -f1 || true)
   nb=$(grep -c . <<< "$paquets" || true)
+  # Noyau et pilote : exclus des mises a jour automatiques de nuit, installes d'ici seulement
+  sensibles=$(grep -E '^(linux-|nvidia-|libnvidia-)' <<< "$paquets" || true)
   actuel=$(pilote_installe); dispo=$(pilote_dispo)
   [ -n "$dispo" ] && [ "$(branche "$dispo")" -gt "$(branche "$actuel")" ] && pilote_maj=true
   vllm=$("$BIN/ia-maj-vllm" --verifier 2>&1 | tail -1 || true)
   jq -n --arg date "$(date '+%F %H:%M')" --argjson nb "${nb:-0}" --arg paquets "$paquets" \
-     --arg pilote "${actuel:-aucun}" --arg pilote_dispo "${dispo:-aucun}" --argjson pilote_maj "$pilote_maj" \
+     --arg sensibles "$sensibles" --arg pilote "${actuel:-aucun}" --arg pilote_dispo "${dispo:-aucun}" --argjson pilote_maj "$pilote_maj" \
      --arg vllm "$vllm" --argjson redemarrage "$(redemarrage_requis && echo true || echo false)" \
-     '{date:$date, paquets:{nombre:$nb, liste:($paquets|split("\n")|map(select(length>0)))},
+     '{date:$date, paquets:{nombre:$nb, liste:($paquets|split("\n")|map(select(length>0))),
+                sensibles:($sensibles|split("\n")|map(select(length>0)))},
        pilote:{installe:$pilote, disponible:$pilote_dispo, nouvelle_branche:$pilote_maj},
        vllm:$vllm, redemarrage:$redemarrage}' > "$DOSSIER/maj-disponibles.json"
   echo "Paquets Ubuntu a mettre a jour : ${nb:-0}"

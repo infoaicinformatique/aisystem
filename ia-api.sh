@@ -32,6 +32,14 @@ recharger_nginx() {
   sleep 1   # le rechargement est asynchrone : la cle creee ou revoquee est effective au retour
 }
 
+parefeu() { # les ports ouverts suivent la configuration de l'API
+  local bin=${IA_BIN:-/usr/local/bin}
+  if [ -z "${IA_NGINX_TEST:-}" ] && [ -x "$bin/ia-parefeu" ] && [ "${IA_PAREFEU:-non}" = oui ]; then
+    "$bin/ia-parefeu" appliquer --force >/dev/null || echo "ATTENTION : pare-feu non mis a jour (sudo ia-parefeu appliquer)." >&2
+  fi
+  return 0
+}
+
 ecrire_carte() { # table « en-tete Authorization -> nom de la cle » lue par nginx
   local nom cle
   umask 077
@@ -47,7 +55,7 @@ ecrire_carte() { # table « en-tete Authorization -> nom de la cle » lue par ng
 appliquer() {
   ecrire_carte
   if [ "$IA_API" != oui ]; then
-    rm -f "$SITE"; recharger_nginx; echo "API distante desactivee."; return
+    rm -f "$SITE"; recharger_nginx; parefeu; echo "API distante desactivee."; return
   fi
   local http=""
   [ "$IA_API_HTTP" = oui ] && http="    listen 8080;"
@@ -95,6 +103,7 @@ $http
 }
 EOF
   recharger_nginx
+  parefeu
   echo "API distante active : https://<adresse>:$IA_API_PORT/v1$( [ "$IA_API_HTTP" = oui ] && echo " (et http://<adresse>:8080/v1)")"
 }
 
@@ -133,6 +142,7 @@ case "${1:-}" in
     if [ -z "${IA_NGINX_TEST:-}" ]; then
       [ -f "$SITE" ] && recharger_nginx
       systemctl --no-block restart ia-console 2>/dev/null || true
+      [ -x "${IA_BIN:-/usr/local/bin}/ia-stats" ] && "${IA_BIN:-/usr/local/bin}/ia-stats" certificat || true
     fi ;;
   *) sed -n '2,17p' "$0"; exit 1 ;;
 esac

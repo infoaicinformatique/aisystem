@@ -170,17 +170,28 @@ ExecStart=
 ExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --timeout=30
 EOF
 
-etape "Mises a jour automatiques d'Ubuntu : jamais le pilote ni Docker en cours de route"
+etape "Mises a jour automatiques d'Ubuntu : jamais le noyau, le pilote ni Docker en cours de route"
 # Une mise a jour du pilote sans redemarrage casse vLLM (« driver/library version mismatch »).
-# Ces paquets sont mis a jour uniquement depuis la console, avec redemarrage.
+# Le noyau suit le meme chemin : un nouveau noyau installe la nuit sans ses modules NVIDIA
+# (le pilote etant exclu) laisserait la machine sans cartes graphiques au redemarrage suivant.
+# Ces paquets sont mis a jour uniquement depuis la console, avec un point de retour ; une alerte
+# previent quand il y en a en attente.
 ecrire_si_change /etc/apt/apt.conf.d/51ia-station <<'EOF' || true
 Unattended-Upgrade::Package-Blacklist {
+    "linux-";
     "nvidia-";
     "libnvidia-";
     "docker";
     "containerd";
     "runc";
 };
+EOF
+
+etape "Point de retour automatique avant toute installation du noyau ou du pilote (apt)"
+# apt transmet la liste des paquets a installer ; ia-instantane cree le point de retour s'il en
+# faut un (noyau ou pilote, et pas deja de point de retour de moins de 24 h). Jamais bloquant.
+ecrire_si_change /etc/apt/apt.conf.d/05ia-point-de-retour <<'EOF' || true
+DPkg::Pre-Install-Pkgs { "/usr/local/bin/ia-instantane avant-apt"; };
 EOF
 
 etape "Docker : journaux limites"

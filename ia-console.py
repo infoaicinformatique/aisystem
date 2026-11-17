@@ -10,6 +10,7 @@ avec des valeurs verifiees, jamais de commande libre.
 """
 import getpass
 import hashlib
+import ipaddress
 import hmac
 import http.server
 import json
@@ -39,6 +40,7 @@ F_VLLM = f"{ETC}/vllm.conf"
 F_STATION = f"{ETC}/station.conf"
 F_IA = f"{ETC}/ia.conf"
 F_CONSOLE = f"{ETC}/console.conf"
+F_ALERTES = f"{ETC}/alertes.conf"
 DUREE_SESSION = 12 * 3600
 MODELES_CLOUD = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
 
@@ -203,6 +205,9 @@ ACTIONS = {
     "instantane_creer": ("Création d'un point de retour", commande("ia-instantane", "creer", "point de retour manuel")),
     "instantane_retour": ("Retour à l'état d'avant la mise à jour", commande("ia-instantane", "retour")),
     "instantane_supprimer": ("Validation de la mise à jour", commande("ia-instantane", "supprimer")),
+    "alertes_tester": ("Envoi d'une alerte d'essai", commande("ia-alertes", "tester")),
+    "maj_stats": ("Mise à jour des statistiques (Grafana)", commande("ia-maj-systeme", "--stats")),
+    "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
 }
 
 
@@ -345,6 +350,43 @@ def etat_instantane():
         return None
 
 
+def etat_alertes():
+    """Problemes en cours et dernieres alertes (lus dans l'etat tenu par ia-alertes)."""
+    try:
+        with open(f"{ETAT}/alertes/etat.json", encoding="utf-8") as f:
+            e = json.load(f)
+    except (OSError, ValueError):
+        e = {}
+    problemes = [{"titre": x.get("titre"), "texte": x.get("texte"), "gravite": x.get("gravite"),
+                  "depuis": time.strftime("%Y-%m-%d %H:%M", time.localtime(x.get("depuis", 0))),
+                  "signale": bool(x.get("envoye"))} for x in e.get("problemes", {}).values()]
+    return {"problemes": problemes, "historique": e.get("historique", [])[:10],
+            "verifie_il_y_a": int(time.time() - e["verifie"]) if e.get("verifie") else None}
+
+
+SECRETS_ALERTES = ("IA_ALERTES_NTFY_JETON", "IA_ALERTES_TELEGRAM_JETON", "IA_ALERTES_SMTP_MDP")
+
+
+def config_alertes():
+    """Reglages des alertes, secrets masques (on indique seulement s'ils sont enregistres)."""
+    c = lire_conf(F_ALERTES)
+    return {k: (bool(v) if k in SECRETS_ALERTES else v) for k, v in c.items()}
+
+
+def etat_stats():
+    try:
+        return json.loads(executer(commande("ia-stats", "etat", "--json"), timeout=20) or "null")
+    except ValueError:
+        return None
+
+
+def etat_parefeu():
+    try:
+        return json.loads(executer(commande("ia-parefeu", "etat", "--json"), timeout=15) or "null")
+    except ValueError:
+        return None
+
+
 def profils():
     liste = []
     for ligne in executer(commande("ia-modele", "--liste-brute")).splitlines():
@@ -398,6 +440,7 @@ def configuration():
         "cloud": {"cle": ("..." + cle[-4:]) if cle else None},
         "api": {"cles": cles_api()},
         "mesures": historique_mesures(),
+        "parefeu": etat_parefeu(), "alertes": config_alertes(), "stats": etat_stats(),
     }
 
 
@@ -519,6 +562,80 @@ def valider_api(d):
     }
 
 
+def reseaux_valides(texte):
+    """Liste d'adresses ou de reseaux (espaces, virgules ou retours a la ligne)."""
+    morceaux = [m for m in re.split(r"[\s,;]+", str(texte or "")) if m]
+    if not morceaux:
+        raise Invalide("Indiquez au moins une adresse ou un réseau autorisé.")
+    if len(morceaux) > 50:
+        raise Invalide("50 réseaux au maximum.")
+    for m in morceaux:
+        try:
+            ipaddress.ip_network(m, strict=False)
+        except ValueError:
+            raise Invalide(f"Adresse ou réseau invalide : {m} (exemples : 192.168.1.0/24, 203.0.113.7)")
+    return " ".join(morceaux)
+
+
+def valider_parefeu(d):
+    mode = choix(d.get("mode"), ("local", "tout", "liste"), "Réseaux autorisés")
+    return {
+        "IA_PAREFEU": choix(d.get("active"), OUI_NON, "Pare-feu"),
+        "IA_PAREFEU_RESEAUX": reseaux_valides(d.get("reseaux")) if mode == "liste" else mode,
+        "IA_PAREFEU_API_PARTOUT": choix(d.get("api_partout"), OUI_NON, "API ouverte à tous"),
+    }
+
+
+def texte_simple(v, nom, maxi=200, vide_ok=True):
+    v = str(v or "").strip()
+    if not v and vide_ok:
+        return ""
+    if not v or len(v) > maxi or re.search(r"[\x00-\x1f\x7f\"]", v):
+        raise Invalide(f"{nom} : valeur invalide.")
+    return v
+
+
+def valider_alertes(d):
+    actuelle = lire_conf(F_ALERTES)
+    sujet = motif(d.get("ntfy_sujet") or "x", r"[A-Za-z0-9_-]{1,64}", "Sujet ntfy") if d.get("ntfy_sujet") else ""
+    serveur = str(d.get("ntfy_serveur") or "https://ntfy.sh").strip().rstrip("/")
+    motif(serveur, r"https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?", "Serveur ntfy")
+    chat = str(d.get("telegram_chat") or "").strip()
+    if chat:
+        motif(chat, r"-?[0-9]{1,20}|@[A-Za-z0-9_]{5,32}", "Identifiant de conversation Telegram")
+    jeton_tg = str(d.get("telegram_jeton") or "").strip()
+    if jeton_tg:
+        motif(jeton_tg, r"[0-9]{3,15}:[A-Za-z0-9_-]{20,64}", "Jeton du robot Telegram")
+    smtp = str(d.get("smtp_serveur") or "").strip()
+    if smtp:
+        motif(smtp, r"[A-Za-z0-9.-]{1,253}", "Serveur d'envoi")
+    courriel = r"[^@\s,]+@[^@\s,]+\.[^@\s,]+"
+    dest = str(d.get("smtp_a") or "").strip()
+    if dest:
+        motif(dest, rf"{courriel}(\s*,\s*{courriel})*", "Destinataire(s)")
+    exp = str(d.get("smtp_de") or "").strip()
+    if exp:
+        motif(exp, courriel, "Expéditeur")
+    modifs = {
+        "IA_ALERTES_NTFY_SERVEUR": serveur, "IA_ALERTES_NTFY_SUJET": sujet,
+        "IA_ALERTES_TELEGRAM_CHAT": chat,
+        "IA_ALERTES_SMTP_SERVEUR": smtp, "IA_ALERTES_SMTP_PORT": str(entier(d.get("smtp_port") or 587, 1, 65535, "Port d'envoi")),
+        "IA_ALERTES_SMTP_UTILISATEUR": texte_simple(d.get("smtp_utilisateur"), "Utilisateur"),
+        "IA_ALERTES_SMTP_DE": exp, "IA_ALERTES_SMTP_A": dest,
+        "IA_ALERTES_TEMP_MAX": str(entier(d.get("temp_max") or 85, 60, 100, "Température maximale")),
+        "IA_ALERTES_DISQUE_MIN": str(entier(d.get("disque_min") or 10, 1, 50, "Disque libre minimal")),
+    }
+    # Secrets : vide = inchange, case « effacer » = supprime
+    for cle, champ, valeur in (("IA_ALERTES_NTFY_JETON", "ntfy_jeton", texte_simple(d.get("ntfy_jeton"), "Jeton ntfy")),
+                               ("IA_ALERTES_TELEGRAM_JETON", "telegram_jeton", jeton_tg),
+                               ("IA_ALERTES_SMTP_MDP", "smtp_mdp", texte_simple(d.get("smtp_mdp"), "Mot de passe", 300))):
+        if d.get(f"effacer_{champ}"):
+            modifs[cle] = ""
+        else:
+            modifs[cle] = valeur or actuelle.get(cle, "")
+    return modifs
+
+
 def valider_routage(d):
     juge_modele = str(d.get("modele_juge", "")).strip()
     if juge_modele:
@@ -591,9 +708,10 @@ class Console(http.server.BaseHTTPRequestHandler):
         if url.path == "/api/etat":
             return self.json({"gpus": etat_gpus(), "vllm": etat_vllm(), "systeme": etat_systeme(),
                               "maj": etat_maj(), "recette": etat_recette(), "instantane": etat_instantane(),
+                              "alertes": etat_alertes(),
                               **TACHES.etat(10 ** 9)})
         if url.path == "/api/config":
-            return self.json(configuration())
+            return self.json({**configuration(), "client": self.client_address[0]})
         if url.path == "/api/tache":
             return self.json(TACHES.etat(int((q.get("depuis") or ["0"])[0] or 0)))
         if url.path == "/api/certificat":
@@ -684,6 +802,37 @@ class Console(http.server.BaseHTTPRequestHandler):
                 subprocess.Popen(commande("ia-api", "certificat"), start_new_session=True,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return self.json({"message": "Nouveau certificat en cours. La console redémarre : rechargez la page dans 10 secondes."})
+            if url.path == "/api/config/parefeu":
+                modifs = valider_parefeu(d)
+                avant = {k: v for k, v in lire_conf(F_STATION).items() if k in modifs}
+                ecrire_conf(F_STATION, modifs)
+                try:
+                    r = subprocess.run(commande("ia-parefeu", "appliquer", "--client", self.client_address[0]),
+                                       capture_output=True, text=True, timeout=60)
+                    code, sortie, erreurs = r.returncode, r.stdout.strip(), r.stderr.strip()
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    code, sortie, erreurs = 1, "", str(e)
+                if code:
+                    # Reglages refuses (adresse du navigateur exclue, nftables en echec) : on remet les precedents
+                    ecrire_conf(F_STATION, {k: avant.get(k, "") for k in modifs})
+                    return self.json({"erreur": (erreurs or sortie or "échec")[-400:]}, 400)
+                return self.json({"message": "Pare-feu désactivé." if modifs["IA_PAREFEU"] == "non" else "Pare-feu appliqué."})
+            if url.path == "/api/config/stats":
+                ecrire_conf(F_STATION, {"IA_STATS": choix(d.get("active"), OUI_NON, "Statistiques")})
+                return self.tache("stats_appliquer", "Statistiques : " + ("activation" if d.get("active") == "oui" else "désactivation"),
+                                  commande("ia-stats", "appliquer"))
+            if url.path == "/api/config/alertes":
+                ecrire_conf(F_ALERTES, valider_alertes(d), mode=0o600)
+                return self.json({"message": "Réglages des alertes enregistrés. Envoyez un essai pour vérifier."})
+            if url.path == "/api/alertes/telegram-chat":
+                try:
+                    r = subprocess.run(commande("ia-alertes", "telegram-chat"), capture_output=True, text=True, timeout=30)
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    return self.json({"erreur": str(e)}, 500)
+                chats = [l.split("\t", 1) for l in r.stdout.splitlines() if "\t" in l]
+                if r.returncode or not chats:
+                    return self.json({"erreur": r.stdout.strip() or r.stderr.strip() or "échec"}, 400)
+                return self.json({"chats": [{"id": i, "nom": n} for i, n in chats]})
             if url.path == "/api/config/routage":
                 ecrire_conf(F_IA, valider_routage(d))
                 return self.json({"message": "Routage enregistré (pris en compte à la prochaine question)."})
@@ -751,6 +900,7 @@ PAGE = """<!doctype html>
       <button data-onglet="maj">Mises à jour</button>
       <button data-onglet="routage">Routage &amp; cloud</button>
       <button data-onglet="api">API distante</button>
+      <button data-onglet="securite">Sécurité &amp; alertes</button>
       <button data-onglet="journaux">Journaux</button>
     </nav>
     <button id="deconnexion" class="lien">Déconnexion</button>
@@ -771,6 +921,16 @@ PAGE = """<!doctype html>
         <div class="carte"><h2>Système</h2><dl id="systeme"></dl></div>
         <div class="carte"><h2>Mises à jour</h2><dl id="resume-maj"></dl>
           <div class="boutons"><button data-onglet-lien="maj">Gérer les mises à jour</button></div></div>
+      </div>
+      <div class="carte"><h2>Statistiques</h2>
+        <p class="discret">Historique et graphiques Grafana : débit en tokens/s, latences, requêtes, cache, températures, consommation, mémoire des cartes, processeur, réseau. 90 jours conservés.</p>
+        <dl id="etat-stats"></dl>
+        <div class="boutons">
+          <a class="bouton principal" id="lien-grafana" target="_blank" rel="noopener">Ouvrir les statistiques</a>
+          <button type="button" id="voir-mdp-grafana">Afficher le mot de passe</button>
+          <button data-action="stats_mdp" id="btn-mdp-grafana" data-confirmer="Créer un nouveau mot de passe pour Grafana ? L'ancien ne fonctionnera plus.">Nouveau mot de passe</button>
+          <button type="button" id="basculer-stats"></button>
+        </div>
       </div>
       <div class="carte"><h2>Recette</h2>
         <p class="discret" id="bilan-recette">Vérification complète de la machine : cartes, pilote, vLLM, réponses, performances, console, API, services.</p>
@@ -881,7 +1041,7 @@ PAGE = """<!doctype html>
           <button data-action="instantane_supprimer" id="btn-valider" data-confirmer="Valider la mise à jour et supprimer le point de retour ?">Valider la mise à jour</button>
           <button data-action="instantane_creer" id="btn-creer">Créer un point de retour</button>
         </div>
-        <small>Le point de retour est supprimé automatiquement au bout de 7 jours, ou s'il se remplit à 80 % (il deviendrait inutilisable).</small>
+        <small>Le point de retour est supprimé automatiquement 7 jours après le redémarrage sur la mise à jour, ou s'il se remplit à 80 % (il deviendrait inutilisable).</small>
       </div>
       <div class="carte">
         <h2>État</h2><dl id="detail-maj"></dl>
@@ -891,7 +1051,7 @@ PAGE = """<!doctype html>
         </div>
       </div>
       <div class="grille">
-        <div class="carte"><h3>Système Ubuntu</h3><p class="discret">Noyau, Docker, NVIDIA Container Toolkit, utilitaires.</p>
+        <div class="carte"><h3>Système Ubuntu</h3><p class="discret">Noyau, Docker, NVIDIA Container Toolkit, utilitaires. Les correctifs de sécurité ordinaires s'installent seuls chaque nuit ; le noyau et le pilote seulement d'ici.</p>
           <button data-action="maj_systeme">Mettre à jour</button></div>
         <div class="carte"><h3>Pilote NVIDIA</h3><p class="discret">Passage à la branche « open » la plus récente. Redémarrage nécessaire.</p>
           <button data-action="maj_pilote" data-confirmer="Installer la dernière branche du pilote NVIDIA ? Il faudra redémarrer.">Mettre à jour</button></div>
@@ -900,6 +1060,8 @@ PAGE = """<!doctype html>
           <button data-action="vllm_retour" data-confirmer="Revenir à la version précédente de vLLM ?">Version précédente</button></div>
         <div class="carte"><h3>Open WebUI</h3><p class="discret">Interface de discussion. Les conversations sont conservées.</p>
           <button data-action="maj_webui">Mettre à jour</button></div>
+        <div class="carte"><h3>Statistiques</h3><p class="discret">Grafana et Prometheus. L'historique et les tableaux sont conservés.</p>
+          <button data-action="maj_stats">Mettre à jour</button></div>
         <div class="carte"><h3>SDK Anthropic</h3><p class="discret">Utilise par la commande « ia » pour le cloud.</p>
           <button data-action="maj_sdk">Mettre à jour</button></div>
       </div>
@@ -951,7 +1113,7 @@ PAGE = """<!doctype html>
         <h2>Clés API</h2>
         <div id="liste-cles"></div>
         <form id="f-cle" class="barre">
-          <input name="nom" placeholder="nom de la clé (ex. portable, n8n)" pattern="[A-Za-z0-9_-]{1,32}" required>
+          <input name="nom" placeholder="nom de la clé (ex. portable, n8n)" pattern="[A-Za-z0-9_\\-]{1,32}" required>
           <button class="principal">Créer une clé</button>
         </form>
         <div id="nouvelle-cle" class="note" hidden>
@@ -970,6 +1132,77 @@ PAGE = """<!doctype html>
         <h3>curl</h3><pre id="exemple-curl" class="journal"></pre>
         <h3>Python (SDK OpenAI)</h3><pre id="exemple-python" class="journal"></pre>
       </div>
+    </section>
+
+    <section id="securite" class="onglet" hidden>
+      <form id="f-parefeu" class="carte">
+        <h2>Pare-feu</h2>
+        <p class="discret">Ferme tous les ports de la machine, sauf SSH, la console, l'API et Open WebUI pour les réseaux autorisés. vLLM n'est jamais exposé directement.</p>
+        <dl id="etat-parefeu"></dl>
+        <h3>Réglages</h3>
+        <label class="case"><input type="checkbox" name="active"> Activer le pare-feu</label>
+        <label>Réseaux autorisés
+          <select name="mode">
+            <option value="local">Réseaux privés : box, réseau d'entreprise, VPN (recommandé)</option>
+            <option value="liste">Seulement certaines adresses ou certains réseaux</option>
+            <option value="tout">Tout le monde (déconseillé)</option>
+          </select></label>
+        <label id="champ-reseaux">Adresses et réseaux autorisés, séparés par des espaces
+          <input name="reseaux" placeholder="ex. 192.168.1.0/24 203.0.113.7">
+          <small id="aide-client"></small></label>
+        <label class="case"><input type="checkbox" name="api_partout"> Laisser l'API accessible depuis n'importe où
+          <small>Pour l'utiliser depuis Internet (redirection de port sur votre box). Elle reste protégée par HTTPS et par clé ; la console, SSH et Open WebUI restent réservés aux réseaux autorisés.</small></label>
+        <button class="principal">Appliquer</button>
+      </form>
+
+      <div class="carte">
+        <h2>Alertes</h2>
+        <p class="discret">Vous êtes prévenu sur votre téléphone ou par e-mail quand vLLM ne répond plus, qu'une carte disparaît ou dépasse la température maximale, que le disque se remplit, qu'un service ou une mise à jour échoue, qu'une recette signale un échec, ou que des mises à jour du noyau attendent. Le retour à la normale est aussi annoncé.</p>
+        <dl id="etat-alertes"></dl>
+        <ul id="problemes-alertes" class="liste"></ul>
+        <h3>Dernières alertes envoyées</h3>
+        <ul id="historique-alertes" class="liste"></ul>
+      </div>
+      <form id="f-alertes" class="carte">
+        <h2>Canaux d'alerte</h2>
+        <p class="discret">Renseignez au moins un canal. Les trois peuvent fonctionner ensemble.</p>
+        <h3>ntfy (application gratuite, Android et iPhone)</h3>
+        <small>Installez l'application ntfy, abonnez-vous au sujet ci-dessous. Le nom du sujet fait office de mot de passe : gardez-le long et secret.</small>
+        <div class="champs">
+          <label>Sujet<input name="ntfy_sujet" pattern="[A-Za-z0-9_\\-]{1,64}" autocomplete="off"></label>
+          <label>Serveur<input name="ntfy_serveur" placeholder="https://ntfy.sh"></label>
+          <label>Jeton d'accès (serveur privé, facultatif)<input name="ntfy_jeton" type="password" autocomplete="off">
+            <small id="etat-ntfy_jeton"></small></label>
+        </div>
+        <button type="button" id="generer-sujet" class="petit">Générer un nom de sujet</button>
+        <h3>Telegram</h3>
+        <small>Créez un robot avec @BotFather, collez son jeton, envoyez-lui un message, puis cliquez sur « Trouver l'identifiant ».</small>
+        <div class="champs">
+          <label>Jeton du robot<input name="telegram_jeton" type="password" autocomplete="off" placeholder="123456789:AA...">
+            <small id="etat-telegram_jeton"></small></label>
+          <label>Identifiant de la conversation<input name="telegram_chat" autocomplete="off"></label>
+        </div>
+        <button type="button" id="trouver-chat" class="petit">Trouver l'identifiant</button>
+        <h3>E-mail</h3>
+        <div class="champs">
+          <label>Serveur d'envoi (SMTP)<input name="smtp_serveur" placeholder="smtp.exemple.fr"></label>
+          <label>Port<input name="smtp_port" type="number" min="1" max="65535" placeholder="587"></label>
+          <label>Utilisateur<input name="smtp_utilisateur" autocomplete="off"></label>
+          <label>Mot de passe<input name="smtp_mdp" type="password" autocomplete="new-password">
+            <small id="etat-smtp_mdp"></small></label>
+          <label>Expéditeur (facultatif)<input name="smtp_de" type="email"></label>
+          <label>Destinataire(s)<input name="smtp_a" placeholder="vous@exemple.fr"></label>
+        </div>
+        <h3>Seuils</h3>
+        <div class="champs">
+          <label>Température maximale d'une carte (°C)<input name="temp_max" type="number" min="60" max="100"></label>
+          <label>Espace disque libre minimal (%)<input name="disque_min" type="number" min="1" max="50"></label>
+        </div>
+        <div class="boutons">
+          <button class="principal">Enregistrer</button>
+          <button type="button" data-action="alertes_tester">Envoyer un essai</button>
+        </div>
+      </form>
     </section>
 
     <section id="journaux" class="onglet" hidden>
@@ -1032,7 +1265,7 @@ button.petit{padding:4px 10px}button:disabled{opacity:.5;cursor:wait}
 .note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
 .liste{margin:0 0 16px;padding-left:20px;color:var(--discret)}
 a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}
-a.bouton:hover{border-color:var(--accent)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
+a.bouton:hover{border-color:var(--accent)}a.bouton.principal{background:var(--accent);border-color:var(--accent);color:var(--accent-texte)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
 .cle{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--bord)}
 .cle:last-child{border-bottom:0}.carte h3{margin-top:20px}
 .mesures{width:100%;border-collapse:collapse;font-size:13.5px;margin:8px 0;font-variant-numeric:tabular-nums}
@@ -1130,11 +1363,13 @@ async function rafraichir() {
   const m = e.maj, dispo = m.disponibles;
   const lignesMaj = [['vLLM', m.vllm || 'pas encore vérifié'],
     ['Paquets Ubuntu', dispo ? (dispo.paquets.nombre ? dispo.paquets.nombre + ' à mettre à jour' : 'à jour') : 'non vérifié'],
+    ...(dispo && dispo.paquets.sensibles && dispo.paquets.sensibles.length ? [['Noyau et pilote',
+      dispo.paquets.sensibles.length + ' paquet(s) en attente : installés seulement d\'ici, avec un point de retour', 'etat-att']] : []),
     ['Pilote NVIDIA', dispo ? dispo.pilote.installe + (dispo.pilote.nouvelle_branche ? ' -> ' + dispo.pilote.disponible + ' disponible' : ' (à jour)') : null],
     ['Dernière recherche', dispo ? dispo.date : 'jamais']];
   dl($('#resume-maj'), lignesMaj);
   dl($('#detail-maj'), [...lignesMaj, ['vLLM (nouvelle version)', dispo ? dispo.vllm : null]]);
-  afficherRecette(e.recette); afficherInstantane(e.instantane);
+  afficherRecette(e.recette); afficherInstantane(e.instantane); afficherAlertes(e.alertes);
   $('#bandeau').hidden = !s.redemarrage;
   $('#bandeau-texte').textContent = 'Redémarrage nécessaire' + (s.raisons.length ? ' : ' + s.raisons.join(', ') : '') + '.';
   if (e.tache && e.tache.code === null && !suiviTache) suivreTache(e.tache.nom);
@@ -1231,7 +1466,7 @@ async function chargerConfig() {
   fr.reflexion.checked = ia.IA_REFLEXION_LOCALE === 'oui'; fr.juge.value = ia.IA_JUGE || 'local'; fr.seuil.value = ia.IA_SEUIL_JUGE || 3;
   fr.modele_cloud.value = ia.IA_MODELE_CLOUD || c.modeles_cloud[0]; fr.effort.value = ia.IA_EFFORT_CLOUD || 'medium';
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
-  afficherApi(c);
+  afficherApi(c); afficherSecurite(c); afficherStats(c.stats);
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
 async function aideLimite() {
@@ -1321,6 +1556,88 @@ $('#f-cle').addEventListener('submit', async e => { e.preventDefault();
   catch (err) { message(err.message, true); } });
 $('#regen-cert').onclick = async () => { if (!confirm('Régénérer le certificat ? Les clients devront récupérer le nouveau fichier ia-station.crt.')) return;
   try { message((await api('/api/api/certificat', {})).message); } catch (err) { message(err.message, true); } };
+
+// ---------------------------------------------------------------- securite et alertes
+function elementListe(texte, cls) { const li = document.createElement('li'); li.textContent = texte; if (cls) li.className = cls; return li; }
+function afficherAlertes(a) {
+  if (!a) return;
+  const canaux = (CONFIG && CONFIG.alertes) ? ['ntfy', 'telegram', 'e-mail'].filter(k =>
+    ({ntfy: CONFIG.alertes.IA_ALERTES_NTFY_SUJET, telegram: CONFIG.alertes.IA_ALERTES_TELEGRAM_JETON && CONFIG.alertes.IA_ALERTES_TELEGRAM_CHAT,
+      'e-mail': CONFIG.alertes.IA_ALERTES_SMTP_SERVEUR && CONFIG.alertes.IA_ALERTES_SMTP_A})[k]) : [];
+  dl($('#etat-alertes'), [
+    ['Canaux', canaux.length ? canaux.join(', ') : 'aucun : vous ne serez pas prévenu', canaux.length ? 'etat-ok' : 'etat-att'],
+    ['Surveillance', a.verifie_il_y_a == null ? 'pas encore lancée' : (a.verifie_il_y_a < 600 ? 'active' : 'arrêtée depuis ' + duree(a.verifie_il_y_a)),
+      a.verifie_il_y_a != null && a.verifie_il_y_a < 600 ? 'etat-ok' : 'etat-att'],
+    ['Problèmes en cours', a.problemes.length ? a.problemes.length : 'aucun', a.problemes.length ? 'etat-ko' : 'etat-ok']]);
+  $('#problemes-alertes').replaceChildren(...a.problemes.map(p => elementListe(
+    `${p.titre} (depuis ${p.depuis}${p.signale ? '' : ', en observation'}) : ${p.texte}`, p.gravite === 'info' ? 'etat-att' : 'etat-ko')));
+  $('#historique-alertes').replaceChildren(...(a.historique.length ? a.historique.map(h => {
+    const echecs = Object.entries(h.resultats || {}).filter(([, r]) => r !== 'ok');
+    return elementListe(`${h.date} : ${h.titre}` + (echecs.length ? ` (échec de l'envoi : ${echecs.map(([c, r]) => c + ' : ' + r).join(' ; ')})` : ''),
+      echecs.length ? 'etat-ko' : (h.gravite === 'retour' ? 'etat-ok' : ''));
+  }) : [elementListe('aucune')]));
+}
+function afficherSecurite(c) {
+  const p = c.parefeu, f = $('#f-parefeu');
+  if (p) {
+    dl($('#etat-parefeu'), [
+      ['État', p.actif ? 'actif' : (p.souhaite ? 'inactif alors qu\'il devrait l\'être' : 'désactivé'), p.actif ? 'etat-ok' : (p.souhaite ? 'etat-ko' : 'etat-att')],
+      ['Réseaux autorisés', ({local: 'réseaux privés', tout: 'tout le monde'})[p.reseaux] || p.reseaux],
+      ['Ports ouverts à ces réseaux', p.ports], ...(p.api_partout && p.ports_api ? [['API ouverte à tous', 'port ' + p.ports_api]] : []),
+      ['Connexions refusées', p.actif ? String(p.refuses) : '-']]);
+    f.active.checked = p.souhaite; f.api_partout.checked = p.api_partout;
+    f.mode.value = ['local', 'tout'].includes(p.reseaux) ? p.reseaux : 'liste';
+    f.reseaux.value = ['local', 'tout'].includes(p.reseaux) ? '' : p.reseaux;
+  } else dl($('#etat-parefeu'), [['État', 'indisponible (ia-parefeu absent)', 'etat-ko']]);
+  $('#aide-client').textContent = `Votre adresse actuelle : ${c.client}. Elle doit rester autorisée, sinon le réglage est refusé.`;
+  majChampReseaux();
+  const a = c.alertes || {}, fa = $('#f-alertes');
+  fa.ntfy_sujet.value = a.IA_ALERTES_NTFY_SUJET || ''; fa.ntfy_serveur.value = a.IA_ALERTES_NTFY_SERVEUR || 'https://ntfy.sh';
+  fa.telegram_chat.value = a.IA_ALERTES_TELEGRAM_CHAT || '';
+  fa.smtp_serveur.value = a.IA_ALERTES_SMTP_SERVEUR || ''; fa.smtp_port.value = a.IA_ALERTES_SMTP_PORT || 587;
+  fa.smtp_utilisateur.value = a.IA_ALERTES_SMTP_UTILISATEUR || ''; fa.smtp_de.value = a.IA_ALERTES_SMTP_DE || '';
+  fa.smtp_a.value = a.IA_ALERTES_SMTP_A || ''; fa.temp_max.value = a.IA_ALERTES_TEMP_MAX || 85; fa.disque_min.value = a.IA_ALERTES_DISQUE_MIN || 10;
+  for (const [champ, cle] of [['ntfy_jeton', 'IA_ALERTES_NTFY_JETON'], ['telegram_jeton', 'IA_ALERTES_TELEGRAM_JETON'], ['smtp_mdp', 'IA_ALERTES_SMTP_MDP']]) {
+    fa[champ].value = ''; fa[champ].placeholder = a[cle] ? 'enregistré (laisser vide pour le garder)' : '';
+    const etat = $('#etat-' + champ); etat.replaceChildren();
+    if (a[cle]) { const l = document.createElement('label'); l.className = 'case'; l.style.margin = '4px 0 0';
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.name = 'effacer_' + champ;
+      l.append(cb, document.createTextNode(' effacer la valeur enregistrée')); etat.append(l); }
+  }
+}
+function afficherStats(st) {
+  const actif = st && st.active, ok = actif && st.grafana === 'running';
+  dl($('#etat-stats'), !st ? [['État', 'indisponible', 'etat-ko']] : !actif ? [['État', 'désactivées']] : [
+    ['État', ok ? 'en service' : 'Grafana : ' + st.grafana, ok ? 'etat-ok' : 'etat-ko'],
+    ['Collecte', st.prometheus === 'running' && st.systeme === 'running' && st.metriques !== 'failed' ? 'active' : 'incomplète (voir la recette)',
+      st.prometheus === 'running' ? '' : 'etat-att'],
+    ['Adresse', `https://${location.hostname}:${st.port}`], ['Compte', 'admin'], ['Mot de passe', '••••••••••']]);
+  $('#lien-grafana').href = st ? `https://${location.hostname}:${st.port}/` : '#';
+  $('#lien-grafana').hidden = $('#voir-mdp-grafana').hidden = $('#btn-mdp-grafana').hidden = !actif;
+  $('#basculer-stats').textContent = actif ? 'Désactiver' : 'Activer les statistiques';
+  $('#basculer-stats').className = actif ? '' : 'principal';
+  $('#voir-mdp-grafana').onclick = () => { const dd = [...$('#etat-stats').querySelectorAll('dd')].pop();
+    if (dd && st) dd.textContent = dd.textContent.startsWith('•') ? st.mot_de_passe : '••••••••••'; };
+  $('#basculer-stats').onclick = () => {
+    if (actif && !confirm('Désactiver les statistiques ? L\'historique est conservé et revient si vous les réactivez.')) return;
+    lancerTache(api('/api/config/stats', {active: actif ? 'non' : 'oui'}).then(r => { setTimeout(chargerConfig, 20000); return r; }));
+  };
+}
+function majChampReseaux() { $('#champ-reseaux').hidden = $('#f-parefeu').mode.value !== 'liste'; }
+$('#f-parefeu').mode.onchange = majChampReseaux;
+$('#f-parefeu').addEventListener('submit', async e => { e.preventDefault(); const f = e.target;
+  if (f.mode.value === 'tout' && f.active.checked && !confirm('Ouvrir la console, SSH et Open WebUI à tout Internet ? Déconseillé.')) return;
+  try { message((await api('/api/config/parefeu', {active: ouiNon(f.active.checked), mode: f.mode.value, reseaux: f.reseaux.value,
+    api_partout: ouiNon(f.api_partout.checked)})).message); chargerConfig(); } catch (err) { message(err.message, true); } });
+$('#f-alertes').addEventListener('submit', async e => { e.preventDefault(); const f = e.target, d = {};
+  for (const el of f.elements) if (el.name) d[el.name] = el.type === 'checkbox' ? el.checked : el.value;
+  try { message((await api('/api/config/alertes', d)).message); chargerConfig(); } catch (err) { message(err.message, true); } });
+$('#generer-sujet').onclick = () => { const a = new Uint8Array(12); crypto.getRandomValues(a);
+  $('#f-alertes').ntfy_sujet.value = 'ia-station-' + [...a].map(x => 'abcdefghijkmnpqrstuvwxyz23456789'[x % 32]).join(''); };
+$('#trouver-chat').onclick = async () => {
+  try { const r = await api('/api/alertes/telegram-chat', {}); $('#f-alertes').telegram_chat.value = r.chats[0].id;
+    message(`Conversation trouvée : ${r.chats[0].nom || r.chats[0].id}. Enregistrez, puis envoyez un essai.`); }
+  catch (err) { message(err.message, true); } };
 
 async function chargerJournal() {
   try { const j = await api('/api/journal?source=' + $('#source-journal').value);

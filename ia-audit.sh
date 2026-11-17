@@ -34,8 +34,8 @@ done < <( { systemctl list-units --type=service --state=running --no-legend --pl
 
 echo
 echo "== Ports ouverts sur le reseau"
-# Attendus : 22 (SSH), 443 et 8080 (API), 8443 (console), 3000 (Open WebUI), 68 (DHCP)
-PORTS_OK=' 22 443 8080 8443 3000 68 '
+# Attendus : 22 (SSH), 443 et 8080 (API), 8443 (console), 3000 (Open WebUI), 3001 (Grafana), 68 (DHCP)
+PORTS_OK=' 22 443 8080 8443 3000 3001 68 '
 # Clients systeme dont le port local change a chaque requete (horloge NTP, DNS, DHCP)
 PROCESSUS_SOCLE=' systemd-timesyn systemd-resolve systemd-network '
 while read -r proto adresse processus; do
@@ -55,6 +55,7 @@ if command -v docker >/dev/null; then
     case "$nom" in
       vllm) printf '   %-45s moteur d inference\n' "$nom" ;;
       open-webui) printf '   %-45s interface de discussion (optionnelle)\n' "$nom" ;;
+      ia-grafana|ia-prometheus|ia-noeud) printf '   %-45s statistiques (optionnelles)\n' "$nom" ;;
       *) printf '   %-45s A VERIFIER\n' "$nom"; A_VERIFIER+=("conteneur $nom") ;;
     esac
   done < <(docker ps --format '{{.Names}}' 2>/dev/null)

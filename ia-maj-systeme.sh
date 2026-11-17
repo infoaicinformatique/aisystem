@@ -7,6 +7,7 @@
 #   ia-maj-systeme --vllm       derniere version stable de vLLM (testee, retour arriere si echec)
 #   ia-maj-systeme --webui      derniere version d'Open WebUI
 #   ia-maj-systeme --sdk        SDK Python d'Anthropic (commande « ia »)
+#   ia-maj-systeme --stats      statistiques : Grafana, Prometheus (historique conserve)
 #   ia-maj-systeme --tout       tout ce qui precede, dans le bon ordre
 #
 # Le pilote et le noyau ne sont actifs qu'apres un redemarrage : dans ce cas, la mise a jour
@@ -40,6 +41,7 @@ point_de_retour() {
     echo "ATTENTION : pas de point de retour possible, la mise a jour continue sans filet."
   fi
   POINT_FAIT=1
+  export IA_SANS_POINT=1   # le crochet apt d'ia-instantane n'a pas a en refaire un
 }
 
 maj_systeme() {
@@ -99,6 +101,11 @@ maj_webui() {
   echo "Open WebUI a jour (conversations conservees)."
 }
 
+maj_stats() {
+  etape "Statistiques (Grafana, Prometheus)"
+  "$BIN/ia-stats" maj
+}
+
 maj_sdk() {
   etape "SDK Anthropic (commande ia)"
   /opt/ia/venv/bin/pip install -q --upgrade anthropic
@@ -108,16 +115,19 @@ maj_sdk() {
 verifier() {
   etape "Recherche des mises a jour"
   apt-get update -q >/dev/null
-  local paquets nb actuel dispo vllm pilote_maj=false
+  local paquets nb sensibles actuel dispo vllm pilote_maj=false
   paquets=$(apt list --upgradable 2>/dev/null | grep / | cut -d/ -f1 || true)
   nb=$(grep -c . <<< "$paquets" || true)
+  # Noyau et pilote : exclus des mises a jour automatiques de nuit, installes d'ici seulement
+  sensibles=$(grep -E '^(linux-|nvidia-|libnvidia-)' <<< "$paquets" || true)
   actuel=$(pilote_installe); dispo=$(pilote_dispo)
   [ -n "$dispo" ] && [ "$(branche "$dispo")" -gt "$(branche "$actuel")" ] && pilote_maj=true
   vllm=$("$BIN/ia-maj-vllm" --verifier 2>&1 | tail -1 || true)
   jq -n --arg date "$(date '+%F %H:%M')" --argjson nb "${nb:-0}" --arg paquets "$paquets" \
-     --arg pilote "${actuel:-aucun}" --arg pilote_dispo "${dispo:-aucun}" --argjson pilote_maj "$pilote_maj" \
+     --arg sensibles "$sensibles" --arg pilote "${actuel:-aucun}" --arg pilote_dispo "${dispo:-aucun}" --argjson pilote_maj "$pilote_maj" \
      --arg vllm "$vllm" --argjson redemarrage "$(redemarrage_requis && echo true || echo false)" \
-     '{date:$date, paquets:{nombre:$nb, liste:($paquets|split("\n")|map(select(length>0)))},
+     '{date:$date, paquets:{nombre:$nb, liste:($paquets|split("\n")|map(select(length>0))),
+                sensibles:($sensibles|split("\n")|map(select(length>0)))},
        pilote:{installe:$pilote, disponible:$pilote_dispo, nouvelle_branche:$pilote_maj},
        vllm:$vllm, redemarrage:$redemarrage}' > "$DOSSIER/maj-disponibles.json"
   echo "Paquets Ubuntu a mettre a jour : ${nb:-0}"
@@ -132,13 +142,14 @@ case "${1:-}" in
   --vllm) maj_vllm ;;
   --webui) maj_webui ;;
   --sdk) maj_sdk ;;
+  --stats) maj_stats ;;
   --tout)
     # D'abord ce qui a son propre retour arriere (et dont les images Docker rempliraient le point
     # de retour), puis le point de retour et le systeme, le noyau et le pilote
-    maj_sdk; maj_webui; maj_vllm; maj_systeme; maj_pilote
+    maj_sdk; maj_webui; maj_stats; maj_vllm; maj_systeme; maj_pilote
     verifier >/dev/null
     etape "Termine"
     redemarrage_requis && echo "Redemarrez la machine pour activer le nouveau noyau ou pilote." || echo "Tout est a jour."
     ;;
-  *) sed -n '2,13p' "$0"; exit 1 ;;
+  *) sed -n '2,14p' "$0"; exit 1 ;;
 esac

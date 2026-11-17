@@ -145,7 +145,41 @@ if [ "${IA_WEBUI:-oui}" = oui ]; then
   CODE=$(http_code "http://127.0.0.1:3000/" 10)
   case "$CODE" in 200|30*) note OK "Open WebUI" "http://<machine>:3000" ;; *) note ECHEC "Open WebUI" "code HTTP $CODE (docker ps)" ;; esac
 fi
-for t in ia-maj-vllm.timer ia-instantane-surveiller.timer; do
+if [ "${IA_PAREFEU:-non}" = oui ]; then
+  if [ -x "$BIN/ia-parefeu" ] && nft list table inet ia_station >/dev/null 2>&1; then
+    note OK "Pare-feu" "actif, reseaux autorises : ${IA_PAREFEU_RESEAUX:-local}"
+    # vLLM ne doit jamais etre joignable depuis le reseau, seulement par la passerelle
+    IP_RESEAU=$(hostname -I 2>/dev/null | awk '{print $1}')
+    if [ -n "$IP_RESEAU" ]; then
+      C8000=$(http_code "http://$IP_RESEAU:8000/health" 3)
+      [ "$C8000" = 000 ] && note OK "vLLM ferme au reseau" "port 8000 injoignable par $IP_RESEAU" \
+        || note ECHEC "vLLM ferme au reseau" "port 8000 joignable par $IP_RESEAU (code $C8000)"
+    fi
+  else
+    note ECHEC "Pare-feu" "inactif alors qu'il est demande (sudo ia-parefeu appliquer)"
+  fi
+else
+  note ATTENTION "Pare-feu" "desactive : tous les ports en ecoute sont accessibles"
+fi
+if [ -x "$BIN/ia-alertes" ]; then
+  CANAUX=$("$BIN/ia-alertes" etat 2>/dev/null | python3 -c 'import json,sys; print(", ".join(json.load(sys.stdin)["canaux"]))' 2>/dev/null)
+  [ -n "$CANAUX" ] && note OK "Alertes" "canaux : $CANAUX" \
+    || note ATTENTION "Alertes" "aucun canal : vous ne serez pas prevenu d'une panne (console, onglet Securite & alertes)"
+fi
+if [ "${IA_STATS:-non}" = oui ]; then
+  CG=$(http_code "https://127.0.0.1:3001/api/health" 10 -k)
+  [ "$CG" = 200 ] && note OK "Statistiques (Grafana)" "https://<machine>:3001" || note ECHEC "Statistiques (Grafana)" "code HTTP $CG (sudo ia-stats appliquer)"
+  CIBLES=$(curl -s -m 10 "http://127.0.0.1:9090/api/v1/targets" 2>/dev/null | python3 -c '
+import json, sys
+t = json.load(sys.stdin)["data"]["activeTargets"]
+print(" ".join(x["labels"]["job"] + ":" + x["health"] for x in t))' 2>/dev/null)
+  case "$CIBLES" in
+    "") note ECHEC "Statistiques (Prometheus)" "injoignable (docker logs ia-prometheus)" ;;
+    *down*|*unknown*) note ATTENTION "Statistiques (Prometheus)" "sources : $CIBLES" ;;
+    *) note OK "Statistiques (Prometheus)" "sources : $CIBLES" ;;
+  esac
+fi
+for t in ia-maj-vllm.timer ia-instantane-surveiller.timer ia-alertes.timer; do
   systemctl is-active -q "$t" && note OK "Tache $t" "active" || note ATTENTION "Tache $t" "inactive"
 done
 if [ -x "$BIN/ia-audit" ]; then

@@ -32,6 +32,7 @@ ETAT_DIR = os.environ.get("IA_ETAT_DIR", "/var/lib/ia")
 VLLM = os.environ.get("IA_VLLM", "http://127.0.0.1:8000")
 TELEGRAM = os.environ.get("IA_TELEGRAM_API", "https://api.telegram.org")
 FLAG_REDEMARRAGE = os.environ.get("IA_REBOOT_FLAG", "/var/run/reboot-required")
+NUT = os.environ.get("NUT_CONFPATH", "/etc/nut")
 F_CONF = f"{ETC}/alertes.conf"
 F_ETAT = f"{ETAT_DIR}/alertes/etat.json"
 HEURE = 3600
@@ -45,8 +46,11 @@ REGLES = {
     "unite": (0, 12 * HEURE),
     "noyau": (0, 7 * 24 * HEURE),
     "redemarrage": (0, 3 * 24 * HEURE),
+    "onduleur": (0, 10 * 60),            # sur batterie : rappel toutes les 10 minutes
+    "onduleur_com": (5 * 60, 6 * HEURE),
+    "onduleur_batterie": (0, 7 * 24 * HEURE),
 }
-SANS_RETOUR = {"noyau", "redemarrage"}   # leur disparition n'est pas annoncee
+SANS_RETOUR = {"noyau", "redemarrage", "onduleur_batterie"}   # leur disparition n'est pas annoncee
 UNITES = re.compile(r"^(vllm|nginx|docker|containerd|ia-[\w@.-]+)\.(service|timer|socket)$")
 UNITES_IGNOREES = {"ia-maj-vllm.service"}   # signalee par son propre etat, plus parlant
 
@@ -274,6 +278,33 @@ def constats(conf, etat):
                         f"{len(p)} paquet(s) : {', '.join(p[:6])}{'…' if len(p) > 6 else ''}. Pour ne jamais casser "
                         "vLLM pendant la nuit, elles ne s'installent pas toutes seules : console, onglet Mises à jour, "
                         "« Système Ubuntu » (un point de retour est créé avant)."))
+
+    # Onduleur (s'il est configure)
+    try:
+        with open(f"{NUT}/ups.conf", encoding="utf-8") as f:
+            onduleur = "[onduleur]" in f.read()
+    except OSError:
+        onduleur = False
+    if onduleur:
+        code, sortie = executer(["upsc", "onduleur@localhost"], 10)
+        v = dict(l.split(": ", 1) for l in sortie.splitlines() if ": " in l)
+        statut = v.get("ups.status", "").split()
+        if code or not v:
+            trouves.append(("onduleur_com", "onduleur_com", "alerte", "Onduleur injoignable",
+                            "La machine ne communique plus avec l'onduleur (câble USB ?) : elle ne s'arrêtera pas "
+                            "proprement en cas de coupure de courant."))
+        else:
+            if "OB" in statut:
+                delai = lire_conf(f"{ETC}/station.conf").get("IA_ONDULEUR_DELAI", "5")
+                autonomie = entier(str(v.get("battery.runtime", "0")).split(".")[0], 0) // 60
+                trouves.append(("onduleur", "onduleur", "critique", "Coupure de courant : machine sur batterie",
+                                f"Batterie à {v.get('battery.charge', '?')} %, environ {autonomie} min d'autonomie"
+                                + (" (BATTERIE FAIBLE)" if "LB" in statut else "") + ". "
+                                + (f"Arrêt propre de la machine après {delai} min sur batterie si le courant ne revient pas."
+                                   if delai != "0" else "Arrêt propre de la machine à la batterie faible.")))
+            if "RB" in statut:
+                trouves.append(("onduleur_batterie", "onduleur_batterie", "info", "Batterie de l'onduleur à remplacer",
+                                "L'onduleur signale une batterie usée : son autonomie n'est plus garantie."))
 
     # Redemarrage en attente depuis plus d'un jour
     try:

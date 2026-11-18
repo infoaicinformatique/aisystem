@@ -43,7 +43,7 @@ ICI="$(cd "$(dirname "$0")" && pwd)"
 SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
-         ia-modeles.py ia-sauvegarde.py)
+         ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -102,6 +102,10 @@ IA_PAREFEU_RESEAUX="local"
 IA_PAREFEU_API_PARTOUT="non"
 # Statistiques Grafana (https://<machine>:3001)
 IA_STATS="$( [ "$STATS" = 1 ] && echo oui || echo non )"
+# SSH : connexion par cle uniquement (a activer apres avoir ajoute une cle, console Securite & alertes)
+IA_SSH_CLES_SEULEMENT="non"
+# Onduleur : arret propre apres ce nombre de minutes sur batterie (0 = a la batterie faible)
+IA_ONDULEUR_DELAI="5"
 EOF
 elif [ -n "$LIMITE_W" ] && [ "$DRY" = 0 ]; then
   sed -i "s/^IA_LIMITE_W=.*/IA_LIMITE_W=\"$LIMITE_W\"/" /etc/ia/station.conf
@@ -110,6 +114,9 @@ fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_PAREFEU=' /etc/ia/station.conf; then
   printf '%s\n' '# Pare-feu : SSH, console, API et Open WebUI accessibles depuis les reseaux prives seulement' \
     'IA_PAREFEU="oui"' 'IA_PAREFEU_RESEAUX="local"' 'IA_PAREFEU_API_PARTOUT="non"' >> /etc/ia/station.conf
+fi
+if [ "$DRY" = 0 ] && ! grep -q '^IA_SSH_CLES_SEULEMENT=' /etc/ia/station.conf; then
+  printf '%s\n' 'IA_SSH_CLES_SEULEMENT="non"' 'IA_ONDULEUR_DELAI="5"' >> /etc/ia/station.conf
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_STATS=' /etc/ia/station.conf; then
   printf '%s\n' '# Statistiques Grafana (https://<machine>:3001)' "IA_STATS=\"$( [ "$STATS" = 1 ] && echo oui || echo non )\"" >> /etc/ia/station.conf
@@ -159,7 +166,7 @@ fi
 etape "Paquets de base"
 run apt-get update -q
 run apt-get install -y -q curl ca-certificates gnupg git jq pciutils htop btop nvtop \
-  python3 python3-venv ubuntu-drivers-common mokutil nginx nftables
+  python3 python3-venv ubuntu-drivers-common mokutil nginx nftables nut-server nut-client
 # tuned : profils d'optimisation systeme maintenus (accelerator-performance pour les GPU)
 run apt-get install -y -q tuned || note "tuned indisponible : optimisations manuelles seulement"
 
@@ -285,6 +292,8 @@ VLLM_SPEC_TOKENS="3"
 VLLM_ASYNC="auto"
 # Repartition : tp (modele coupe sur les cartes) | dp (une copie par carte)
 VLLM_REPARTITION="tp"
+# Cache KV etendu a la memoire vive : non | auto (la moitie de la RAM, 24 Go toujours laisses au systeme) | Go
+VLLM_KV_RAM="auto"
 # Nombre de cartes sur lesquelles le modele est reparti
 VLLM_TP="$TP"
 # Part de la memoire graphique reservee a vLLM (poids + cache KV)
@@ -300,7 +309,7 @@ EOF
 EOF
 fi
 run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats; do
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur; do
   run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
 done
 run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
@@ -424,6 +433,25 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
+ecrire /etc/systemd/system/ia-api-verifier.service <<'EOF'
+[Unit]
+Description=IA-Station : desactive les cles de l'API expirees
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-api verifier
+EOF
+ecrire /etc/systemd/system/ia-api-verifier.timer <<'EOF'
+[Unit]
+Description=IA-Station : verification horaire de l'expiration des cles de l'API
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target
+EOF
 ecrire /etc/systemd/system/ia-parefeu.service <<'EOF'
 [Unit]
 Description=IA-Station : pare-feu (nftables)
@@ -447,6 +475,7 @@ run systemctl daemon-reload
 run systemctl enable --now ia-maj-vllm.timer
 run systemctl enable --now ia-instantane-surveiller.timer
 run systemctl enable --now ia-alertes.timer
+run systemctl enable --now ia-api-verifier.timer
 
 if [ "$DRY" = 0 ] && ! grep -q '^VLLM_MODELE="..*"' /etc/ia/vllm.conf; then
   /usr/local/bin/ia-modele "$PROFIL" >/dev/null
@@ -568,6 +597,16 @@ if [ "$STATS" = 1 ] || grep -q '^IA_STATS="oui"' /etc/ia/station.conf 2>/dev/nul
   etape "Statistiques : Grafana (https://<machine>:3001) et Prometheus"
   if [ "$DRY" = 1 ]; then note "[simulation] ia-stats appliquer"
   else run /usr/local/bin/ia-stats appliquer || note "Statistiques indisponibles pour l'instant (sudo ia-stats appliquer)"; fi
+fi
+
+# ------------------------------------------------------------------ ssh et onduleur
+etape "SSH protege (root interdit, essais limites) et onduleur"
+if [ "$DRY" = 1 ]; then note "[simulation] ia-ssh appliquer ; ia-onduleur detecter"
+else
+  run /usr/local/bin/ia-ssh appliquer || note "Protection SSH non appliquee (sudo ia-ssh appliquer)"
+  # NUT n'est active que si un onduleur est branche (sinon ses services restent arretes)
+  systemctl disable --now nut-monitor.service nut-server.service >/dev/null 2>&1 || true
+  /usr/local/bin/ia-onduleur detecter || true
 fi
 
 # ------------------------------------------------------------------ pare-feu

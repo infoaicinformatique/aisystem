@@ -22,6 +22,7 @@ ECOUTE = os.environ.get("IA_METRIQUES_ECOUTE", "127.0.0.1")
 PORT = int(os.environ.get("IA_METRIQUES_PORT", "9835"))
 ETAT = os.environ.get("IA_ETAT_DIR", "/var/lib/ia")
 BIN = os.environ.get("IA_BIN", "/usr/local/bin")
+JOURNAL_API = os.environ.get("IA_API_JOURNAL", "/var/log/nginx/ia-api.log")
 
 CHAMPS_GPU = [  # (champ nvidia-smi, metrique, aide, facteur)
     ("temperature.gpu", "ia_gpu_temperature_celsius", "Temperature de la carte", 1),
@@ -151,10 +152,77 @@ def ia_station(s):
     s.ajouter("ia_redemarrage_necessaire", "Redemarrage en attente (1) ou non (0)", 1 if os.path.exists("/var/run/reboot-required") else 0)
 
 
+class CompteurApi:
+    """Requetes de l'API distante par cle et par resultat, lues au fil du journal de nginx."""
+
+    def __init__(self):
+        self.inode, self.position, self.compteurs = None, 0, {}
+        self.verrou = threading.Lock()
+
+    def lire(self):
+        with self.verrou:
+            try:
+                st = os.stat(JOURNAL_API)
+            except OSError:
+                return self.compteurs
+            if st.st_ino != self.inode or st.st_size < self.position:
+                # Journal remplace (rotation) : on repart du debut du nouveau fichier ; au tout premier
+                # passage on part de la fin, l'historique n'etant pas dans ce compteur
+                self.position = 0 if self.inode is not None else st.st_size
+                self.inode = st.st_ino
+            with open(JOURNAL_API, "rb") as f:
+                f.seek(self.position)
+                bloc = f.read(16 * 1024 * 1024)
+                fin = bloc.rfind(b"\n") + 1
+                self.position += fin
+            for ligne in bloc[:fin].decode("utf-8", "replace").splitlines():
+                champs = ligne.split()
+                if len(champs) < 7 or not champs[2].startswith("cle="):
+                    continue
+                cle = champs[2][4:] or "(sans clé)"
+                code = champs[-3]
+                resultat = {"2": "ok", "5": "erreur"}.get(code[:1], "refus")
+                if code == "429":
+                    resultat = "limite"
+                self.compteurs[(cle, resultat)] = self.compteurs.get((cle, resultat), 0) + 1
+            return dict(self.compteurs)
+
+
+API = CompteurApi()
+
+
+def api_distante(s):
+    for (cle, resultat), n in sorted(API.lire().items()):
+        s.ajouter("ia_api_requetes_total", "Requetes de l'API distante par cle et par resultat", n,
+                  {"cle": cle, "resultat": resultat}, type_="counter")
+
+
+def onduleur(s):
+    try:
+        with open(os.environ.get("NUT_CONFPATH", "/etc/nut") + "/ups.conf", encoding="utf-8") as f:
+            if "[onduleur]" not in f.read():
+                return
+    except OSError:
+        return
+    code, sortie = executer(["upsc", "onduleur@localhost"], 10)
+    v = dict(l.split(": ", 1) for l in sortie.splitlines() if ": " in l)
+    s.ajouter("ia_onduleur_joignable", "Onduleur joignable (1) ou non (0)", 0 if code or not v else 1)
+    if code or not v:
+        return
+    statut = v.get("ups.status", "").split()
+    s.ajouter("ia_onduleur_sur_batterie", "Machine alimentee par la batterie (1) ou le secteur (0)", 1 if "OB" in statut else 0)
+    for cle, nom, aide, facteur in (("battery.charge", "ia_onduleur_charge_ratio", "Charge de la batterie", 0.01),
+                                    ("battery.runtime", "ia_onduleur_autonomie_secondes", "Autonomie estimee", 1),
+                                    ("ups.load", "ia_onduleur_charge_electrique_ratio", "Puissance demandee a l'onduleur", 0.01),
+                                    ("input.voltage", "ia_onduleur_tension_volts", "Tension du secteur", 1)):
+        n = nombre(v.get(cle))
+        s.ajouter(nom, aide, None if n is None else round(n * facteur, 4))
+
+
 def collecter():
     s = Sortie()
     debut = time.time()
-    for f in (gpus, ia_station):
+    for f in (gpus, ia_station, api_distante, onduleur):
         try:
             f(s)
         except Exception as e:   # une source en panne ne doit pas priver Prometheus des autres

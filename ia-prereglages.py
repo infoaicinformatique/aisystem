@@ -220,7 +220,7 @@ def prereglages(m, memoires, conf, brouillons):
             "VLLM_MODELE": m["depot"], "VLLM_MAX_LEN": str(ctx), "VLLM_KV_DTYPE": kv, "VLLM_ARGS_SUP": m["options"],
             "VLLM_REPARTITION": repartition, "VLLM_MAX_SEQS": str(seqs), "VLLM_MAX_BATCH_TOKENS": str(lot),
             "VLLM_SPECULATIF": speculatif[0], "VLLM_SPEC_BROUILLON": speculatif[1], "VLLM_SPEC_TOKENS": "3",
-            "VLLM_ASYNC": "auto",
+            "VLLM_ASYNC": "auto", "VLLM_KV_RAM": "auto",
         }
         liste.append({
             "nom": nom, "titre": TITRES[nom], "description": description, "reglages": reglages,

@@ -179,7 +179,19 @@ print(" ".join(x["labels"]["job"] + ":" + x["health"] for x in t))' 2>/dev/null)
     *) note OK "Statistiques (Prometheus)" "sources : $CIBLES" ;;
   esac
 fi
-for t in ia-maj-vllm.timer ia-instantane-surveiller.timer ia-alertes.timer; do
+if [ -x "$BIN/ia-ssh" ]; then
+  if [ -f /etc/ssh/sshd_config.d/10-ia-station.conf ]; then
+    [ "${IA_SSH_CLES_SEULEMENT:-non}" = oui ] && note OK "SSH" "protege, connexion par cle uniquement" \
+      || note INFO "SSH" "protege (root interdit, essais limites) ; mot de passe encore accepte"
+  else note ATTENTION "SSH" "protection non appliquee (sudo ia-ssh appliquer)"; fi
+fi
+if [ -x "$BIN/ia-onduleur" ]; then
+  ETAT_UPS=$("$BIN/ia-onduleur" etat 2>/dev/null | sed -n 2p)
+  if grep -q '^\[onduleur\]' /etc/nut/ups.conf 2>/dev/null; then
+    case "$ETAT_UPS" in *secteur*) note OK "Onduleur" "$ETAT_UPS" ;; *) note ATTENTION "Onduleur" "${ETAT_UPS:-injoignable}" ;; esac
+  else note INFO "Onduleur" "aucun : une coupure de courant eteint la machine brutalement"; fi
+fi
+for t in ia-maj-vllm.timer ia-instantane-surveiller.timer ia-alertes.timer ia-api-verifier.timer; do
   systemctl is-active -q "$t" && note OK "Tache $t" "active" || note ATTENTION "Tache $t" "inactive"
 done
 if [ -x "$BIN/ia-audit" ]; then

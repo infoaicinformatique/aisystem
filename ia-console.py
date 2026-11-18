@@ -209,6 +209,7 @@ ACTIONS = {
     "instantane_supprimer": ("Validation de la mise à jour", commande("ia-instantane", "supprimer")),
     "alertes_tester": ("Envoi d'une alerte d'essai", commande("ia-alertes", "tester")),
     "maj_stats": ("Mise à jour des statistiques (Grafana)", commande("ia-maj-systeme", "--stats")),
+    "onduleur_detecter": ("Recherche d'un onduleur", commande("ia-onduleur", "detecter")),
     "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
 }
 
@@ -464,9 +465,19 @@ def cles_api():
             for ligne in f:
                 p = ligne.rstrip("\n").split("\t")
                 if len(p) >= 3 and p[0]:
-                    liste.append({"nom": p[0], "debut": p[1][:12] + "...", "date": p[2]})
+                    expire = p[3] if len(p) > 3 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p[3]) else ""
+                    liste.append({"nom": p[0], "debut": p[1][:12] + "...", "date": p[2], "expire": expire,
+                                  "expiree": bool(expire) and expire < time.strftime("%Y-%m-%d"),
+                                  "limite": (p[4] if len(p) > 4 and p[4] else "illimitee")})
     except OSError:
         pass
+    if liste:
+        try:
+            usage = json.loads(ia_api("usage", "--json", timeout=30)[1] or "{}")
+        except ValueError:
+            usage = {}
+        for k in liste:
+            k["usage"] = usage.get(k["nom"])
     return liste
 
 
@@ -490,6 +501,7 @@ def configuration():
         "parefeu": etat_parefeu(), "alertes": config_alertes(), "stats": etat_stats(),
         "installes": prereglages_installes(),
         "modeles": json_outil("ia-modeles", "liste", "--json"),
+        "ssh": json_outil("ia-ssh", "etat", "--json"),
         "sauvegardes": json_outil("ia-sauvegarde", "liste", "--json") or [],
     }
 
@@ -564,6 +576,13 @@ def valider_vllm(d):
     }
 
 
+def kv_ram(v):
+    v = str(v or "non").strip()
+    if v in ("non", "auto"):
+        return v
+    return str(entier(v, 4, 4096, "Cache KV en mémoire vive (Go)"))
+
+
 def valider_acceleration(d):
     spec = choix(d.get("speculatif"), ("non", "ngram", "eagle3", "mtp"), "Décodage spéculatif")
     brouillon = str(d.get("brouillon", "")).strip()
@@ -576,6 +595,7 @@ def valider_acceleration(d):
         "VLLM_SPEC_BROUILLON": brouillon,
         "VLLM_SPEC_TOKENS": entier(d.get("spec_tokens"), 1, 8, "Tokens proposés par étape"),
         "VLLM_REPARTITION": choix(d.get("repartition"), ("tp", "dp"), "Répartition sur les cartes"),
+        "VLLM_KV_RAM": kv_ram(d.get("kv_ram")),
         "VLLM_ASYNC": choix(d.get("async"), ("auto", "non"), "Ordonnancement asynchrone"),
     }
 
@@ -602,6 +622,17 @@ def valider_station(d):
         "IA_TUNED_PROFIL": choix(d.get("tuned"), PROFILS_TUNED, "Profil tuned"),
         "IA_MITIGATIONS": choix(d.get("mitigations"), OUI_NON, "Protections du processeur"),
     }
+
+
+def options_cle(d):
+    """Expiration (jours ou « jamais ») et limite de requetes d'une cle de l'API."""
+    opts = []
+    if d.get("expire") not in (None, ""):
+        e = str(d["expire"])
+        opts += ["--expire", "jamais" if e == "jamais" else str(entier(e, 1, 3650, "Expiration (jours)"))]
+    if d.get("limite"):
+        opts += ["--limite", choix(d.get("limite"), ("lente", "normale", "rapide", "illimitee"), "Limite")]
+    return opts
 
 
 def valider_api(d):
@@ -759,6 +790,7 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.json({"gpus": etat_gpus(), "vllm": etat_vllm(), "systeme": etat_systeme(),
                               "maj": etat_maj(), "recette": etat_recette(), "instantane": etat_instantane(),
                               "alertes": etat_alertes(), "telechargements": etat_telechargements(),
+                              "onduleur": json_outil("ia-onduleur", "etat", "--json", timeout=15),
                               **TACHES.etat(10 ** 9)})
         if url.path == "/api/config":
             return self.json({**configuration(), "client": self.client_address[0]})
@@ -853,11 +885,17 @@ class Console(http.server.BaseHTTPRequestHandler):
                 return self.json({"message": "Réglages de l'API distante appliqués."})
             if url.path == "/api/api/cle-creer":
                 nom = motif(d.get("nom"), r"[A-Za-z0-9_-]{1,32}", "Nom de la cle")
-                code, sortie, erreurs = ia_api("cle-creer", nom)
+                code, sortie, erreurs = ia_api("cle-creer", nom, *options_cle(d))
                 cles = [l for l in sortie.splitlines() if re.fullmatch(r"sk-ia-[A-Za-z0-9]{20,}", l)]
                 if code or not cles:
                     return self.json({"erreur": erreurs[-300:] or "echec de la creation"}, 400)
                 return self.json({"message": f"Clé « {nom} » créée.", "cle": cles[-1]})
+            if url.path == "/api/api/cle-modifier":
+                nom = motif(d.get("nom"), r"[A-Za-z0-9_-]{1,32}", "Nom de la cle")
+                code, sortie, erreurs = ia_api("cle-modifier", nom, *options_cle(d))
+                if code:
+                    return self.json({"erreur": erreurs[-300:] or "echec"}, 400)
+                return self.json({"message": sortie.splitlines()[-1] if sortie else "Clé modifiée."})
             if url.path == "/api/api/cle-supprimer":
                 nom = motif(d.get("nom"), r"[A-Za-z0-9_-]{1,32}", "Nom de la cle")
                 code, _, erreurs = ia_api("cle-supprimer", nom)
@@ -928,6 +966,32 @@ class Console(http.server.BaseHTTPRequestHandler):
                 nom = motif(d.get("nom"), NOM_SAUVEGARDE, "Sauvegarde")
                 code, sortie, erreurs = lancer_outil("ia-sauvegarde", "supprimer", nom)
                 return self.json({"erreur": erreurs}, 400) if code else self.json({"message": sortie})
+            if url.path == "/api/ssh/cle-ajouter":
+                cle = str(d.get("cle", "")).strip()
+                if not cle or len(cle) > 16000 or "\n" in cle:
+                    raise Invalide("Collez une seule clé publique (une ligne commençant par ssh-ed25519, ssh-rsa...).")
+                code, sortie, erreurs = lancer_outil("ia-ssh", "cle-ajouter", cle)
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+            if url.path == "/api/ssh/cle-supprimer":
+                empreinte = motif(d.get("empreinte"), r"SHA256:[A-Za-z0-9+/]{20,}", "Empreinte")
+                code, sortie, erreurs = lancer_outil("ia-ssh", "cle-supprimer", empreinte)
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+            if url.path == "/api/config/ssh":
+                valeur = choix(d.get("cles_seulement"), OUI_NON, "Connexion par clé uniquement")
+                avant = lire_conf(F_STATION).get("IA_SSH_CLES_SEULEMENT", "non")
+                ecrire_conf(F_STATION, {"IA_SSH_CLES_SEULEMENT": valeur})
+                code, sortie, erreurs = lancer_outil("ia-ssh", "appliquer")
+                if code:
+                    ecrire_conf(F_STATION, {"IA_SSH_CLES_SEULEMENT": avant})
+                    return self.json({"erreur": erreurs or sortie}, 400)
+                return self.json({"message": sortie})
+            if url.path == "/api/onduleur/delai":
+                ecrire_conf(F_STATION, {"IA_ONDULEUR_DELAI": str(entier(d.get("delai"), 0, 120, "Délai (minutes)"))})
+                code, sortie, erreurs = lancer_outil("ia-onduleur", "appliquer")
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+            if url.path == "/api/onduleur/desactiver":
+                code, sortie, erreurs = lancer_outil("ia-onduleur", "desactiver")
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
             if url.path == "/api/config/prereglage":
                 depot = motif(d.get("depot"), r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", "Modèle")
                 nom = choix(d.get("nom"), ("equilibre", "reactivite", "debit", "long"), "Préréglage")
@@ -1152,6 +1216,9 @@ PAGE = """<!doctype html>
             <small>Prérempli selon le profil. Il doit avoir été entraîné pour le modèle principal.</small></label>
           <label>Tokens proposés par étape<input name="spec_tokens" type="number" min="1" max="8">
             <small>3 est un bon point de départ ; plus haut aide un utilisateur seul, moins quand la charge monte.</small></label>
+          <label>Cache KV étendu à la mémoire vive
+            <select name="kv_ram" id="kv-ram"></select>
+            <small id="aide-kv-ram">Les contextes qui ne tiennent plus dans les cartes sont gardés en mémoire vive au lieu d'être recalculés : les longues conversations et les documents relus répondent bien plus vite.</small></label>
           <label>Ordonnancement asynchrone
             <select name="async">
               <option value="auto">Actif (défaut)</option>
@@ -1312,6 +1379,12 @@ PAGE = """<!doctype html>
         <div id="liste-cles"></div>
         <form id="f-cle" class="barre">
           <input name="nom" placeholder="nom de la clé (ex. portable, n8n)" pattern="[A-Za-z0-9_\\-]{1,32}" required>
+          <select name="limite" title="Requêtes par minute">
+            <option value="illimitee">Sans limite</option><option value="rapide">600 requêtes/min</option>
+            <option value="normale">60 requêtes/min</option><option value="lente">10 requêtes/min</option></select>
+          <select name="expire" title="Durée de validité">
+            <option value="jamais">N'expire pas</option><option value="7">7 jours</option><option value="30">30 jours</option>
+            <option value="90">90 jours</option><option value="365">1 an</option></select>
           <button class="principal">Créer une clé</button>
         </form>
         <div id="nouvelle-cle" class="note" hidden>
@@ -1353,6 +1426,37 @@ PAGE = """<!doctype html>
         <button class="principal">Appliquer</button>
       </form>
 
+      <div class="carte">
+        <h2>SSH</h2>
+        <p class="discret">Toujours appliqué : connexion directe en root interdite, 3 essais par connexion, et le pare-feu freine les essais répétés depuis une même adresse. Le plus sûr : la connexion par clé uniquement (les mots de passe ne servent plus à rien à un attaquant).</p>
+        <dl id="etat-ssh"></dl>
+        <h3>Clés autorisées</h3>
+        <div id="cles-ssh"></div>
+        <form id="f-cle-ssh" class="barre">
+          <input name="cle" placeholder="Clé publique : ssh-ed25519 AAAA... vous@portable" autocomplete="off" required>
+          <button>Autoriser cette clé</button>
+        </form>
+        <small>Sur votre ordinateur, la clé publique est dans ~/.ssh/id_ed25519.pub (à créer avec « ssh-keygen -t ed25519 » si besoin).</small>
+        <form id="f-ssh">
+          <label class="case"><input type="checkbox" name="cles_seulement"> Connexion par clé uniquement
+            <small>Refusé tant qu'aucune clé n'est autorisée, pour ne pas vous enfermer dehors.</small></label>
+          <button class="principal">Appliquer</button>
+        </form>
+      </div>
+      <div class="carte">
+        <h2>Onduleur</h2>
+        <p class="discret">Branché en USB, l'onduleur prévient la machine d'une coupure de courant : elle arrête vLLM proprement puis s'éteint avant que la batterie soit vide, au lieu de s'arrêter net en pleine écriture. Pour qu'elle redémarre seule au retour du courant, réglez le BIOS sur « Restore on AC power loss : Power On ».</p>
+        <dl id="etat-onduleur"></dl>
+        <form id="f-onduleur" class="barre">
+          <label class="en-ligne">Arrêt après <input name="delai" type="number" min="0" max="120"> minutes sur batterie</label>
+          <button>Enregistrer</button>
+        </form>
+        <small>0 : la machine attend que l'onduleur signale « batterie faible ».</small>
+        <div class="boutons">
+          <button type="button" data-action="onduleur_detecter">Détecter un onduleur</button>
+          <button type="button" id="desactiver-onduleur" class="danger">Désactiver</button>
+        </div>
+      </div>
       <div class="carte">
         <h2>Alertes</h2>
         <p class="discret">Vous êtes prévenu sur votre téléphone ou par e-mail quand vLLM ne répond plus, qu'une carte disparaît ou dépasse la température maximale, que le disque se remplit, qu'un service ou une mise à jour échoue, qu'une recette signale un échec, ou que des mises à jour du noyau attendent. Le retour à la normale est aussi annoncé.</p>
@@ -1453,7 +1557,7 @@ button:hover{border-color:var(--accent)}button.principal{background:var(--accent
 button.danger{color:var(--danger);border-color:var(--danger)}button.lien{border:0;background:none;color:var(--discret)}
 button.petit{padding:4px 10px}button:disabled{opacity:.5;cursor:wait}
 .boutons{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.carte>button{margin-top:10px;margin-right:6px}
-.barre{display:flex;gap:10px;align-items:center;margin-bottom:10px}.barre select{width:auto;margin:0}
+.barre{display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap}.barre select{width:auto;margin:0}
 .profils{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:16px}
 .profil{border:1px solid var(--bord);border-radius:10px;padding:12px;cursor:pointer;text-align:left;background:var(--fond)}
 .profil.choisi{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.profil b{display:block;margin-bottom:4px;text-transform:capitalize}
@@ -1465,7 +1569,8 @@ button.petit{padding:4px 10px}button:disabled{opacity:.5;cursor:wait}
 .ligne-modele:last-child{border-bottom:0}.ligne-modele span{word-break:break-all}.ligne-modele small{display:inline;margin-left:6px}
 .progression{padding:10px 12px;border:1px solid var(--bord);border-radius:10px;margin:10px 0}.progression .jauge{margin:8px 0 4px}
 #catalogue .profil:disabled{opacity:.55;cursor:default}#catalogue .profil .details{display:block}
-.barre input[type=file]{padding:6px}.profil .details{display:block;margin-top:6px;font-size:12.5px}
+.barre input[type=file]{padding:6px}
+label.en-ligne{display:flex;align-items:center;gap:8px;margin:0;font-weight:400;flex-wrap:wrap}label.en-ligne input{width:5.5em;margin:0;flex:0 0 auto}.profil .details{display:block;margin-top:6px;font-size:12.5px}
 .profil .applique{color:var(--ok);font-weight:600}.installe .lien{padding:0;font-size:13px;text-decoration:underline;cursor:pointer}
 .jauge{height:8px;border-radius:4px;background:var(--fond);overflow:hidden;margin:4px 0 10px}.jauge i{display:block;height:100%;background:var(--accent)}
 .gpu dl{margin-top:6px}.etat-ok{color:var(--ok);font-weight:600}.etat-ko{color:var(--danger);font-weight:600}.etat-att{color:var(--attention);font-weight:600}
@@ -1562,6 +1667,7 @@ async function rafraichir() {
     ['Requêtes', v.en_cours != null ? `${v.en_cours} en cours, ${v.en_attente} en attente` : null],
     ['Cache KV', v.cache_kv != null ? Math.round(v.cache_kv * 100) + ' %' : null]]);
   const s = e.systeme;
+  if (!RAM_GO && s.ram_totale) { RAM_GO = Math.round(s.ram_totale / 1024 ** 3); if (CONFIG) optionsKvRam(CONFIG.vllm.VLLM_KV_RAM || 'non'); }
   dl($('#systeme'), [['Noyau', s.noyau], ['Allumé depuis', duree(s.uptime)],
     ['RAM', `${go(s.ram_totale - s.ram_dispo)} / ${go(s.ram_totale)}`], ['Swap', s.swap ? go(s.swap) : 'désactivé'],
     ['Disque libre', `${go(s.disque_libre)} / ${go(s.disque_total)}`],
@@ -1577,7 +1683,7 @@ async function rafraichir() {
   dl($('#resume-maj'), lignesMaj);
   dl($('#detail-maj'), [...lignesMaj, ['vLLM (nouvelle version)', dispo ? dispo.vllm : null]]);
   afficherRecette(e.recette); afficherInstantane(e.instantane); afficherAlertes(e.alertes);
-  afficherTelechargements(e.telechargements);
+  afficherTelechargements(e.telechargements); afficherOnduleur(e.onduleur);
   $('#bandeau').hidden = !s.redemarrage;
   $('#bandeau-texte').textContent = 'Redémarrage nécessaire' + (s.raisons.length ? ' : ' + s.raisons.join(', ') : '') + '.';
   if (e.tache && e.tache.code === null && !suiviTache) suivreTache(e.tache.nom);
@@ -1647,6 +1753,7 @@ async function chargerConfig() {
   fv.speculatif.value = v.VLLM_SPECULATIF === 'oui' ? 'ngram' : (v.VLLM_SPECULATIF || 'non');
   fv.brouillon.value = v.VLLM_SPEC_BROUILLON || ''; fv.spec_tokens.value = v.VLLM_SPEC_TOKENS || 3;
   fv.repartition.value = v.VLLM_REPARTITION || 'tp'; fv.async.value = v.VLLM_ASYNC || 'auto';
+  optionsKvRam(v.VLLM_KV_RAM || 'non');
   majChampsAcceleration(); afficherMesures(c.mesures || []);
   $('#profils').replaceChildren(...c.profils.map(p => {
     const b = document.createElement('button'); b.type = 'button'; b.className = 'profil';
@@ -1675,7 +1782,8 @@ async function chargerConfig() {
   fr.modele_cloud.value = ia.IA_MODELE_CLOUD || c.modeles_cloud[0]; fr.effort.value = ia.IA_EFFORT_CLOUD || 'medium';
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
-  afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes);
+  afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
+  $('#f-onduleur').delai.value = c.station.IA_ONDULEUR_DELAI || 5;
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
 async function aideLimite() {
@@ -1689,7 +1797,19 @@ function formulaire(id, chemin, construire) {
 formulaire('#f-vllm', '/api/config/vllm', f => ({modele: val(f, 'modele'), contexte: val(f, 'contexte'), options: val(f, 'options'),
   kv: val(f, 'kv'), gpu_mem: val(f, 'gpu_mem'), max_seqs: val(f, 'max_seqs'), max_batch: val(f, 'max_batch'),
   speculatif: val(f, 'speculatif'), brouillon: val(f, 'brouillon'), spec_tokens: val(f, 'spec_tokens'),
-  repartition: val(f, 'repartition'), async: val(f, 'async')}));
+  repartition: val(f, 'repartition'), async: val(f, 'async'), kv_ram: val(f, 'kv_ram')}));
+let RAM_GO = 0;
+function optionsKvRam(actuel) {
+  const sel = $('#kv-ram'), auto = RAM_GO ? Math.max(0, Math.min(Math.floor(RAM_GO / 2), RAM_GO - 24)) : null;
+  const tailles = [16, 32, 48, 64, 96, 128, 192, 256, 384, 512].filter(t => !RAM_GO || t <= RAM_GO - 16);
+  if (/^\d+$/.test(actuel) && !tailles.includes(+actuel)) tailles.push(+actuel);
+  sel.replaceChildren(...[['non', 'Désactivé'], ['auto', 'Automatique' + (auto == null ? '' : (auto >= 4 ? ` (${auto} Go)` : ' (inactif : trop peu de mémoire vive)'))],
+    ...tailles.sort((a, b) => a - b).map(t => [String(t), t + ' Go'])].map(([v, t]) => {
+      const o = document.createElement('option'); o.value = v; o.textContent = t; return o; }));
+  sel.value = actuel;
+  if (RAM_GO) $('#aide-kv-ram').textContent = `Mémoire vive de la machine : ${RAM_GO} Go. ` +
+    'Les contextes qui ne tiennent plus dans les cartes y sont gardés au lieu d\'être recalculés : les longues conversations et les documents relus répondent bien plus vite.';
+}
 function majChampsAcceleration(uneCarte) {
   const f = $('#f-vllm');
   $('#champ-brouillon').hidden = f.speculatif.value !== 'eagle3';
@@ -1750,17 +1870,33 @@ print(reponse.choices[0].message.content)`;
   liste.replaceChildren(...c.api.cles.map(k => {
     const ligne = document.createElement('div'); ligne.className = 'cle';
     const info = document.createElement('span'); info.textContent = `${k.nom} · ${k.debut} · créée le ${k.date}`;
+    const det = document.createElement('small'); det.style.display = 'block';
+    const u = k.usage;
+    det.textContent = (k.expiree ? `expirée le ${k.expire}` : (k.expire ? `expire le ${k.expire}` : 'n\'expire pas')) +
+      (u ? ` · ${u.jour} requête(s) sur 24 h, ${u.mois} sur 30 jours, dernière le ${u.derniere.replace('T', ' ').slice(0, 16)}` +
+           (u.limitees ? ` · ${u.limitees} refusée(s) par la limite` : '') : ' · pas encore utilisée');
+    if (k.expiree) det.className = 'etat-ko';
+    info.append(det);
+    const lim = document.createElement('select'); lim.className = 'petit'; lim.style.width = 'auto'; lim.style.margin = '0';
+    for (const [v, t] of [['illimitee', 'Sans limite'], ['rapide', '600/min'], ['normale', '60/min'], ['lente', '10/min']]) {
+      const o = document.createElement('option'); o.value = v; o.textContent = t; o.selected = k.limite === v; lim.append(o); }
+    lim.onchange = async () => { try { message((await api('/api/api/cle-modifier', {nom: k.nom, limite: lim.value})).message); chargerConfig(); }
+      catch (err) { message(err.message, true); chargerConfig(); } };
     const b = document.createElement('button'); b.type = 'button'; b.className = 'danger petit'; b.textContent = 'Révoquer';
     b.onclick = async () => { if (!confirm(`Révoquer la clé « ${k.nom} » ? Les outils qui l'utilisent n'auront plus accès.`)) return;
       try { message((await api('/api/api/cle-supprimer', {nom: k.nom})).message); chargerConfig(); } catch (err) { message(err.message, true); } };
-    ligne.append(info, b); return ligne;
+    const actions = document.createElement('div'); actions.className = 'boutons'; actions.style.marginTop = '0';
+    if (k.expiree) { const p = document.createElement('button'); p.type = 'button'; p.className = 'petit'; p.textContent = 'Prolonger de 30 jours';
+      p.onclick = async () => { try { message((await api('/api/api/cle-modifier', {nom: k.nom, expire: 30})).message); chargerConfig(); }
+        catch (err) { message(err.message, true); } }; actions.append(p); }
+    actions.append(lim, b); ligne.append(info, actions); return ligne;
   }));
 }
 $('#f-api').addEventListener('submit', async e => { e.preventDefault(); const f = e.target;
   try { message((await api('/api/config/api', {active: ouiNon(f.active.checked), port: f.port.value, http: ouiNon(f.http.checked)})).message); chargerConfig(); }
   catch (err) { message(err.message, true); } });
 $('#f-cle').addEventListener('submit', async e => { e.preventDefault();
-  try { const r = await api('/api/api/cle-creer', {nom: e.target.nom.value});
+  try { const r = await api('/api/api/cle-creer', {nom: e.target.nom.value, limite: e.target.limite.value, expire: e.target.expire.value});
     $('#texte-nouvelle-cle').textContent = r.cle; $('#nouvelle-cle').hidden = false; e.target.reset(); message(r.message); chargerConfig(); }
   catch (err) { message(err.message, true); } });
 $('#regen-cert').onclick = async () => { if (!confirm('Régénérer le certificat ? Les clients devront récupérer le nouveau fichier ia-station.crt.')) return;
@@ -1793,7 +1929,7 @@ function afficherSecurite(c) {
       ['État', p.actif ? 'actif' : (p.souhaite ? 'inactif alors qu\'il devrait l\'être' : 'désactivé'), p.actif ? 'etat-ok' : (p.souhaite ? 'etat-ko' : 'etat-att')],
       ['Réseaux autorisés', ({local: 'réseaux privés', tout: 'tout le monde'})[p.reseaux] || p.reseaux],
       ['Ports ouverts à ces réseaux', p.ports], ...(p.api_partout && p.ports_api ? [['API ouverte à tous', 'port ' + p.ports_api]] : []),
-      ['Connexions refusées', p.actif ? String(p.refuses) : '-']]);
+      ['Connexions refusées', p.actif ? String(p.refuses) + (p.ssh_freines ? ` (dont ${p.ssh_freines} essais SSH freinés)` : '') : '-']]);
     f.active.checked = p.souhaite; f.api_partout.checked = p.api_partout;
     f.mode.value = ['local', 'tout'].includes(p.reseaux) ? p.reseaux : 'liste';
     f.reseaux.value = ['local', 'tout'].includes(p.reseaux) ? '' : p.reseaux;
@@ -1890,6 +2026,47 @@ $('#f-jeton').addEventListener('submit', async e => { e.preventDefault();
   try { message((await api('/api/modeles/jeton', {jeton: e.target.jeton.value})).message); e.target.reset(); chargerConfig(); }
   catch (err) { message(err.message, true); } });
 
+// ---------------------------------------------------------------- ssh et onduleur
+function afficherSsh(x) {
+  if (!x) { dl($('#etat-ssh'), [['État', 'indisponible', 'etat-ko']]); return; }
+  dl($('#etat-ssh'), [
+    ['Protection', x.protection ? 'active' : 'non appliquée', x.protection ? 'etat-ok' : 'etat-att'],
+    ['Connexion', x.cles_seulement ? 'par clé uniquement' : 'mot de passe ou clé', x.cles_seulement ? 'etat-ok' : 'etat-att'],
+    ['Utilisateur', x.utilisateur], ['Tentatives échouées (24 h)', String(x.echecs_24h), x.echecs_24h > 20 ? 'etat-att' : '']]);
+  $('#f-ssh').cles_seulement.checked = x.cles_seulement;
+  $('#cles-ssh').replaceChildren(...(x.cles.length ? x.cles.map(k => {
+    const l = document.createElement('div'); l.className = 'ligne-modele';
+    const n = document.createElement('span'); n.textContent = k.commentaire || '(sans nom)';
+    const i = document.createElement('small'); i.textContent = `${k.type} · ${k.empreinte}`; n.append(i);
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'danger petit'; b.textContent = 'Retirer';
+    b.onclick = async () => { if (!confirm(`Retirer la clé « ${k.commentaire || k.empreinte} » ?`)) return;
+      try { message((await api('/api/ssh/cle-supprimer', {empreinte: k.empreinte})).message); chargerConfig(); } catch (err) { message(err.message, true); } };
+    l.append(n, b); return l;
+  }) : [Object.assign(document.createElement('p'), {className: 'discret', textContent: 'Aucune clé autorisée.'})]));
+}
+function afficherOnduleur(o) {
+  const d = $('#etat-onduleur'); if (!d) return;
+  $('#desactiver-onduleur').hidden = !(o && o.configure);
+  if (!o || !o.configure) { dl(d, [['État', 'aucun onduleur configuré : une coupure de courant éteint la machine brutalement', 'etat-att']]); return; }
+  if (!o.joignable) { dl(d, [['État', 'configuré mais injoignable (câble USB ?)', 'etat-ko']]); return; }
+  dl(d, [['Modèle', o.modele || '-'],
+    ['Alimentation', o.batterie ? 'SUR BATTERIE' + (o.batterie_faible ? ' (batterie faible)' : '') : 'secteur', o.batterie ? 'etat-ko' : 'etat-ok'],
+    ['Batterie', o.charge != null ? Math.round(o.charge) + ' %' : '-', o.charge != null && o.charge < 50 ? 'etat-att' : ''],
+    ['Autonomie', o.autonomie_s != null ? Math.round(o.autonomie_s / 60) + ' min' : '-'],
+    ['Charge de l\'onduleur', o.charge_electrique != null ? Math.round(o.charge_electrique) + ' %' : '-', o.charge_electrique > 80 ? 'etat-att' : ''],
+    ...(o.remplacer ? [['Batterie', 'à remplacer', 'etat-ko']] : [])]);
+}
+$('#f-cle-ssh').addEventListener('submit', async e => { e.preventDefault();
+  try { message((await api('/api/ssh/cle-ajouter', {cle: e.target.cle.value})).message); e.target.reset(); chargerConfig(); }
+  catch (err) { message(err.message, true); } });
+$('#f-ssh').addEventListener('submit', async e => { e.preventDefault();
+  try { message((await api('/api/config/ssh', {cles_seulement: ouiNon(e.target.cles_seulement.checked)})).message); chargerConfig(); }
+  catch (err) { message(err.message, true); chargerConfig(); } });
+$('#f-onduleur').addEventListener('submit', async e => { e.preventDefault();
+  try { message((await api('/api/onduleur/delai', {delai: e.target.delai.value})).message); } catch (err) { message(err.message, true); } });
+$('#desactiver-onduleur').onclick = async () => { if (!confirm('Désactiver la surveillance de l\'onduleur ? La machine ne s\'arrêtera plus proprement en cas de coupure.')) return;
+  try { message((await api('/api/onduleur/desactiver', {})).message); rafraichir(); } catch (err) { message(err.message, true); } };
+
 // ---------------------------------------------------------------- sauvegardes
 function afficherSauvegardes(liste) {
   const zone = $('#liste-sauvegardes');
@@ -1956,7 +2133,7 @@ function afficherInstalles(inv) {
       const det = document.createElement('span'); det.className = 'details';
       det.textContent = `${(+r.VLLM_MAX_LEN / 1024)}k tokens · cache ${r.VLLM_KV_DTYPE === 'fp8' ? 'FP8' : 'précision d\'origine'} · ` +
         `${r.VLLM_REPARTITION === 'dp' ? 'une copie par carte' : 'coupé sur les cartes'} · ${TEXTE_SPEC[r.VLLM_SPECULATIF] || r.VLLM_SPECULATIF} · ` +
-        `place pour ~${e.requetes_courantes} requêtes de 4k tokens`;
+        `place pour ~${e.requetes_courantes} requêtes de 4k tokens` + (r.VLLM_KV_RAM && r.VLLM_KV_RAM !== 'non' ? ' (plus le cache en mémoire vive)' : '');
       b.append(t, d, det);
       if (m.prereglage_actuel === p.nom) { const a = document.createElement('span'); a.className = 'details applique'; a.textContent = 'Appliqué'; b.append(a); }
       b.onclick = () => {
@@ -1980,7 +2157,7 @@ function remplirAvecPrereglage(r) {
   f.modele.value = r.VLLM_MODELE; f.contexte.value = r.VLLM_MAX_LEN; f.kv.value = r.VLLM_KV_DTYPE; f.options.value = r.VLLM_ARGS_SUP;
   f.max_seqs.value = r.VLLM_MAX_SEQS; f.max_batch.value = r.VLLM_MAX_BATCH_TOKENS; f.repartition.value = r.VLLM_REPARTITION;
   f.speculatif.value = r.VLLM_SPECULATIF; f.brouillon.value = r.VLLM_SPEC_BROUILLON; f.spec_tokens.value = r.VLLM_SPEC_TOKENS;
-  f.async.value = r.VLLM_ASYNC; majChampsAcceleration();
+  f.async.value = r.VLLM_ASYNC; optionsKvRam(r.VLLM_KV_RAM || 'non'); majChampsAcceleration();
 }
 function afficherStats(st) {
   const actif = st && st.active, ok = actif && st.grafana === 'running';

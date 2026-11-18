@@ -104,6 +104,7 @@ table inet $TABLE
 delete table inet $TABLE
 table inet $TABLE {
   counter refuses { }
+  counter ssh_freines { }
   set reseaux4 { type ipv4_addr; flags interval; auto-merge;$v4 }
   set reseaux6 { type ipv6_addr; flags interval; auto-merge;$v6 }
 
@@ -117,6 +118,10 @@ table inet $TABLE {
     meta l4proto { icmp, ipv6-icmp } accept
     udp sport 67 udp dport 68 accept
     ip6 saddr fe80::/10 udp dport 546 accept
+    # SSH : au-dela de 6 nouvelles connexions par minute depuis une meme adresse, les suivantes
+    # sont refusees (devinette de mots de passe) ; les connexions etablies ne sont pas concernees
+    tcp dport { $(ports_ssh) } ct state new meter ia_ssh4 size 65535 { ip saddr timeout 2m limit rate over 6/minute burst 4 packets } counter name "ssh_freines" drop
+    tcp dport { $(ports_ssh) } ct state new meter ia_ssh6 size 65535 { ip6 saddr timeout 2m limit rate over 6/minute burst 4 packets } counter name "ssh_freines" drop
     ip saddr @reseaux4 tcp dport { $(ports_reseaux) } accept
     ip6 saddr @reseaux6 tcp dport { $(ports_reseaux) } accept
     $partout
@@ -170,7 +175,8 @@ desactiver() {
 }
 
 actif() { nft list table inet "$TABLE" >/dev/null 2>&1; }
-refuses() { nft list counter inet "$TABLE" refuses 2>/dev/null | awk '/packets/ {for (i = 1; i < NF; i++) if ($i == "packets") print $(i+1)}'; }
+refuses() { compteur refuses; }
+compteur() { nft list counter inet "$TABLE" "$1" 2>/dev/null | awk '/packets/ {for (i = 1; i < NF; i++) if ($i == "packets") print $(i+1)}'; }
 
 case "${1:-}" in
   appliquer) shift; appliquer "$@" ;;
@@ -178,11 +184,13 @@ case "${1:-}" in
   etat)
     if [ "${2:-}" = --json ]; then
       python3 -I - "$(actif && echo true || echo false)" "$IA_PAREFEU" "$IA_PAREFEU_RESEAUX" "$IA_PAREFEU_API_PARTOUT" \
-        "$(ports_reseaux)" "$(ports_api | sed 's/^, //')" "$(refuses)" "$(command -v nft >/dev/null && echo true || echo false)" <<'EOF'
+        "$(ports_reseaux)" "$(ports_api | sed 's/^, //')" "$(refuses)" "$(command -v nft >/dev/null && echo true || echo false)" \
+        "$(compteur ssh_freines)" <<'EOF'
 import json, sys
-actif, regle, reseaux, partout, ports, api, refuses, nft = sys.argv[1:9]
+actif, regle, reseaux, partout, ports, api, refuses, nft, ssh = sys.argv[1:10]
 print(json.dumps({"actif": actif == "true", "souhaite": regle == "oui", "reseaux": reseaux, "api_partout": partout == "oui",
-                  "ports": ports, "ports_api": api, "refuses": int(refuses or 0), "nftables": nft == "true"}, ensure_ascii=False))
+                  "ports": ports, "ports_api": api, "refuses": int(refuses or 0), "nftables": nft == "true",
+                  "ssh_freines": int(ssh or 0)}, ensure_ascii=False))
 EOF
       exit 0
     fi
@@ -190,7 +198,7 @@ EOF
       echo "Pare-feu actif. Reseaux autorises : $IA_PAREFEU_RESEAUX ($(reseaux))."
       echo "Ports ouverts a ces reseaux : $(ports_reseaux)"
       [ "$IA_PAREFEU_API_PARTOUT" = oui ] && echo "API ouverte a tous (protegee par cle) : port(s)$(ports_api | sed 's/^,//')"
-      echo "Connexions refusees depuis l'activation : $(refuses)"
+      echo "Connexions refusees depuis l'activation : $(refuses) (dont SSH freine : $(compteur ssh_freines))"
     else
       echo "Pare-feu inactif$( [ "$IA_PAREFEU" = oui ] && echo " (alors qu'il devrait l'etre : sudo ia-parefeu appliquer)")."
     fi

@@ -7,6 +7,8 @@
   ia-regler --planifier [HH:MM]     lance le reglage la nuit prochaine (02:30 par defaut)
   ia-regler --annuler               annule le reglage planifie
   ia-regler --etat                  dernier rapport (--json pour la console)
+  ia-regler --energie [--perte 5]   cherche la limite de consommation des cartes qui garde la vitesse
+                                    a 5 % pres (reglable) en consommant le moins (quelques minutes)
 
 Le modele et le moteur en service restent les memes ; sont essayes, un par un, a partir du meilleur
 reglage trouve jusque-la :
@@ -311,8 +313,13 @@ def etat(en_json):
                               capture_output=True, text=True).stdout.strip()
     actif = subprocess.run(["systemctl", "is-active", "ia-regler-nuit.timer"], capture_output=True, text=True).stdout.strip()
     planifie = planifie if actif == "active" and planifie else None
+    try:
+        with open(f"{DOSSIER}/energie.json", encoding="utf-8") as f:
+            energie = json.load(f)
+    except (OSError, ValueError):
+        energie = None
     if en_json:
-        print(json.dumps({"rapport": rapport, "planifie": planifie}, ensure_ascii=False))
+        print(json.dumps({"rapport": rapport, "planifie": planifie, "energie": energie}, ensure_ascii=False))
         return 0
     if planifie:
         print(f"Planifié : {planifie}")
@@ -321,6 +328,151 @@ def etat(en_json):
             print(f.read(), end="")
     except OSError:
         print("Aucun réglage automatique n'a encore été fait.")
+    return 0
+
+
+# ================================================================ consommation des cartes
+
+NVSMI = os.environ.get("IA_NVIDIA_SMI", "nvidia-smi")
+STATION = f"{ETC}/station.conf"
+
+
+def cartes():
+    r = subprocess.run([NVSMI, "--query-gpu=index,power.limit,power.default_limit,power.min_limit,power.max_limit",
+                        "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=30)
+    res = []
+    for l in r.stdout.strip().splitlines():
+        p = [x.strip() for x in l.split(",")]
+        try:
+            res.append({"index": p[0], "limite": float(p[1]), "usine": float(p[2]), "mini": float(p[3]), "maxi": float(p[4])})
+        except (ValueError, IndexError):
+            pass
+    return res
+
+
+def fixer_limite(watts, liste):
+    ok = True
+    for c in liste:
+        w = int(max(c["mini"], min(c["maxi"], watts)))
+        ok &= subprocess.run([NVSMI, "-i", c["index"], "-pl", str(w)], capture_output=True, timeout=30).returncode == 0
+    return ok
+
+
+def puissance_totale():
+    r = subprocess.run([NVSMI, "--query-gpu=power.draw", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
+    try:
+        return sum(float(x) for x in r.stdout.split())
+    except ValueError:
+        return 0.0
+
+
+def mesurer_avec_puissance(moteur):
+    """ia bench, en relevant chaque seconde la puissance des cartes pendant la mesure."""
+    releves, fin = [], [False]
+
+    def relever():
+        while not fin[0]:
+            releves.append(puissance_totale())
+            time.sleep(1)
+    import threading
+    t = threading.Thread(target=relever, daemon=True)
+    t.start()
+    try:
+        mes = mesurer(moteur)
+    finally:
+        fin[0] = True
+        t.join(3)
+    actifs = [w for w in releves if w > 0]
+    # Seules les secondes ou les cartes travaillent comptent (pas l'attente entre les deux mesures)
+    seuil = max(actifs) * 0.5 if actifs else 0
+    charge = [w for w in actifs if w >= seuil]
+    return mes, (sum(charge) / len(charge) if charge else 0.0)
+
+
+def fixer_station(cle, valeur):
+    lignes, vu = [], False
+    try:
+        with open(STATION, encoding="utf-8") as f:
+            for l in f:
+                if l.split("=", 1)[0].strip() == cle:
+                    l, vu = f'{cle}="{valeur}"\n', True
+                lignes.append(l)
+    except OSError:
+        pass
+    if not vu:
+        lignes.append(f'{cle}="{valeur}"\n')
+    with open(STATION + ".tmp", "w", encoding="utf-8") as f:
+        f.writelines(lignes)
+    os.replace(STATION + ".tmp", STATION)
+
+
+def regler_energie(critere, perte, forcer):
+    verrou = open(VERROU, "w")
+    try:
+        fcntl.flock(verrou, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        journal("Une autre opération sur le moteur est en cours.")
+        return 1
+    if not forcer and requetes_en_cours():
+        journal("Des requêtes sont en cours : réglage reporté (--forcer pour passer outre).")
+        return 1
+    liste = cartes()
+    if not liste:
+        journal("Cartes NVIDIA introuvables.")
+        return 1
+    moteur = lire_conf(CONF).get("VLLM_MOTEUR", "vllm")
+    avant = max(c["limite"] for c in liste)
+    usine = max(c["usine"] for c in liste)
+    mini = max(c["mini"] for c in liste)
+    paliers = [usine]
+    w = usine - 50
+    while w >= max(mini, usine * 0.5):
+        paliers.append(w)
+        w -= 50
+    rapport = {"date": time.strftime("%Y-%m-%d %H:%M"), "critere": critere, "perte_max": perte, "usine": usine,
+               "essais": [], "en_cours": True, "cartes": len(liste)}
+    journal(f"Réglage de la consommation : {len(liste)} carte(s), limite d'usine {usine:.0f} W, paliers {', '.join(f'{p:.0f}' for p in paliers)} W")
+    try:
+        for p in paliers:
+            if not fixer_limite(p, liste):
+                rapport["essais"].append({"limite": p, "statut": "limite refusée par le pilote"})
+                continue
+            time.sleep(3)
+            mes, watts = mesurer_avec_puissance(moteur)
+            e = {"limite": p}
+            if mes:
+                e.update(un_flux=mes[0], paralleles=mes[1], watts=round(watts), score=round(score(mes, critere), 1),
+                         tokens_par_joule=round(mes[1] / watts, 2) if watts else None)
+                journal(f"  {p:.0f} W par carte : {mes[0]:.1f} tok/s seul, {mes[1]:.1f} tok/s à 16, {watts:.0f} W consommés")
+            else:
+                e["statut"] = "mesure impossible"
+            rapport["essais"].append(e)
+            with open(f"{DOSSIER}/energie.json", "w", encoding="utf-8") as f:
+                json.dump(rapport, f, ensure_ascii=False, indent=1)
+    except Exception:
+        fixer_limite(avant, liste)
+        raise
+    mesures = [e for e in rapport["essais"] if e.get("score")]
+    if not mesures:
+        fixer_limite(avant, liste)
+        rapport.update(en_cours=False, conclusion="Aucune mesure possible : limite d'origine rétablie.")
+    else:
+        reference = max(e["score"] for e in mesures)
+        bons = [e for e in mesures if e["score"] >= reference * (1 - perte / 100)]
+        choix = min(bons, key=lambda e: e["limite"])
+        choix["garde"] = True
+        fixer_limite(choix["limite"], liste)
+        fixer_station("IA_LIMITE_W", str(int(choix["limite"])))   # reappliquee a chaque demarrage
+        haut = next((e for e in mesures if e["limite"] == max(x["limite"] for x in mesures)), mesures[0])
+        eco = (1 - choix["watts"] / haut["watts"]) * 100 if haut.get("watts") and choix.get("watts") else 0
+        vit = (choix["score"] / haut["score"] - 1) * 100 if haut.get("score") else 0
+        rapport["conclusion"] = (f"Limite gardée : {choix['limite']:.0f} W par carte : {eco:.0f} % de consommation en moins "
+                                 f"pour {vit:+.1f} % de vitesse par rapport à {haut['limite']:.0f} W.")
+    rapport["en_cours"] = False
+    os.makedirs(DOSSIER, exist_ok=True)
+    with open(f"{DOSSIER}/energie.json", "w", encoding="utf-8") as f:
+        json.dump(rapport, f, ensure_ascii=False, indent=1)
+    journal(rapport["conclusion"])
     return 0
 
 
@@ -339,6 +491,13 @@ def main():
     if critere not in CRITERES:
         print("Critère : equilibre, un_flux ou paralleles.", file=sys.stderr)
         return 1
+    if "--energie" in args:
+        try:
+            perte = float(args[args.index("--perte") + 1]) if "--perte" in args else 5.0
+        except (ValueError, IndexError):
+            perte = 5.0
+        os.makedirs(DOSSIER, exist_ok=True)
+        return regler_energie(critere, max(0.0, min(perte, 30.0)), "--forcer" in args)
     if "--planifier" in args:
         i = args.index("--planifier")
         heure = args[i + 1] if i + 1 < len(args) and ":" in args[i + 1] else "02:30"

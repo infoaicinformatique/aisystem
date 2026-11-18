@@ -158,6 +158,12 @@ if [ -x "$BIN/ia-services" ]; then
       || note ECHEC "Isolement du bac a sable" "regles absentes (sudo ia-services pare-feu)"
   fi
 fi
+if [ "${IA_VPN:-non}" = oui ]; then
+  ip link show wg-ia >/dev/null 2>&1 && note OK "VPN" "actif ($IA_VPN_ADRESSE, UDP $IA_VPN_PORT)" \
+    || note ECHEC "VPN" "active mais interface absente (journalctl -u wg-quick@wg-ia)"
+fi
+if grep -q '^IA_CONSOLE_TOTP="..*"' "$ETC/console.conf" 2>/dev/null; then note OK "Double authentification" "active"
+else note INFO "Double authentification" "desactivee (console, Securite & alertes)"; fi
 if grep -q '^IA_SAUV_AUTO="oui"' "$ETC/sauvegarde-auto.conf" 2>/dev/null; then
   SA=$(python3 -c 'import json; e=json.load(open("/var/lib/ia/sauvegarde-auto.json")); print(("OK" if e.get("ok") else "ATTENTION") + "\t" + e.get("derniere", "?") + " : " + e.get("message", "")[:120])' 2>/dev/null)
   if [ -n "$SA" ]; then note "${SA%%$'\t'*}" "Sauvegarde automatique" "${SA#*$'\t'}"

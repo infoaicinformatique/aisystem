@@ -8,8 +8,10 @@ Ecoute en HTTPS (port 8443 par defaut, voir /etc/ia/console.conf). Tourne en roo
 pour pouvoir appliquer les reglages : elle n'execute que des actions predefinies,
 avec des valeurs verifiees, jamais de commande libre.
 """
+import base64
 import getpass
 import glob
+import struct
 import hashlib
 import ipaddress
 import hmac
@@ -110,6 +112,68 @@ def mdp_valide(mdp):
 SESSIONS = {}
 ECHECS = {}
 VERROU_AUTH = threading.Lock()
+
+
+# ---- double authentification (TOTP, RFC 6238 : codes a 6 chiffres toutes les 30 s, Google
+# Authenticator, Microsoft Authenticator, Aegis, 2FAS, Bitwarden...)
+PAS_UTILISES = {}          # secret -> dernier pas accepte (un code ne sert qu'une fois)
+EN_ATTENTE_2FA = {}        # jeton de session -> secret en cours d'activation
+
+
+def totp(secret, pas):
+    cle = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
+    h = hmac.new(cle, struct.pack(">Q", pas), hashlib.sha1).digest()
+    o = h[-1] & 0x0F
+    return "%06d" % ((struct.unpack(">I", h[o:o + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+
+def code_valide(secret, code):
+    code = re.sub(r"\s", "", str(code or ""))
+    if not secret or not re.fullmatch(r"\d{6}", code):
+        return False
+    maintenant = int(time.time() // 30)
+    for pas in (maintenant - 1, maintenant, maintenant + 1):   # horloge du telephone un peu decalee
+        if hmac.compare_digest(totp(secret, pas), code):
+            with VERROU_AUTH:
+                if PAS_UTILISES.get(secret, -1) >= pas:
+                    return False
+                PAS_UTILISES[secret] = pas
+            return True
+    return False
+
+
+def secret_2fa():
+    return lire_conf(F_CONSOLE).get("IA_CONSOLE_TOTP", "")
+
+
+# ---- journal des actions d'administration (qui a change quoi, et quand)
+CHAMPS_JOURNAL = ("nom", "action", "depot", "moteur", "critere", "type", "active", "limite", "expire", "quota_jour", "quota_mois",
+                  "rag", "voix", "docling", "recherche", "code", "heure", "modele", "contexte", "port", "http", "adresse",
+                  "repartition", "speculatif", "kv", "mode", "reflexion", "perte", "conversations", "cles_seulement", "delai")
+
+
+def journaliser(ip, route, donnees, code):
+    """Une ligne par action : date, adresse, route, champs sans secret, resultat (code HTTP)."""
+    if not route.startswith("/api/") or route in ("/api/tache",):
+        return
+    resume = {k: str(v)[:80] for k, v in (donnees or {}).items() if k in CHAMPS_JOURNAL}
+    if route.startswith(("/api/2fa", "/api/connexion")):
+        resume.pop("code", None)   # code a usage unique de la double authentification : jamais garde
+    ligne = json.dumps({"date": time.strftime("%Y-%m-%d %H:%M:%S"), "ip": ip, "route": route, "resultat": code, **resume},
+                       ensure_ascii=False)
+    fichier = f"{JOURNAUX}/console-actions.log"
+    try:
+        os.makedirs(JOURNAUX, exist_ok=True)
+        if os.path.exists(fichier) and os.path.getsize(fichier) > 2 * 1024 * 1024:   # garde la moitie recente
+            with open(fichier, encoding="utf-8") as f:
+                lignes = f.readlines()
+            with open(fichier, "w", encoding="utf-8") as f:
+                f.writelines(lignes[len(lignes) // 2:])
+        with open(fichier, "a", encoding="utf-8") as f:
+            f.write(ligne + "\n")
+        os.chmod(fichier, 0o600)
+    except OSError:
+        pass
 
 
 def ouvrir_session():
@@ -556,6 +620,10 @@ def configuration():
         "conso_locale": consommation().get("local"),
         "diagnostics": liste_diagnostics(),
         "sauvegarde_auto": config_sauvegarde_auto(),
+        "evaluations": json_outil("ia-evaluer", "--historique", "--json") or [],
+        "vpn": json_outil("ia-vpn", "etat", "--json", timeout=20),
+        "vpn_appareils": json_outil("ia-vpn", "liste", "--json", timeout=20) or [],
+        "deux_facteurs": bool(secret_2fa()),
     }
 
 
@@ -855,6 +923,9 @@ class Console(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def json(self, obj, code=200, entetes=()):
+        if self.command == "POST" and getattr(self, "a_journaliser", None) is not None:
+            journaliser(self.client_address[0], urlparse(self.path).path, self.a_journaliser, code)
+            self.a_journaliser = None
         self.envoyer(code, json.dumps(obj, ensure_ascii=False), entetes=entetes)
 
     def jeton(self):
@@ -907,6 +978,15 @@ class Console(http.server.BaseHTTPRequestHandler):
             with open(chemin, "rb") as f:
                 shutil.copyfileobj(f, self.wfile, 1024 * 1024)
             return
+        if url.path == "/api/vpn/conf":
+            nom = (q.get("nom") or [""])[0]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", nom):
+                return self.json({"erreur": "nom invalide"}, 400)
+            code, sortie, _ = lancer_outil("ia-vpn", "conf", nom, timeout=30)
+            if code:
+                return self.json({"erreur": "appareil introuvable"}, 404)
+            return self.envoyer(200, sortie + "\n", "text/plain; charset=utf-8",
+                                entetes=[("Content-Disposition", f'attachment; filename="ia-station-{nom}.conf"')])
         if url.path == "/api/diagnostic/fichier":
             nom = (q.get("nom") or [""])[0]
             chemin = os.path.join(DOSSIER_DIAGNOSTICS, nom)
@@ -936,6 +1016,7 @@ class Console(http.server.BaseHTTPRequestHandler):
                 "reranker": ["docker", "logs", "--tail", "200", "ia-reranker"],
                 "voix": ["docker", "logs", "--tail", "200", "ia-voix"],
                 "regler": ["journalctl", "-u", "ia-regler-nuit", "-n", "200", "--no-pager", "-o", "short-iso"],
+                "actions": ["tail", "-n", "300", f"{JOURNAUX}/console-actions.log"],
             }
             if source not in cmds:
                 return self.json({"erreur": "source inconnue"}, 400)
@@ -953,6 +1034,7 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.recevoir_sauvegarde()
         try:
             d = self.corps()
+            self.a_journaliser = d
             if url.path == "/api/connexion":
                 if connexion_bloquee(ip):
                     return self.json({"erreur": "Trop d'essais. Patientez une minute."}, 429)
@@ -960,6 +1042,15 @@ class Console(http.server.BaseHTTPRequestHandler):
                     noter_echec(ip)
                     time.sleep(1)
                     return self.json({"erreur": "Mot de passe incorrect."}, 401)
+                secret = secret_2fa()
+                if secret:
+                    if not d.get("code"):
+                        return self.json({"erreur": "Code de vérification requis (application d'authentification).",
+                                          "deux_facteurs": True}, 401)
+                    if not code_valide(secret, d.get("code")):
+                        noter_echec(ip)
+                        time.sleep(1)
+                        return self.json({"erreur": "Code de vérification incorrect ou déjà utilisé.", "deux_facteurs": True}, 401)
                 ECHECS.pop(ip, None)
                 secure = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
                 return self.json({"ok": True}, entetes=[("Set-Cookie",
@@ -1165,6 +1256,62 @@ class Console(http.server.BaseHTTPRequestHandler):
             if url.path == "/api/sauvegarde-auto/rapatrier":
                 nom = motif(d.get("nom"), NOM_SAUVEGARDE, "Sauvegarde")
                 return self.tache("rapatrier", "Rapatriement d'une sauvegarde", commande("ia-sauvegarde-auto", "rapatrier", nom))
+            if url.path == "/api/2fa/preparer":
+                secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+                EN_ATTENTE_2FA[self.jeton()] = secret
+                uri = f"otpauth://totp/IA-Station:{os.uname().nodename}?secret={secret}&issuer=IA-Station&digits=6&period=30"
+                try:
+                    svg = subprocess.run(["qrencode", "-t", "SVG", "-o", "-", uri], capture_output=True, text=True, timeout=10).stdout
+                except (OSError, subprocess.TimeoutExpired):
+                    svg = ""
+                return self.json({"secret": secret, "uri": uri, "qr": base64.b64encode(svg.encode()).decode() if svg.startswith("<?xml") else None})
+            if url.path == "/api/2fa/activer":
+                secret = EN_ATTENTE_2FA.get(self.jeton())
+                if not secret:
+                    raise Invalide("Recommencez l'activation (QR code expiré).")
+                if not code_valide(secret, d.get("code")):
+                    raise Invalide("Code incorrect : vérifiez l'heure du téléphone et saisissez le code affiché.")
+                ecrire_conf(F_CONSOLE, {"IA_CONSOLE_TOTP": secret}, mode=0o600)
+                EN_ATTENTE_2FA.pop(self.jeton(), None)
+                return self.json({"message": "Double authentification activée : le code sera demandé à chaque connexion."})
+            if url.path == "/api/2fa/desactiver":
+                if not code_valide(secret_2fa(), d.get("code")):
+                    raise Invalide("Code incorrect.")
+                ecrire_conf(F_CONSOLE, {"IA_CONSOLE_TOTP": ""}, mode=0o600)
+                return self.json({"message": "Double authentification désactivée."})
+            if url.path == "/api/evaluer":
+                return self.tache("evaluer", "Évaluation de la qualité",
+                                  commande("ia-evaluer", *(["--reflexion"] if d.get("reflexion") == "oui" else [])))
+            if url.path == "/api/regler/energie":
+                perte = str(entier(d.get("perte", 5), 1, 20, "Perte de vitesse acceptée (%)"))
+                critere = choix(d.get("critere", "equilibre"), ("equilibre", "un_flux", "paralleles"), "Critère")
+                return self.tache("energie", "Réglage de la consommation des cartes",
+                                  commande("ia-regler", "--energie", "--perte", perte, "--critere", critere))
+            if url.path == "/api/vpn/activer":
+                args = ["activer"]
+                adresse = str(d.get("adresse", "")).strip()
+                if adresse:
+                    args += ["--adresse", motif(adresse, r"[A-Za-z0-9.:-]{1,253}", "Adresse publique")]
+                args += ["--port", str(entier(d.get("port", 51820), 1024, 65535, "Port UDP"))]
+                code, sortie, erreurs = lancer_outil("ia-vpn", *args, timeout=120)
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+            if url.path == "/api/vpn/desactiver":
+                code, sortie, erreurs = lancer_outil("ia-vpn", "desactiver", timeout=120)
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+            if url.path in ("/api/vpn/ajouter", "/api/vpn/qr", "/api/vpn/supprimer"):
+                nom = motif(d.get("nom"), r"[A-Za-z0-9_-]{1,32}", "Nom de l'appareil")
+                action = url.path.rsplit("/", 1)[1]
+                if action != "qr":
+                    code, sortie, erreurs = lancer_outil("ia-vpn", action, nom, timeout=60)
+                    if code:
+                        return self.json({"erreur": erreurs or sortie}, 400)
+                    if action == "supprimer":
+                        return self.json({"message": sortie})
+                code, svg, erreurs = lancer_outil("ia-vpn", "qr", nom, "--svg", timeout=30)
+                if code or not svg.startswith("<?xml"):
+                    return self.json({"erreur": erreurs or "QR code indisponible (qrencode absent ?)"}, 400)
+                return self.json({"message": f"Appareil « {nom} » prêt : scannez le QR code dans l'application WireGuard." if action == "ajouter" else "",
+                                  "qr": base64.b64encode(svg.encode()).decode()})
             if url.path == "/api/diagnostic/creer":
                 return self.tache("diagnostic", "Rapport de diagnostic", commande("ia-diagnostic"))
             if url.path == "/api/diagnostic/supprimer":
@@ -1274,6 +1421,7 @@ PAGE = """<!doctype html>
   <form id="f-connexion" class="carte connexion">
     <h1>IA-Station</h1><p class="discret">Console d'administration</p>
     <label>Mot de passe<input type="password" name="mdp" autocomplete="current-password" autofocus required></label>
+    <label id="champ-code" hidden>Code de vérification<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7"></label>
     <button class="principal">Se connecter</button><p class="erreur" id="err-connexion"></p>
   </form>
 </div>
@@ -1432,6 +1580,19 @@ PAGE = """<!doctype html>
         </div>
         <p id="regler-planifie" class="note" hidden></p>
         <div id="regler-rapport"></div>
+        <h3>Consommation des cartes</h3>
+        <p class="discret">Cherche la limite de puissance qui garde presque toute la vitesse en consommant (et chauffant) le moins. Sans redémarrage du moteur : quelques minutes.</p>
+        <div class="barre"><label class="en-ligne">Perte de vitesse acceptée
+          <select id="perte-energie"><option value="2">2 %</option><option value="5" selected>5 %</option><option value="10">10 %</option></select></label>
+          <button type="button" id="regler-energie">Régler la consommation</button></div>
+        <div id="energie-rapport"></div>
+      </div>
+      <div class="carte" id="carte-evaluer">
+        <h2>Qualité des réponses</h2>
+        <p class="discret">Une trentaine de questions types en français, corrigées automatiquement : faits, calcul, respect des consignes, extraction en JSON, appels d'outils, code (exécuté dans le bac à sable) et recherche dans un long document. Pour comparer les modèles et vérifier qu'un modèle 4 bits ou une mise à jour ne dégrade rien. 2 à 10 minutes.</p>
+        <div class="barre"><label class="case en-ligne"><input type="checkbox" id="evaluer-reflexion"> Avec le mode réflexion</label>
+          <button type="button" id="evaluer" class="principal">Évaluer la qualité</button></div>
+        <div id="evaluations"></div>
       </div>
       <div class="carte" id="carte-deux">
         <h2>Deux modèles en même temps</h2>
@@ -1722,6 +1883,36 @@ PAGE = """<!doctype html>
           <button class="principal">Appliquer</button>
         </form>
       </div>
+      <div class="carte" id="carte-2fa">
+        <h2>Double authentification de la console</h2>
+        <p class="discret">En plus du mot de passe, un code à 6 chiffres donné par une application sur votre téléphone (Google Authenticator, Microsoft Authenticator, Aegis, 2FAS, Bitwarden…). Un mot de passe volé ne suffit plus. En cas de perte du téléphone : « sudo ia-console --desactiver-2fa » sur la machine.</p>
+        <dl id="etat-2fa"></dl>
+        <div class="boutons"><button type="button" id="activer-2fa" class="principal">Activer</button></div>
+        <div id="zone-2fa" hidden>
+          <p>Scannez ce QR code avec l'application, puis saisissez le code affiché.</p>
+          <img id="qr-2fa" alt="QR code" width="200" height="200">
+          <p class="discret">Ou saisissez la clé à la main : <code id="secret-2fa"></code></p>
+          <form id="f-2fa" class="barre"><input name="code" inputmode="numeric" placeholder="123456" maxlength="7" required><button class="principal">Confirmer</button></form>
+        </div>
+        <form id="f-2fa-off" class="barre" hidden><input name="code" inputmode="numeric" placeholder="code actuel" maxlength="7" required><button class="danger">Désactiver</button></form>
+        <small>Chaque action d'administration est journalisée (date, adresse, réglage modifié, sans les secrets) : onglet Journaux, « Actions d'administration ».</small>
+      </div>
+      <div class="carte" id="carte-vpn">
+        <h2>Accès à distance (VPN)</h2>
+        <p class="discret">WireGuard : depuis l'extérieur, votre téléphone ou votre portable rejoint la machine comme s'il était sur place (console, Open WebUI, API, SSH), sans rien exposer d'autre sur Internet. Une fois sur votre box : rediriger le port UDP vers cette machine.</p>
+        <dl id="etat-vpn"></dl>
+        <form id="f-vpn" class="champs">
+          <label>Adresse publique (nom ou IP)<input name="adresse" placeholder="détectée si vide (ex. maison.ddns.net)">
+            <small>Si l'adresse IP de votre box change, utilisez un nom DynDNS (souvent proposé par la box).</small></label>
+          <label>Port UDP<input name="port" type="number" min="1024" max="65535" value="51820"></label>
+          <div class="boutons"><button class="principal">Activer le VPN</button><button type="button" id="vpn-desactiver" hidden>Désactiver</button></div>
+        </form>
+        <h3>Appareils</h3>
+        <div id="vpn-appareils"></div>
+        <form id="f-vpn-appareil" class="barre"><input name="nom" placeholder="nom de l'appareil (ex. telephone)" pattern="[A-Za-z0-9_\\-]{1,32}" required><button>Ajouter</button></form>
+        <div id="vpn-qr" class="note" hidden><strong id="vpn-qr-titre"></strong><br><img id="vpn-qr-image" alt="QR code WireGuard" width="260" height="260"></div>
+        <small>Application WireGuard (Android, iPhone, Windows, macOS, Linux) : « Ajouter un tunnel », scanner le QR code ou importer le fichier. Ensuite, la machine est à l'adresse 10.88.0.1 (console : https://10.88.0.1:8443).</small>
+      </div>
       <div class="carte">
         <h2>Onduleur</h2>
         <p class="discret">Branché en USB, l'onduleur prévient la machine d'une coupure de courant : elle arrête vLLM proprement puis s'éteint avant que la batterie soit vide, au lieu de s'arrêter net en pleine écriture. Pour qu'elle redémarre seule au retour du courant, réglez le BIOS sur « Restore on AC power loss : Power On ».</p>
@@ -1794,7 +1985,7 @@ PAGE = """<!doctype html>
           <option value="api">API distante (accès par clé)</option><option value="routeur">Routeur local</option>
           <option value="vllm2">Second modèle</option><option value="embeddings">Documents : embeddings</option>
           <option value="reranker">Documents : reranker</option><option value="voix">Voix</option>
-          <option value="regler">Réglage automatique planifié</option></select>
+          <option value="regler">Réglage automatique planifié</option><option value="actions">Actions d'administration</option></select>
           <button id="rafraichir-journal">Rafraîchir</button></div>
         <pre id="texte-journal" class="journal"></pre>
       </div>
@@ -1913,8 +2104,13 @@ function dl(el, lignes) {
 function afficherConnexion() { $('#app').hidden = true; $('#connexion').hidden = false; }
 $('#f-connexion').addEventListener('submit', async e => {
   e.preventDefault();
-  try { await api('/api/connexion', {mdp: e.target.mdp.value}); e.target.reset(); $('#err-connexion').textContent = ''; demarrer(); }
-  catch (err) { $('#err-connexion').textContent = err.message; }
+  const f = e.target;
+  const r = await fetch('/api/connexion', {method: 'POST', credentials: 'same-origin',
+    headers: {'X-IA-Console': '1', 'Content-Type': 'application/json'}, body: JSON.stringify({mdp: f.mdp.value, code: f.code.value})});
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) { f.reset(); $('#champ-code').hidden = true; $('#err-connexion').textContent = ''; demarrer(); return; }
+  if (d.deux_facteurs) { $('#champ-code').hidden = false; f.code.focus(); }
+  $('#err-connexion').textContent = d.erreur || ('Erreur ' + r.status);
 });
 $('#deconnexion').onclick = async () => { await api('/api/deconnexion', {}).catch(() => {}); afficherConnexion(); };
 
@@ -2076,6 +2272,8 @@ async function chargerConfig() {
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
   afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto);
+  afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
+  afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs);
   $('#f-onduleur').delai.value = c.station.IA_ONDULEUR_DELAI || 5;
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
@@ -2573,6 +2771,119 @@ $('#sauv-liste').onclick = async () => {
   } catch (err) { zone.innerHTML = ''; message(err.message, true); }
 };
 
+// ---------------------------------------------------------------- evaluation de la qualite
+const NOMS_DOMAINES = {faits: 'Faits', calcul: 'Calcul', consignes: 'Consignes', extraction: 'Extraction', outils: 'Outils', code: 'Code', document: 'Long doc.'};
+function afficherEvaluations(liste) {
+  const zone = $('#evaluations');
+  if (!liste.length) { zone.innerHTML = '<p class="discret">Aucune évaluation pour l\'instant.</p>'; return; }
+  const meilleur = Math.max(...liste.map(e => e.score));
+  const t = document.createElement('table'); t.className = 'mesures';
+  t.innerHTML = '<thead><tr><th>Date</th><th>Modèle</th><th>Score</th>' + Object.values(NOMS_DOMAINES).map(n => `<th>${n}</th>`).join('') + '</tr></thead>';
+  const tb = document.createElement('tbody');
+  liste.forEach(e => {
+    const tr = document.createElement('tr'); if (e.score === meilleur) tr.className = 'meilleur';
+    const cell = (x, cls) => { const td = document.createElement('td'); td.textContent = x; if (cls) td.className = cls; tr.append(td); return td; };
+    cell(e.date);
+    const c = e.configuration || {};
+    cell(`${(c.modele || '?').split('/').pop()} · ${c.moteur === 'sglang' ? 'SGLang' : 'vLLM'}${c.speculatif && c.speculatif !== 'non' ? ' · ' + (TEXTE_SPEC[c.speculatif] || c.speculatif) : ''}${e.reflexion ? ' · réflexion' : ''}`);
+    cell(e.score + ' %', e.score >= 85 ? 'etat-ok' : (e.score < 60 ? 'etat-ko' : ''));
+    Object.keys(NOMS_DOMAINES).forEach(d => cell(e.scores[d] === undefined ? '–' : e.scores[d] + ' %'));
+    tb.append(tr);
+  });
+  t.append(tb);
+  const dernier = liste[0], det = document.createElement('details');
+  const som = document.createElement('summary'); som.textContent = `Questions ratées à la dernière évaluation (${dernier.echecs.length})`; det.append(som);
+  const ul = document.createElement('ul'); ul.className = 'liste';
+  dernier.echecs.forEach(x => { const li = document.createElement('li');
+    li.textContent = `[${NOMS_DOMAINES[x.domaine] || x.domaine}] ${x.question} → ${(x.reponse || x.detail || '(rien)').slice(0, 160)}`; ul.append(li); });
+  det.append(ul);
+  zone.replaceChildren(t, det);
+}
+$('#evaluer').onclick = () => lancerTache(api('/api/evaluer', {reflexion: ouiNon($('#evaluer-reflexion').checked)}));
+
+// ---------------------------------------------------------------- consommation des cartes
+function afficherEnergie(e) {
+  const zone = $('#energie-rapport');
+  if (!e) { zone.innerHTML = ''; return; }
+  const t = document.createElement('table'); t.className = 'mesures';
+  t.innerHTML = '<thead><tr><th>Limite par carte</th><th>Une requête</th><th>16 en parallèle</th><th>Consommation</th><th>Tokens par joule</th><th></th></tr></thead>';
+  const tb = document.createElement('tbody');
+  e.essais.forEach(x => { const tr = document.createElement('tr'); if (x.garde) tr.className = 'meilleur';
+    const cell = v => { const td = document.createElement('td'); td.textContent = v; tr.append(td); };
+    cell(Math.round(x.limite) + ' W');
+    if (x.un_flux != null) { cell(x.un_flux.toFixed(0) + ' tok/s'); cell(x.paralleles.toFixed(0) + ' tok/s'); cell(x.watts + ' W'); cell(x.tokens_par_joule ?? '–'); }
+    else { cell(x.statut || '…'); cell(''); cell(''); cell(''); }
+    cell(x.garde ? 'gardée' : ''); tb.append(tr); });
+  t.append(tb);
+  const p = document.createElement('p'); p.className = 'note'; p.textContent = `${e.date} : ${e.conclusion || 'en cours…'}`;
+  zone.replaceChildren(t, p);
+}
+$('#regler-energie').onclick = () => {
+  if (!confirm('Mesurer plusieurs limites de puissance (quelques minutes, sans redémarrage) ? Les requêtes en cours ralentiraient la mesure.')) return;
+  lancerTache(api('/api/regler/energie', {perte: $('#perte-energie').value, critere: $('#critere-regler').value}));
+};
+
+// ---------------------------------------------------------------- double authentification
+function afficher2fa(actif) {
+  dl($('#etat-2fa'), [['Double authentification', actif ? 'active' : 'désactivée', actif ? 'etat-ok' : '']]);
+  $('#activer-2fa').hidden = actif; $('#f-2fa-off').hidden = !actif; if (actif) $('#zone-2fa').hidden = true;
+}
+$('#activer-2fa').onclick = async () => {
+  try { const r = await api('/api/2fa/preparer', {});
+    $('#secret-2fa').textContent = r.secret.replace(/(.{4})/g, '$1 ').trim();
+    if (r.qr) $('#qr-2fa').src = 'data:image/svg+xml;base64,' + r.qr; $('#qr-2fa').hidden = !r.qr;
+    $('#zone-2fa').hidden = false; $('#f-2fa').code.focus(); }
+  catch (err) { message(err.message, true); } };
+$('#f-2fa').addEventListener('submit', async e => { e.preventDefault();
+  try { message((await api('/api/2fa/activer', {code: e.target.code.value})).message); e.target.reset(); chargerConfig(); }
+  catch (err) { message(err.message, true); } });
+$('#f-2fa-off').addEventListener('submit', async e => { e.preventDefault();
+  if (!confirm('Désactiver la double authentification ?')) return;
+  try { message((await api('/api/2fa/desactiver', {code: e.target.code.value})).message); e.target.reset(); chargerConfig(); }
+  catch (err) { message(err.message, true); } });
+
+// ---------------------------------------------------------------- VPN
+function montrerQrVpn(nom, qr) {
+  $('#vpn-qr-titre').textContent = `QR code de « ${nom} » : scannez-le dans l'application WireGuard`;
+  $('#vpn-qr-image').src = 'data:image/svg+xml;base64,' + qr; $('#vpn-qr').hidden = false;
+}
+function afficherVpn(v, appareils) {
+  if (!v) return;
+  const f = $('#f-vpn');
+  if (v.adresse && !f.adresse.value) f.adresse.value = v.adresse;
+  f.port.value = v.port || 51820;
+  $('#vpn-desactiver').hidden = !v.active;
+  f.querySelector('button.principal').textContent = v.active ? 'Mettre à jour' : 'Activer le VPN';
+  dl($('#etat-vpn'), [['VPN', v.active ? `actif : ${v.adresse}, port UDP ${v.port}` : 'désactivé', v.active ? (v.interface ? 'etat-ok' : 'etat-att') : ''],
+    ...(v.active && !v.interface ? [['Interface', 'pas encore montée (voir journalctl -u wg-quick@wg-ia)', 'etat-ko']] : []),
+    ...(v.wireguard ? [] : [['WireGuard', 'absent (sudo apt install wireguard-tools)', 'etat-ko']])]);
+  const zone = $('#vpn-appareils');
+  if (!appareils.length) { zone.innerHTML = '<p class="discret">Aucun appareil.</p>'; return; }
+  zone.replaceChildren(...appareils.map(a => {
+    const l = document.createElement('div'); l.className = 'ligne-modele';
+    const n = document.createElement('span'); n.textContent = `${a.nom} · ${a.ip}`;
+    const i = document.createElement('small');
+    i.textContent = a.il_y_a < 0 ? 'jamais connecté' : (a.il_y_a < 180 ? 'connecté' : `dernière connexion il y a ${Math.round(a.il_y_a / 60)} min`) +
+      (a.recu ? ` · ${(a.recu / 1e6).toFixed(1)} Mo reçus` : '');
+    n.append(i);
+    const bs = document.createElement('div'); bs.className = 'boutons'; bs.style.marginTop = '0';
+    const qr = document.createElement('button'); qr.type = 'button'; qr.className = 'petit'; qr.textContent = 'QR code';
+    qr.onclick = async () => { try { montrerQrVpn(a.nom, (await api('/api/vpn/qr', {nom: a.nom})).qr); } catch (err) { message(err.message, true); } };
+    const tel = document.createElement('a'); tel.className = 'bouton'; tel.textContent = 'Fichier'; tel.href = '/api/vpn/conf?nom=' + encodeURIComponent(a.nom);
+    const sup = document.createElement('button'); sup.type = 'button'; sup.className = 'danger petit'; sup.textContent = 'Révoquer';
+    sup.onclick = async () => { if (!confirm(`Révoquer « ${a.nom} » ? Il ne pourra plus se connecter.`)) return;
+      try { message((await api('/api/vpn/supprimer', {nom: a.nom})).message); $('#vpn-qr').hidden = true; chargerConfig(); } catch (err) { message(err.message, true); } };
+    bs.append(qr, tel, sup); l.append(n, bs); return l; }));
+}
+$('#f-vpn').addEventListener('submit', async e => { e.preventDefault();
+  try { message((await api('/api/vpn/activer', {adresse: e.target.adresse.value, port: e.target.port.value})).message); chargerConfig(); }
+  catch (err) { message(err.message, true); } });
+$('#vpn-desactiver').onclick = async () => { if (!confirm('Désactiver le VPN ? Les appareils sont gardés.')) return;
+  try { message((await api('/api/vpn/desactiver', {})).message); chargerConfig(); } catch (err) { message(err.message, true); } };
+$('#f-vpn-appareil').addEventListener('submit', async e => { e.preventDefault();
+  try { const r = await api('/api/vpn/ajouter', {nom: e.target.nom.value}); message(r.message); montrerQrVpn(e.target.nom.value, r.qr); e.target.reset(); chargerConfig(); }
+  catch (err) { message(err.message, true); } });
+
 // ---------------------------------------------------------------- diagnostic
 function afficherDiagnostics(liste) {
   const zone = $('#liste-diagnostics');
@@ -2722,6 +3033,9 @@ def main():
             with open(banniere, "w") as f:
                 f.write("IA-Station : prete.\nConsole d'administration : https://\\4:8443\n\n")
         return print("Mot de passe enregistre (sudo systemctl restart ia-console pour fermer les sessions ouvertes).")
+    if "--desactiver-2fa" in sys.argv:   # telephone perdu : depuis la machine (root)
+        ecrire_conf(F_CONSOLE, {"IA_CONSOLE_TOTP": ""}, mode=0o600)
+        return print("Double authentification désactivée (sudo systemctl restart ia-console).")
     if "--definir-mot-de-passe-sortie" in sys.argv:  # utilise par l'installateur
         return print(demander_mot_de_passe())
     if "--hacher" in sys.argv:  # utilise par l'installateur : lit le mot de passe sur l'entree standard

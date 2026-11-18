@@ -272,6 +272,14 @@ def constats(conf, etat):
                             f"Aucune sauvegarde réussie depuis le {e.get('derniere_reussie', '?')} : la machine était-elle éteinte "
                             "à l'heure prévue ? Console, onglet Mises à jour."))
 
+    # VPN actif mais interface absente : les appareils ne peuvent plus se connecter
+    if lire_conf(f"{ETC}/station.conf").get("IA_VPN") == "oui":
+        code, _ = executer(["ip", "link", "show", "wg-ia"], 10)
+        if code:
+            trouves.append(("vpn", "service", "alerte", "VPN arrêté",
+                            "Le VPN est activé mais son interface n'est pas montée : les appareils ne peuvent plus se connecter. "
+                            "« sudo systemctl restart wg-quick@wg-ia », journal : « journalctl -u wg-quick@wg-ia »."))
+
     # Cartes graphiques
     vllm_conf = lire_conf(f"{ETC}/vllm.conf")
     attendues = entier(vllm_conf.get("VLLM_TP"), 1)

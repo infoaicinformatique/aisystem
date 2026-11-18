@@ -12,7 +12,7 @@ set -uo pipefail
 
 # Motifs (syntaxe des « case » du shell)
 SOCLE='cron.service|dbus.service|getty@*|serial-getty@*|ssh.service|ssh.socket|systemd-*|polkit.service|user@*|irqbalance.service|unattended-upgrades.service|dm-event.socket|lvm2-*|uuidd.socket|dbus.socket|apt-daily.timer|apt-daily-upgrade.timer|dpkg-db-backup.timer|logrotate.timer|fstrim.timer'
-IA='docker.service|docker.socket|containerd.service|vllm.service|vllm2.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target'
+IA='docker.service|docker.socket|containerd.service|vllm.service|vllm2.service|wg-quick@wg-ia.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target'
 
 conforme() { # conforme <unite> -> "socle", "ia" ou "" (a verifier)
   local u=$1
@@ -35,7 +35,7 @@ done < <( { systemctl list-units --type=service --state=running --no-legend --pl
 echo
 echo "== Ports ouverts sur le reseau"
 # Attendus : 22 (SSH), 443 et 8080 (API), 8443 (console), 3000 (Open WebUI), 3001 (Grafana), 68 (DHCP)
-PORTS_OK=' 22 443 8080 8443 3000 3001 68 '
+PORTS_OK=' 22 443 8080 8443 3000 3001 68 51820 '
 # Clients systeme dont le port local change a chaque requete (horloge NTP, DNS, DHCP)
 PROCESSUS_SOCLE=' systemd-timesyn systemd-resolve systemd-network '
 while read -r proto adresse processus; do

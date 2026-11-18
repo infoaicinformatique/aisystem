@@ -28,6 +28,11 @@ jobs:
         run: python3 -c "import json; d = json.load(open('ia-grafana-tableau.json')); assert d['uid'] == 'ia-station' and d['panels']"
 
       - name: Console web (syntaxe du JavaScript)
+        # La console prepare ses dossiers au chargement : dossiers temporaires (pas de droits sur /var)
+        env:
+          IA_ETC: /tmp/ia/etc
+          IA_ETAT_DIR: /tmp/ia/etat
+          IA_JOURNAL_DIR: /tmp/ia/journaux
         run: |
           python3 - <<'PY'
           import importlib.util, sys

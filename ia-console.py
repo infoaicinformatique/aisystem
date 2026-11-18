@@ -421,6 +421,9 @@ def etat_telechargements():
 
 
 DOSSIER_SAUVEGARDES = f"{ETAT}/sauvegardes"
+DOSSIER_DIAGNOSTICS = f"{ETAT}/diagnostics"
+NOM_DIAGNOSTIC = r"ia-diagnostic-[A-Za-z0-9._-]{1,100}\.tar\.gz"
+ROUTEUR = os.environ.get("IA_ROUTEUR", "http://127.0.0.1:8100")
 NOM_SAUVEGARDE = r"[A-Za-z0-9._-]{1,120}\.sauvegarde"
 
 
@@ -477,9 +480,11 @@ def cles_api():
                 p = ligne.rstrip("\n").split("\t")
                 if len(p) >= 3 and p[0]:
                     expire = p[3] if len(p) > 3 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p[3]) else ""
+                    quota = lambda i: int(p[i]) if len(p) > i and p[i].isdigit() and int(p[i]) > 0 else None
                     liste.append({"nom": p[0], "debut": p[1][:12] + "...", "date": p[2], "expire": expire,
                                   "expiree": bool(expire) and expire < time.strftime("%Y-%m-%d"),
-                                  "limite": (p[4] if len(p) > 4 and p[4] else "illimitee")})
+                                  "limite": (p[4] if len(p) > 4 and p[4] else "illimitee"),
+                                  "quota_jour": quota(5), "quota_mois": quota(6)})
     except OSError:
         pass
     if liste:
@@ -487,9 +492,34 @@ def cles_api():
             usage = json.loads(ia_api("usage", "--json", timeout=30)[1] or "{}")
         except ValueError:
             usage = {}
+        conso = consommation()
         for k in liste:
             k["usage"] = usage.get(k["nom"])
+            k["tokens"] = conso.get(k["nom"])
     return liste
+
+
+def routeur(chemin, timeout=10):
+    """Lecture d'une route interne du routeur local (consommation, sante des services)."""
+    try:
+        with urllib.request.urlopen(ROUTEUR + chemin, timeout=timeout) as r:
+            return json.load(r)
+    except (OSError, ValueError):
+        return None
+
+
+def consommation():
+    return routeur("/conso?jours=30") or {}
+
+
+def liste_diagnostics():
+    try:
+        noms = sorted((f for f in os.listdir(DOSSIER_DIAGNOSTICS) if re.fullmatch(NOM_DIAGNOSTIC, f)), reverse=True)
+    except OSError:
+        return []
+    return [{"nom": n, "octets": os.path.getsize(os.path.join(DOSSIER_DIAGNOSTICS, n)),
+             "date": time.strftime("%d/%m/%Y %H:%M", time.localtime(os.path.getmtime(os.path.join(DOSSIER_DIAGNOSTICS, n))))}
+            for n in noms]
 
 
 def ia_api(*args, timeout=60):
@@ -514,6 +544,12 @@ def configuration():
         "modeles": json_outil("ia-modeles", "liste", "--json"),
         "ssh": json_outil("ia-ssh", "etat", "--json"),
         "sauvegardes": json_outil("ia-sauvegarde", "liste", "--json") or [],
+        "regler": json_outil("ia-regler", "--etat", "--json"),
+        "deux_modeles": json_outil("ia-deux-modeles", "etat", "--json"),
+        "services": json_outil("ia-services", "etat", "--json"),
+        "sante": routeur("/sante", timeout=15),
+        "conso_locale": consommation().get("local"),
+        "diagnostics": liste_diagnostics(),
     }
 
 
@@ -646,6 +682,10 @@ def options_cle(d):
         opts += ["--expire", "jamais" if e == "jamais" else str(entier(e, 1, 3650, "Expiration (jours)"))]
     if d.get("limite"):
         opts += ["--limite", choix(d.get("limite"), ("lente", "normale", "rapide", "illimitee"), "Limite")]
+    for cle, option, nom in (("quota_jour", "--quota-jour", "Quota par jour"), ("quota_mois", "--quota-mois", "Quota par mois")):
+        if cle in d:
+            v = str(d.get(cle) or "").strip().replace(" ", "")
+            opts += [option, "aucun" if v in ("", "0", "aucun") else str(entier(v, 1, 10 ** 12, f"{nom} (tokens)"))]
     return opts
 
 
@@ -825,6 +865,14 @@ class Console(http.server.BaseHTTPRequestHandler):
             with open(chemin, "rb") as f:
                 shutil.copyfileobj(f, self.wfile, 1024 * 1024)
             return
+        if url.path == "/api/diagnostic/fichier":
+            nom = (q.get("nom") or [""])[0]
+            chemin = os.path.join(DOSSIER_DIAGNOSTICS, nom)
+            if not re.fullmatch(NOM_DIAGNOSTIC, nom) or not os.path.isfile(chemin):
+                return self.json({"erreur": "rapport introuvable"}, 404)
+            with open(chemin, "rb") as f:
+                return self.envoyer(200, f.read(), "application/gzip",
+                                    entetes=[("Content-Disposition", f'attachment; filename="{nom}"'), ("Cache-Control", "no-store")])
         if url.path == "/api/certificat":
             try:
                 with open(f"{ETC}/console.crt", "rb") as f:
@@ -840,6 +888,12 @@ class Console(http.server.BaseHTTPRequestHandler):
                 "console": ["journalctl", "-u", "ia-console", "-n", "200", "--no-pager", "-o", "short-iso"],
                 "api": ["tail", "-n", "300", "/var/log/nginx/ia-api.log"],
                 "installation": ["tail", "-n", "300", "/var/log/ia-station.log"],
+                "vllm2": ["journalctl", "-u", "vllm2", "-n", "300", "--no-pager", "-o", "short-iso"],
+                "routeur": ["journalctl", "-u", "ia-routeur", "-n", "200", "--no-pager", "-o", "short-iso"],
+                "embeddings": ["docker", "logs", "--tail", "200", "ia-embeddings"],
+                "reranker": ["docker", "logs", "--tail", "200", "ia-reranker"],
+                "voix": ["docker", "logs", "--tail", "200", "ia-voix"],
+                "regler": ["journalctl", "-u", "ia-regler-nuit", "-n", "200", "--no-pager", "-o", "short-iso"],
             }
             if source not in cmds:
                 return self.json({"erreur": "source inconnue"}, 400)
@@ -1016,6 +1070,37 @@ class Console(http.server.BaseHTTPRequestHandler):
                 ecrire_conf(F_STATION, {"IA_STATS": choix(d.get("active"), OUI_NON, "Statistiques")})
                 return self.tache("stats_appliquer", "Statistiques : " + ("activation" if d.get("active") == "oui" else "désactivation"),
                                   commande("ia-stats", "appliquer"))
+            if url.path == "/api/regler":
+                action = choix(d.get("action"), ("maintenant", "planifier", "annuler"), "Action")
+                critere = choix(d.get("critere", "equilibre"), ("equilibre", "un_flux", "paralleles"), "Critère")
+                if action == "maintenant":
+                    return self.tache("regler", "Réglage automatique", commande("ia-regler", "--critere", critere))
+                args = ["--annuler"] if action == "annuler" else ["--planifier", motif(d.get("heure", "02:30"), r"[0-2]\d:[0-5]\d", "Heure"), "--critere", critere]
+                code, sortie, erreurs = lancer_outil("ia-regler", *args)
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+            if url.path == "/api/deux-modeles":
+                if d.get("action") == "desactiver":
+                    return self.tache("deux_modeles", "Retour à un seul modèle", commande("ia-deux-modeles", "desactiver"))
+                depot = motif(d.get("depot"), r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}", "Second modèle")
+                nom = motif(d.get("nom") or depot.split("/")[-1].lower(), r"[a-z0-9][a-z0-9._-]{0,40}", "Nom du modèle")
+                if nom == "local":
+                    raise Invalide("Nom du modèle : « local » désigne déjà le modèle principal.")
+                ctx = str(entier(d.get("contexte", 32768), 2048, 1048576, "Contexte"))
+                return self.tache("deux_modeles", f"Deux modèles : {depot.split('/')[-1]} sur la seconde carte",
+                                  commande("ia-deux-modeles", "activer", depot, nom, ctx))
+            if url.path == "/api/config/services":
+                ecrire_conf(F_STATION, {"IA_RAG": choix(d.get("rag"), OUI_NON, "Documents"),
+                                        "IA_VOIX": choix(d.get("voix"), OUI_NON, "Voix")})
+                return self.tache("services", "Services annexes (documents, voix)", commande("ia-services", "appliquer"))
+            if url.path == "/api/diagnostic/creer":
+                return self.tache("diagnostic", "Rapport de diagnostic", commande("ia-diagnostic"))
+            if url.path == "/api/diagnostic/supprimer":
+                nom = motif(d.get("nom"), NOM_DIAGNOSTIC, "Rapport")
+                try:
+                    os.remove(os.path.join(DOSSIER_DIAGNOSTICS, nom))
+                except OSError:
+                    return self.json({"erreur": "rapport introuvable"}, 404)
+                return self.json({"message": "Rapport supprimé."})
             if url.path == "/api/config/alertes":
                 ecrire_conf(F_ALERTES, valider_alertes(d), mode=0o600)
                 return self.json({"message": "Réglages des alertes enregistrés. Envoyez un essai pour vérifier."})
@@ -1257,6 +1342,37 @@ PAGE = """<!doctype html>
         <p class="note">Appliquer redémarre vLLM (quelques minutes). Si le modèle ne démarre pas, l'ancienne configuration est rétablie automatiquement.</p>
         <button class="principal">Appliquer</button>
       </form>
+      <div class="carte" id="carte-regler">
+        <h2>Réglage automatique</h2>
+        <p class="discret">Essaie plusieurs réglages sur le modèle et le moteur en service (répartition sur les cartes, décodage spéculatif, tokens proposés, cache KV), les mesure un par un et garde le plus rapide. Le moteur redémarre à chaque essai : 20 à 60 minutes, à lancer quand personne ne s'en sert.</p>
+        <div class="champs">
+          <label>Ce qui compte pour vous
+            <select id="critere-regler">
+              <option value="equilibre">Les deux : un utilisateur et plusieurs en parallèle</option>
+              <option value="un_flux">Un utilisateur à la fois (réponse la plus rapide)</option>
+              <option value="paralleles">Beaucoup de requêtes en parallèle (API, n8n)</option></select></label>
+        </div>
+        <div class="boutons">
+          <button type="button" id="regler-nuit" class="principal">Cette nuit à 2 h 30</button>
+          <button type="button" id="regler-maintenant">Lancer maintenant</button>
+          <button type="button" id="regler-annuler" hidden>Annuler le réglage planifié</button>
+        </div>
+        <p id="regler-planifie" class="note" hidden></p>
+        <div id="regler-rapport"></div>
+      </div>
+      <div class="carte" id="carte-deux">
+        <h2>Deux modèles en même temps</h2>
+        <p class="discret">Une carte par modèle : par exemple la discussion (« local ») sur la carte 1 et un modèle de code sur la carte 2. Open WebUI les propose tous les deux et l'API distante les accepte par leur nom. Chaque modèle doit tenir dans 32 Go (versions 4 bits, MoE).</p>
+        <div id="deux-etat"></div>
+        <form id="f-deux" class="champs">
+          <label>Second modèle (carte 2)<select name="depot"></select>
+            <small id="aide-deux">Seuls les modèles installés qui tiennent sur une carte sont proposés.</small></label>
+          <label>Nom du modèle dans les outils<input name="nom" placeholder="ex. code" pattern="[a-z0-9][a-z0-9._\\-]{0,40}"></label>
+          <label>Contexte maximal (tokens)<input name="contexte" type="number" min="2048" step="1024" value="32768"></label>
+          <div class="boutons"><button class="principal">Activer les deux modèles</button></div>
+        </form>
+        <div class="boutons"><button type="button" id="deux-desactiver" hidden>Revenir à un seul modèle</button></div>
+      </div>
     </section>
 
     <section id="optim" class="onglet" hidden>
@@ -1294,6 +1410,17 @@ PAGE = """<!doctype html>
         <div class="boutons"><button class="principal">Appliquer</button>
           <button type="button" data-action="audit">Vérifier les services</button></div>
         <small>La vérification liste tout ce qui tourne et signale ce qui ne sert pas à l'inférence.</small>
+      </form>
+      <form id="f-services" class="carte">
+        <h2>Documents et voix</h2>
+        <p class="discret">Services locaux, sur le processeur : ils ne prennent pas de mémoire graphique au modèle. Open WebUI est réglé automatiquement pour s'en servir, et l'API distante les propose.</p>
+        <label class="case"><input type="checkbox" name="rag"> Recherche dans les documents (embeddings et reranker)
+          <small>Qwen3-Embedding et bge-reranker-v2-m3, multilingues : bien meilleurs que le modèle intégré d'Open WebUI pour retrouver un passage dans vos PDF et bases de connaissances. Environ 5 Go de mémoire vive. Après le premier passage, réindexez les bases de connaissances existantes (Open WebUI, Administration, Documents).</small></label>
+        <label class="case"><input type="checkbox" name="voix"> Voix : dictée et lecture à voix haute
+          <small>Whisper large-v3-turbo pour la dictée, Kokoro (voix française) pour la lecture, dans Open WebUI (micro et haut-parleur) et l'API (/v1/audio/…). Environ 3 Go de mémoire vive.</small></label>
+        <dl id="etat-services"></dl>
+        <div class="boutons"><button class="principal">Appliquer</button></div>
+        <small>Le premier démarrage télécharge les modèles (3 à 6 Go) : quelques minutes.</small>
       </form>
     </section>
 
@@ -1412,6 +1539,8 @@ PAGE = """<!doctype html>
           <select name="expire" title="Durée de validité">
             <option value="jamais">N'expire pas</option><option value="7">7 jours</option><option value="30">30 jours</option>
             <option value="90">90 jours</option><option value="365">1 an</option></select>
+          <input name="quota_jour" type="number" min="0" step="1000" placeholder="quota tokens/jour" title="Tokens par jour (vide : sans quota)" style="max-width:11em">
+          <input name="quota_mois" type="number" min="0" step="10000" placeholder="quota tokens/mois" title="Tokens par mois (vide : sans quota)" style="max-width:11em">
           <button class="principal">Créer une clé</button>
         </form>
         <div id="nouvelle-cle" class="note" hidden>
@@ -1421,7 +1550,7 @@ PAGE = """<!doctype html>
       </div>
       <div class="carte">
         <h2>Utilisation</h2>
-        <p class="discret">Adresse de l'API : <code id="url-api"></code> · modèle : <code>local</code></p>
+        <p class="discret">Adresse de l'API : <code id="url-api"></code> · modèles : <span id="modeles-api"><code>local</code></span></p>
         <div class="boutons">
           <a class="bouton" href="/api/certificat" download>Télécharger le certificat (ia-station.crt)</a>
           <button type="button" id="regen-cert">Régénérer le certificat</button>
@@ -1539,9 +1668,18 @@ PAGE = """<!doctype html>
         <div class="barre"><select id="source-journal">
           <option value="vllm">vLLM</option><option value="maj">Mises à jour automatiques de vLLM</option>
           <option value="installation">Installation</option><option value="console">Console</option>
-          <option value="api">API distante (accès par clé)</option></select>
+          <option value="api">API distante (accès par clé)</option><option value="routeur">Routeur local</option>
+          <option value="vllm2">Second modèle</option><option value="embeddings">Documents : embeddings</option>
+          <option value="reranker">Documents : reranker</option><option value="voix">Voix</option>
+          <option value="regler">Réglage automatique planifié</option></select>
           <button id="rafraichir-journal">Rafraîchir</button></div>
         <pre id="texte-journal" class="journal"></pre>
+      </div>
+      <div class="carte">
+        <h2>Rapport de diagnostic</h2>
+        <p class="discret">Un fichier qui rassemble tout ce qu'il faut pour comprendre un problème : machine, cartes (pilote, PCIe, erreurs), moteur, services, journaux, pare-feu, recette. Les mots de passe, clés et jetons sont masqués. Environ 2 minutes.</p>
+        <div class="boutons"><button type="button" id="creer-diagnostic" class="principal">Créer un rapport</button></div>
+        <div id="liste-diagnostics"></div>
       </div>
     </section>
   </main>
@@ -1609,7 +1747,7 @@ a.bouton:hover{border-color:var(--accent)}a.bouton.principal{background:var(--ac
 .cle:last-child{border-bottom:0}.carte h3{margin-top:20px}
 .mesures{width:100%;border-collapse:collapse;font-size:13.5px;margin:8px 0;font-variant-numeric:tabular-nums}
 .mesures th,.mesures td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--bord)}
-.mesures th{color:var(--discret);font-weight:600}#mesures{overflow-x:auto}.barre input{margin:0;flex:1}#liste-cles{margin-bottom:14px}
+.mesures th{color:var(--discret);font-weight:600}.mesures tr.meilleur td{font-weight:600}#mesures{overflow-x:auto}.barre input{margin:0;flex:1}#liste-cles{margin-bottom:14px}
 .journal{background:var(--journal);color:var(--journal-texte);padding:12px;border-radius:8px;max-height:60vh;overflow:auto;font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;margin:0}
 .panneau{position:fixed;right:16px;bottom:16px;width:min(640px,calc(100vw - 32px));background:var(--carte);border:1px solid var(--bord);border-radius:12px;padding:14px;box-shadow:0 10px 30px rgba(0,0,0,.25);z-index:3}
 .panneau .journal{max-height:40vh}.pastille{font-size:12px;padding:2px 8px;border-radius:10px;background:var(--fond)}
@@ -1813,6 +1951,8 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c);
+  afficherDiagnostics(c.diagnostics || []);
   $('#f-onduleur').delai.value = c.station.IA_ONDULEUR_DELAI || 5;
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
@@ -1914,7 +2054,14 @@ print(reponse.choices[0].message.content)`;
       (u ? ` · ${u.jour} requête(s) sur 24 h, ${u.mois} sur 30 jours, dernière le ${u.derniere.replace('T', ' ').slice(0, 16)}` +
            (u.limitees ? ` · ${u.limitees} refusée(s) par la limite` : '') : ' · pas encore utilisée');
     if (k.expiree) det.className = 'etat-ko';
-    info.append(det);
+    const tk = k.tokens, nb = n => Number(n || 0).toLocaleString('fr-FR');
+    const quotas = document.createElement('small'); quotas.style.display = 'block';
+    quotas.textContent = `Tokens : ${nb(tk && tk.jour.tokens)} aujourd'hui` + (k.quota_jour ? ` / ${nb(k.quota_jour)}` : '') +
+      ` · ${nb(tk && tk.mois.tokens)} ce mois` + (k.quota_mois ? ` / ${nb(k.quota_mois)}` : '') +
+      (k.quota_jour || k.quota_mois ? '' : ' · sans quota');
+    if ((k.quota_jour && tk && tk.jour.tokens >= k.quota_jour) || (k.quota_mois && tk && tk.mois.tokens >= k.quota_mois)) {
+      quotas.className = 'etat-ko'; quotas.textContent += ' · quota atteint : requêtes refusées'; }
+    info.append(det, quotas);
     const lim = document.createElement('select'); lim.className = 'petit'; lim.style.width = 'auto'; lim.style.margin = '0';
     for (const [v, t] of [['illimitee', 'Sans limite'], ['rapide', '600/min'], ['normale', '60/min'], ['lente', '10/min']]) {
       const o = document.createElement('option'); o.value = v; o.textContent = t; o.selected = k.limite === v; lim.append(o); }
@@ -1927,14 +2074,21 @@ print(reponse.choices[0].message.content)`;
     if (k.expiree) { const p = document.createElement('button'); p.type = 'button'; p.className = 'petit'; p.textContent = 'Prolonger de 30 jours';
       p.onclick = async () => { try { message((await api('/api/api/cle-modifier', {nom: k.nom, expire: 30})).message); chargerConfig(); }
         catch (err) { message(err.message, true); } }; actions.append(p); }
-    actions.append(lim, b); ligne.append(info, actions); return ligne;
+    const q = document.createElement('button'); q.type = 'button'; q.className = 'petit'; q.textContent = 'Quotas…';
+    q.onclick = async () => {
+      const j = prompt(`Tokens par jour pour « ${k.nom} » (vide : sans quota)`, k.quota_jour || ''); if (j === null) return;
+      const m = prompt(`Tokens par mois pour « ${k.nom} » (vide : sans quota)`, k.quota_mois || ''); if (m === null) return;
+      try { message((await api('/api/api/cle-modifier', {nom: k.nom, quota_jour: j, quota_mois: m})).message); chargerConfig(); }
+      catch (err) { message(err.message, true); } };
+    actions.append(q, lim, b); ligne.append(info, actions); return ligne;
   }));
 }
 $('#f-api').addEventListener('submit', async e => { e.preventDefault(); const f = e.target;
   try { message((await api('/api/config/api', {active: ouiNon(f.active.checked), port: f.port.value, http: ouiNon(f.http.checked)})).message); chargerConfig(); }
   catch (err) { message(err.message, true); } });
 $('#f-cle').addEventListener('submit', async e => { e.preventDefault();
-  try { const r = await api('/api/api/cle-creer', {nom: e.target.nom.value, limite: e.target.limite.value, expire: e.target.expire.value});
+  try { const r = await api('/api/api/cle-creer', {nom: e.target.nom.value, limite: e.target.limite.value, expire: e.target.expire.value,
+      quota_jour: e.target.quota_jour.value, quota_mois: e.target.quota_mois.value});
     $('#texte-nouvelle-cle').textContent = r.cle; $('#nouvelle-cle').hidden = false; e.target.reset(); message(r.message); chargerConfig(); }
   catch (err) { message(err.message, true); } });
 $('#regen-cert').onclick = async () => { if (!confirm('Régénérer le certificat ? Les clients devront récupérer le nouveau fichier ia-station.crt.')) return;
@@ -2148,6 +2302,108 @@ $('#envoyer-sauvegarde').onclick = async () => {
 };
 
 const TEXTE_SPEC = {dflash: 'DFlash', eagle3: 'EAGLE-3', mtp: 'MTP', ngram: 'n-gram', non: 'sans spéculatif'};
+
+// ---------------------------------------------------------------- reglage automatique
+function afficherRegler(r) {
+  const rap = r && r.rapport, zone = $('#regler-rapport');
+  $('#regler-planifie').hidden = !(r && r.planifie); $('#regler-annuler').hidden = !(r && r.planifie);
+  if (r && r.planifie) $('#regler-planifie').textContent = 'Réglage planifié : ' + r.planifie + '.';
+  if (!rap) { zone.innerHTML = '<p class="discret">Aucun réglage automatique pour l\'instant.</p>'; return; }
+  const t = document.createElement('table'); t.className = 'mesures';
+  t.innerHTML = '<thead><tr><th>Essai</th><th>Une requête</th><th>16 en parallèle</th><th></th></tr></thead>';
+  const tb = document.createElement('tbody');
+  rap.essais.forEach(e => {
+    const tr = document.createElement('tr'); if (e.garde) tr.className = 'meilleur';
+    const cell = (x, cls) => { const td = document.createElement('td'); td.textContent = x; if (cls) td.className = cls; tr.append(td); };
+    cell(e.resume);
+    if (e.un_flux != null) { cell(e.un_flux.toFixed(0) + ' tok/s'); cell(e.paralleles.toFixed(0) + ' tok/s'); }
+    else { cell(e.statut || '…', 'etat-ko'); cell(''); }
+    cell(e.garde ? 'gardé' : ''); tb.append(tr);
+  });
+  t.append(tb);
+  const titre = document.createElement('p'); titre.className = 'discret';
+  titre.textContent = `${rap.en_cours ? 'En cours depuis le' : 'Dernier réglage :'} ${rap.date} · ${rap.modele.split('/').pop()} (${rap.moteur})`;
+  const fin = document.createElement('p'); fin.className = 'note'; fin.textContent = rap.conclusion || 'Réglage en cours…';
+  zone.replaceChildren(titre, t, fin);
+}
+$('#regler-maintenant').onclick = () => {
+  if (!confirm('Lancer le réglage automatique maintenant ? Le moteur redémarre à chaque essai (20 à 60 minutes) : les questions passent par le cloud pendant ce temps.')) return;
+  lancerTache(api('/api/regler', {action: 'maintenant', critere: $('#critere-regler').value}));
+};
+$('#regler-nuit').onclick = async () => {
+  try { message((await api('/api/regler', {action: 'planifier', heure: '02:30', critere: $('#critere-regler').value})).message); chargerConfig(); }
+  catch (err) { message(err.message, true); } };
+$('#regler-annuler').onclick = async () => {
+  try { message((await api('/api/regler', {action: 'annuler'})).message); chargerConfig(); } catch (err) { message(err.message, true); } };
+
+// ---------------------------------------------------------------- deux modeles
+function afficherDeux(d, inv) {
+  const f = $('#f-deux'), etat = $('#deux-etat'), actif = d && d.actif;
+  $('#deux-desactiver').hidden = !actif;
+  const candidats = ((inv && inv.modeles) || []).filter(m => !m.actuel &&
+    (m.prereglages || []).some(p => (p.reglages || {}).VLLM_REPARTITION === 'dp'));
+  const sel = f.depot, avant = sel.value;
+  sel.replaceChildren(...candidats.map(m => { const o = document.createElement('option'); o.value = m.depot;
+    o.textContent = `${m.depot} (${m.taille_go} Go)`; return o; }));
+  if (avant) sel.value = avant;
+  if (actif) {
+    dl(etat, [['Carte 1', `${(d.principal || '').split('/').pop()} · nom « local »`],
+              ['Carte 2', `${d.modele.split('/').pop()} · nom « ${d.nom} » · ${d.pret ? 'prêt' : 'pas encore prêt'}`, d.pret ? 'etat-ok' : 'etat-att']]);
+    f.querySelector('button').textContent = 'Changer le second modèle';
+  } else {
+    etat.innerHTML = '<p class="discret">Un seul modèle, réparti sur les deux cartes.</p>';
+    f.querySelector('button').textContent = 'Activer les deux modèles';
+  }
+  const principalUneCarte = ((inv && inv.modeles) || []).some(m => m.actuel && (m.prereglages || []).some(p => (p.reglages || {}).VLLM_REPARTITION === 'dp'));
+  $('#aide-deux').textContent = !principalUneCarte && !actif ? 'Le modèle principal ne tient pas sur une carte : choisissez d\'abord un profil 4 bits (Rapide ou Équilibre 4 bits).'
+    : candidats.length ? 'Seuls les modèles installés qui tiennent sur une carte sont proposés.'
+    : 'Aucun autre modèle installé ne tient sur une carte : téléchargez-en un (Gestion des modèles), par exemple Gemma 4 26B-A4B ou gpt-oss-20b.';
+  f.querySelector('button').disabled = !candidats.length || (!principalUneCarte && !actif);
+}
+$('#f-deux').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  if (!confirm('Placer un modèle par carte ? Les deux moteurs redémarrent (quelques minutes) ; la configuration actuelle revient si l\'un ne démarre pas.')) return;
+  lancerTache(api('/api/deux-modeles', {action: 'activer', depot: f.depot.value, nom: f.nom.value, contexte: f.contexte.value})); });
+$('#deux-desactiver').onclick = () => {
+  if (!confirm('Revenir à un seul modèle réparti sur les deux cartes ?')) return;
+  lancerTache(api('/api/deux-modeles', {action: 'desactiver'})); };
+
+// ---------------------------------------------------------------- documents et voix
+function afficherServices(c) {
+  const s = c.station, sv = c.services || {}, sante = c.sante || {}, f = $('#f-services');
+  f.rag.checked = (s.IA_RAG || 'oui') === 'oui'; f.voix.checked = s.IA_VOIX === 'oui';
+  const texte = x => ({pret: 'prêt', running: 'démarrage (téléchargement du modèle ?)', absent: 'arrêté', exited: 'arrêté (erreur)',
+    restarting: 'redémarre en boucle'})[x] || x || '?';
+  const cls = x => x === 'pret' ? 'etat-ok' : (x === 'absent' ? '' : 'etat-att');
+  dl($('#etat-services'), [
+    ['Routeur local', c.sante ? 'en service' : 'injoignable (systemctl status ia-routeur)', c.sante ? 'etat-ok' : 'etat-ko'],
+    ['Embeddings', texte(sv.embeddings), cls(sv.embeddings)], ['Reranker', texte(sv.reranker), cls(sv.reranker)],
+    ['Voix', texte(sv.voix_service), cls(sv.voix_service)]]);
+  const modeles = ['local'].concat(c.deux_modeles && c.deux_modeles.actif ? [c.deux_modeles.nom] : [])
+    .concat(sante.embeddings === 'ok' ? ['Qwen/Qwen3-Embedding-0.6B (embeddings)', 'BAAI/bge-reranker-v2-m3 (/v1/rerank)'] : [])
+    .concat(sante.voix === 'ok' ? ['whisper-1 (dictée)', 'tts-1 (lecture)'] : []);
+  $('#modeles-api').replaceChildren(...modeles.flatMap((m, i) => { const code = document.createElement('code'); code.textContent = m;
+    return i ? [document.createTextNode(', '), code] : [code]; }));
+}
+formulaire('#f-services', '/api/config/services', f => ({rag: ouiNon(f.rag.checked), voix: ouiNon(f.voix.checked)}));
+
+// ---------------------------------------------------------------- diagnostic
+function afficherDiagnostics(liste) {
+  const zone = $('#liste-diagnostics');
+  if (!liste.length) { zone.innerHTML = '<p class="discret">Aucun rapport.</p>'; return; }
+  zone.replaceChildren(...liste.map(r => {
+    const l = document.createElement('div'); l.className = 'ligne-modele';
+    const n = document.createElement('span'); n.textContent = r.date;
+    const i = document.createElement('small'); i.textContent = `${Math.max(1, Math.round(r.octets / 1024))} Ko · ${r.nom}`; n.append(i);
+    const bs = document.createElement('div'); bs.className = 'boutons'; bs.style.marginTop = '0';
+    const tel = document.createElement('a'); tel.className = 'bouton'; tel.textContent = 'Télécharger';
+    tel.href = '/api/diagnostic/fichier?nom=' + encodeURIComponent(r.nom); tel.download = r.nom;
+    const sup = document.createElement('button'); sup.type = 'button'; sup.className = 'danger petit'; sup.textContent = 'Supprimer';
+    sup.onclick = async () => { try { message((await api('/api/diagnostic/supprimer', {nom: r.nom})).message); chargerConfig(); }
+      catch (err) { message(err.message, true); } };
+    bs.append(tel, sup); l.append(n, bs); return l;
+  }));
+}
+$('#creer-diagnostic').onclick = () => lancerTache(api('/api/diagnostic/creer', {}));
 let MOTEUR_PREREGLAGES = null;
 function afficherInstalles(inv) {
   const zone = $('#liste-installes');

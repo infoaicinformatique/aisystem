@@ -30,6 +30,7 @@ from email.message import EmailMessage
 ETC = os.environ.get("IA_ETC", "/etc/ia")
 ETAT_DIR = os.environ.get("IA_ETAT_DIR", "/var/lib/ia")
 VLLM = os.environ.get("IA_VLLM", "http://127.0.0.1:8000")
+ROUTEUR = os.environ.get("IA_ROUTEUR", "http://127.0.0.1:8100")
 TELEGRAM = os.environ.get("IA_TELEGRAM_API", "https://api.telegram.org")
 FLAG_REDEMARRAGE = os.environ.get("IA_REBOOT_FLAG", "/var/run/reboot-required")
 NUT = os.environ.get("NUT_CONFPATH", "/etc/nut")
@@ -219,6 +220,36 @@ def constats(conf, etat):
         trouves.append(("vllm", "vllm", "critique", "Le moteur d'inférence ne répond plus",
                         f"Le moteur d'inférence (vLLM ou SGLang) ne répond plus (service : {actif}). Les questions passent par le cloud "
                         "si une clé est configurée. Journal : console, onglet Journaux, ou « journalctl -u vllm »."))
+
+    # Routeur local et services annexes (second modele, documents, voix)
+    try:
+        with urllib.request.urlopen(ROUTEUR + "/sante", timeout=15) as r:
+            services = json.load(r)
+    except Exception:
+        services = None
+    if services is None:
+        trouves.append(("routeur", "routeur", "critique", "Routeur local arrêté",
+                        "Le routeur local (ia-routeur) ne répond plus : l'API distante et Open WebUI n'atteignent plus les modèles. "
+                        "« sudo systemctl restart ia-routeur », journal : « journalctl -u ia-routeur »."))
+    else:
+        noms = {"second": ("vllm2", "Le second modèle"), "embeddings": ("ia-embeddings", "Le service d'embeddings (documents)"),
+                "reranker": ("ia-reranker", "Le reranker (documents)"), "voix": ("ia-voix", "Le service de voix")}
+        for cle, (unite, libelle) in noms.items():
+            if services.get(cle) not in ("injoignable", "erreur"):
+                continue
+            # Demarrage recent (modele en cours de telechargement ou de chargement) : pas d'alerte
+            if cle == "second":
+                _, depuis = executer(["systemctl", "show", "-p", "ActiveEnterTimestamp", "--value", "vllm2"], 10)
+                depuis = depuis.strip()
+            else:
+                _, depuis = executer(["docker", "inspect", "-f", "{{.State.StartedAt}}", unite], 10)
+                depuis = depuis.strip()[:19].replace("T", " ")
+            _, age = executer(["date", "-d", depuis or "now", "+%s"], 5)
+            if age.strip().isdigit() and maintenant - int(age.strip()) < 45 * 60 and depuis:
+                continue
+            trouves.append((f"service_{cle}", "service", "alerte", f"{libelle} ne répond pas",
+                            f"{libelle} ne répond plus. Console, onglet Optimisation (services) ou Modèle & inférence ; "
+                            f"journal : « {'journalctl -u vllm2' if cle == 'second' else 'docker logs ' + unite} »."))
 
     # Cartes graphiques
     vllm_conf = lire_conf(f"{ETC}/vllm.conf")

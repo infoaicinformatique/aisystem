@@ -12,7 +12,7 @@ set -uo pipefail
 
 # Motifs (syntaxe des « case » du shell)
 SOCLE='cron.service|dbus.service|getty@*|serial-getty@*|ssh.service|ssh.socket|systemd-*|polkit.service|user@*|irqbalance.service|unattended-upgrades.service|dm-event.socket|lvm2-*|uuidd.socket|dbus.socket|apt-daily.timer|apt-daily-upgrade.timer|dpkg-db-backup.timer|logrotate.timer|fstrim.timer'
-IA='docker.service|docker.socket|containerd.service|vllm.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target'
+IA='docker.service|docker.socket|containerd.service|vllm.service|vllm2.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target'
 
 conforme() { # conforme <unite> -> "socle", "ia" ou "" (a verifier)
   local u=$1
@@ -54,6 +54,9 @@ if command -v docker >/dev/null; then
   while read -r nom; do
     case "$nom" in
       vllm) printf '   %-45s moteur d inference\n' "$nom" ;;
+      vllm2) printf '   %-45s second modele (option deux modeles)\n' "$nom" ;;
+      ia-embeddings|ia-reranker) printf '   %-45s documents : embeddings et reranker\n' "$nom" ;;
+      ia-voix) printf '   %-45s voix : dictee et lecture (optionnelle)\n' "$nom" ;;
       open-webui) printf '   %-45s interface de discussion (optionnelle)\n' "$nom" ;;
       ia-grafana|ia-prometheus|ia-noeud) printf '   %-45s statistiques (optionnelles)\n' "$nom" ;;
       *) printf '   %-45s A VERIFIER\n' "$nom"; A_VERIFIER+=("conteneur $nom") ;;

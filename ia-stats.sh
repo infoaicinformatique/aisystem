@@ -48,7 +48,9 @@ global:
   evaluation_interval: 15s
 scrape_configs:
   - job_name: vllm
-    static_configs: [{targets: ["127.0.0.1:8000"]}]
+    static_configs: [{targets: ["127.0.0.1:8000", "127.0.0.1:8001"]}]
+  - job_name: routeur
+    static_configs: [{targets: ["127.0.0.1:8100"]}]
   - job_name: systeme
     static_configs: [{targets: ["127.0.0.1:9100"]}]
   - job_name: ia-station

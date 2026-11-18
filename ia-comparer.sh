@@ -19,6 +19,7 @@ CRITERE=un_flux
 case "$CRITERE" in un_flux) COL=6 ;; paralleles) COL=7 ;; *) echo "Critere : un_flux ou paralleles." >&2; exit 1 ;; esac
 [ "$(id -u)" = 0 ] || [ -n "${IA_VLLM_CONF:-}" ] || { echo "Lancez avec sudo." >&2; exit 1; }
 
+verrou_moteur || { echo "Une autre operation sur le moteur est en cours (reglage, comparaison ou mise a jour)." >&2; exit 1; }
 # shellcheck source=/dev/null
 . "$CONF"
 A=${VLLM_MOTEUR:-vllm}; B=sglang; [ "$A" = sglang ] && B=vllm

@@ -318,6 +318,10 @@ def restaurer(chemin, mdp, conversations=True, client=None):
             print(r.stdout.strip())
     if os.path.exists(f"{BIN}/ia-stats"):
         print(lancer([f"{BIN}/ia-stats", "appliquer"], timeout=600).stdout.strip())
+    if lire_conf(f"{ETC}/station.conf").get("IA_VPN") == "oui" and os.path.exists(f"{BIN}/ia-vpn"):
+        r = lancer([f"{BIN}/ia-vpn", "activer"], timeout=120)
+        print("VPN réactivé (mêmes clés : les appareils restent valables)." if r.returncode == 0
+              else "VPN : à réactiver (console, Sécurité & alertes).")
     if os.path.exists(f"{BIN}/ia-sauvegarde-auto"):
         print(lancer([f"{BIN}/ia-sauvegarde-auto", "appliquer"], timeout=120).stdout.strip())
     if os.path.exists(f"{BIN}/ia-services"):

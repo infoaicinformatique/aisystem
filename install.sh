@@ -44,7 +44,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
-         ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py)
+         ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -116,6 +116,10 @@ IA_DEUX_MODELES="non"
 IA_DOCLING="oui"
 IA_RECHERCHE_WEB="oui"
 IA_CODE="oui"
+# Acces a distance par VPN WireGuard (ia-vpn) : oui | non
+IA_VPN="non"
+IA_VPN_PORT="51820"
+IA_VPN_ADRESSE=""
 EOF
 elif [ -n "$LIMITE_W" ] && [ "$DRY" = 0 ]; then
   sed -i "s/^IA_LIMITE_W=.*/IA_LIMITE_W=\"$LIMITE_W\"/" /etc/ia/station.conf
@@ -136,6 +140,9 @@ fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_DOCLING=' /etc/ia/station.conf; then
   printf '%s\n' '# Open WebUI : lecture des documents (Docling), recherche web (SearXNG), execution du code (bac a sable)' \
     'IA_DOCLING="oui"' 'IA_RECHERCHE_WEB="oui"' 'IA_CODE="oui"' >> /etc/ia/station.conf
+fi
+if [ "$DRY" = 0 ] && ! grep -q '^IA_VPN=' /etc/ia/station.conf; then
+  printf '%s\n' '# Acces a distance par VPN WireGuard (ia-vpn) : oui | non' 'IA_VPN="non"' 'IA_VPN_PORT="51820"' 'IA_VPN_ADRESSE=""' >> /etc/ia/station.conf
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_STATS=' /etc/ia/station.conf; then
   printf '%s\n' '# Statistiques Grafana (https://<machine>:3001)' "IA_STATS=\"$( [ "$STATS" = 1 ] && echo oui || echo non )\"" >> /etc/ia/station.conf
@@ -185,7 +192,7 @@ fi
 etape "Paquets de base"
 run apt-get update -q
 run apt-get install -y -q curl ca-certificates gnupg git jq pciutils htop btop nvtop \
-  python3 python3-venv ubuntu-drivers-common mokutil nginx nftables nut-server nut-client rclone
+  python3 python3-venv ubuntu-drivers-common mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode
 # tuned : profils d'optimisation systeme maintenus (accelerator-performance pour les GPU)
 run apt-get install -y -q tuned || note "tuned indisponible : optimisations manuelles seulement"
 
@@ -333,7 +340,7 @@ EOF
 EOF
 fi
 run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer ia-diagnostic ia-services ia-deux-modeles; do
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer ia-diagnostic ia-services ia-deux-modeles ia-vpn; do
   run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
 done
 run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
@@ -345,6 +352,7 @@ run install -m 755 /opt/ia-station/ia-sauvegarde.py /usr/local/bin/ia-sauvegarde
 run install -m 755 /opt/ia-station/ia-regler.py /usr/local/bin/ia-regler
 run install -m 755 /opt/ia-station/ia-routeur.py /usr/local/bin/ia-routeur
 run install -m 755 /opt/ia-station/ia-sauvegarde-auto.py /usr/local/bin/ia-sauvegarde-auto
+run install -m 755 /opt/ia-station/ia-evaluer.py /usr/local/bin/ia-evaluer
 run mkdir -p /opt/ia/huggingface/hub /opt/ia/voix /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
 # Mise a niveau d'une installation anterieure : reglages du second moteur
 if [ "$DRY" = 0 ] && [ -f /etc/ia/vllm.conf ] && ! grep -q '^VLLM_MOTEUR=' /etc/ia/vllm.conf; then

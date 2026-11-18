@@ -126,6 +126,10 @@ cmd "Dernieres installations" sh -c 'grep -E "^(Start-Date|Commandline|Upgrade|I
 cmd "Redemarrage necessaire" sh -c 'cat /var/run/reboot-required 2>/dev/null || echo non'
 cmd "Points de retour" "$BIN/ia-instantane" liste
 cmd "Sauvegarde automatique" "$BIN/ia-sauvegarde-auto" etat
+cmd "VPN" sh -c "$BIN/ia-vpn etat; wg show wg-ia 2>/dev/null | grep -v -i 'private'"
+cmd "Double authentification de la console" sh -c "grep -q '^IA_CONSOLE_TOTP=\"..*\"' $ETC/console.conf && echo active || echo desactivee"
+cmd "Dernieres actions d'administration" tail -n 40 /var/log/ia/console-actions.log
+cmd "Evaluations de la qualite" "$BIN/ia-evaluer" --historique
 cmd "Isolement du bac a sable" sh -c 'nft list table inet ia_bac_a_sable 2>&1 | grep -E "drop|table"'
 
 # ------------------------------------------------------------------ journaux

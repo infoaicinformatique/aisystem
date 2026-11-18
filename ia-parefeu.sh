@@ -12,6 +12,7 @@
 #                            tout  : n'importe quelle adresse
 #                            ou une liste d'adresses et de reseaux separes par des espaces
 #   IA_PAREFEU_API_PARTOUT   oui | non : l'API (protegee par cle) reste accessible depuis n'importe ou
+#   IA_VPN, IA_VPN_PORT      VPN WireGuard (ia-vpn) : port UDP ouvert, appareils du VPN autorises
 #
 # Securite contre l'enfermement dehors : « appliquer » refuse des regles qui couperaient l'adresse
 # donnee par --client (la console passe celle du navigateur) ou, sans --client, celle des sessions
@@ -93,10 +94,17 @@ ports_api() { # ", 443" ou ", 443, 8080", vide si l'API est desactivee
 }
 
 regles() {
-  local v4 v6 partout
+  local v4 v6 partout vpn
   { read -r v4; read -r v6; } < <(classer $(reseaux))
   partout=""; [ "$IA_PAREFEU_API_PARTOUT" = oui ] && partout=$(ports_api | sed 's/^, //')
   [ -n "$partout" ] && partout="tcp dport { $partout } accept"
+  # VPN WireGuard (ia-vpn) : son port UDP ouvert a tous (sans cle, il ne repond meme pas), et les
+  # appareils du VPN accedent aux memes services que le reseau local
+  vpn=""
+  if [ "${IA_VPN:-non}" = oui ]; then
+    vpn="udp dport ${IA_VPN_PORT:-51820} accept
+    iifname \"wg-ia\" tcp dport { $(ports_reseaux)$( [ "$IA_PAREFEU_API_PARTOUT" != oui ] || ports_api) } accept"
+  fi
   [ -n "$v4" ] && v4=" elements = { $v4 };"
   [ -n "$v6" ] && v6=" elements = { $v6 };"
   cat <<EOF
@@ -125,6 +133,7 @@ table inet $TABLE {
     ip saddr @reseaux4 tcp dport { $(ports_reseaux) } accept
     ip6 saddr @reseaux6 tcp dport { $(ports_reseaux) } accept
     $partout
+    $vpn
     counter name "refuses" drop
   }
 

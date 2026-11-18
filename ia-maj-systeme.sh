@@ -8,6 +8,7 @@
 #   ia-maj-systeme --webui      derniere version d'Open WebUI
 #   ia-maj-systeme --sdk        SDK Python d'Anthropic (commande « ia »)
 #   ia-maj-systeme --stats      statistiques : Grafana, Prometheus (historique conserve)
+#   ia-maj-systeme --sglang     derniere version stable de SGLang (testee s'il est en service)
 #   ia-maj-systeme --tout       tout ce qui precede, dans le bon ordre
 #
 # Le pilote et le noyau ne sont actifs qu'apres un redemarrage : dans ce cas, la mise a jour
@@ -101,6 +102,36 @@ maj_webui() {
   echo "Open WebUI a jour (conversations conservees)."
 }
 
+maj_sglang() {
+  etape "SGLang (second moteur d'inference)"
+  # shellcheck source=/dev/null
+  . "$CONF"
+  local version image actuelle=${SGLANG_IMAGE:-}
+  version=$(curl -sf -m 20 https://pypi.org/pypi/sglang/json | jq -r '.info.version' 2>/dev/null || true)
+  [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "Version de SGLang introuvable (PyPI injoignable ?) : rien n'est change."; return 0; }
+  # Image construite pour CUDA 13 (cartes Blackwell RTX 50xx)
+  image="lmsysorg/sglang:v$version-cu130"
+  if [ "$image" = "$actuelle" ]; then echo "SGLang deja a jour ($version)."; return 0; fi
+  if ! curl -sf -m 20 "https://hub.docker.com/v2/repositories/lmsysorg/sglang/tags/v$version-cu130" >/dev/null; then
+    echo "Image $image pas encore publiee : nouvel essai a la prochaine mise a jour."; return 0
+  fi
+  # 15 Go : telechargee seulement si SGLang sert ou a deja servi (sinon au premier choix de ce moteur)
+  if [ "${VLLM_MOTEUR:-vllm}" = sglang ] || docker image inspect "$actuelle" >/dev/null 2>&1; then
+    docker pull -q "$image" >/dev/null
+  fi
+  fixer SGLANG_IMAGE_PRECEDENTE "$actuelle"; fixer SGLANG_IMAGE "$image"
+  if [ "${VLLM_MOTEUR:-vllm}" = sglang ] && gpu_utilisable; then
+    if redemarrer_et_verifier; then echo "SGLang $version en service."
+    else
+      fixer SGLANG_IMAGE "$actuelle"; redemarrer_et_verifier || true
+      echo "SGLang $version ne fonctionne pas avec ce modele : retour a ${actuelle##*:}."; return 1
+    fi
+  else
+    echo "SGLang $version pret (sera utilise des que vous choisirez ce moteur)."
+  fi
+  [ -n "$actuelle" ] && [ "$actuelle" != "$image" ] && docker rmi "$actuelle" >/dev/null 2>&1 || true
+}
+
 maj_stats() {
   etape "Statistiques (Grafana, Prometheus)"
   "$BIN/ia-stats" maj
@@ -143,10 +174,11 @@ case "${1:-}" in
   --webui) maj_webui ;;
   --sdk) maj_sdk ;;
   --stats) maj_stats ;;
+  --sglang) maj_sglang ;;
   --tout)
     # D'abord ce qui a son propre retour arriere (et dont les images Docker rempliraient le point
     # de retour), puis le point de retour et le systeme, le noyau et le pilote
-    maj_sdk; maj_webui; maj_stats; maj_vllm; maj_systeme; maj_pilote
+    maj_sdk; maj_webui; maj_stats; maj_vllm; maj_sglang; maj_systeme; maj_pilote
     verifier >/dev/null
     etape "Termine"
     redemarrage_requis && echo "Redemarrez la machine pour activer le nouveau noyau ou pilote." || echo "Tout est a jour."

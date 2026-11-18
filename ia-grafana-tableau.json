@@ -32,7 +32,7 @@
  "panels": [
   {
    "type": "row",
-   "title": "Inférence (vLLM)",
+   "title": "Inférence (vLLM ou SGLang)",
    "id": 1,
    "collapsed": false,
    "gridPos": {
@@ -63,7 +63,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(rate(vllm:generation_tokens_total[1m]))",
+     "expr": "(sum(rate(vllm:generation_tokens_total[1m]))) or (sum(rate(sglang:generation_tokens_total[1m])))",
      "legendFormat": "__auto",
      "refId": "A",
      "range": true
@@ -119,7 +119,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "(sum(rate(vllm:inter_token_latency_seconds_count[5m])) / sum(rate(vllm:inter_token_latency_seconds_sum[5m]))) or (sum(rate(vllm:time_per_output_token_seconds_count[5m])) / sum(rate(vllm:time_per_output_token_seconds_sum[5m])))",
+     "expr": "(sum(rate(vllm:inter_token_latency_seconds_count[5m])) / sum(rate(vllm:inter_token_latency_seconds_sum[5m]))) or (sum(rate(vllm:time_per_output_token_seconds_count[5m])) / sum(rate(vllm:time_per_output_token_seconds_sum[5m]))) or (sum(rate(sglang:inter_token_latency_seconds_count[5m])) / sum(rate(sglang:inter_token_latency_seconds_sum[5m])))",
      "legendFormat": "__auto",
      "refId": "A",
      "range": true
@@ -175,7 +175,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "histogram_quantile(0.5, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))",
+     "expr": "(histogram_quantile(0.5, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))) or (histogram_quantile(0.5, sum by (le) (rate(sglang:time_to_first_token_seconds_bucket[5m]))))",
      "legendFormat": "__auto",
      "refId": "A",
      "range": true
@@ -239,7 +239,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(vllm:num_requests_running)",
+     "expr": "(sum(vllm:num_requests_running)) or (sum(sglang:num_running_reqs))",
      "legendFormat": "__auto",
      "refId": "A",
      "range": true
@@ -293,7 +293,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(vllm:num_requests_waiting)",
+     "expr": "(sum(vllm:num_requests_waiting)) or (sum(sglang:num_queue_reqs))",
      "legendFormat": "__auto",
      "refId": "A",
      "range": true
@@ -356,7 +356,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "(avg(vllm:kv_cache_usage_perc)) or (avg(vllm:gpu_cache_usage_perc))",
+     "expr": "(avg(vllm:kv_cache_usage_perc)) or (avg(vllm:gpu_cache_usage_perc)) or (avg(sglang:token_usage))",
      "legendFormat": "__auto",
      "refId": "A",
      "range": true
@@ -404,7 +404,7 @@
   },
   {
    "type": "stat",
-   "title": "vLLM",
+   "title": "Moteur",
    "id": 8,
    "datasource": {
     "type": "prometheus",
@@ -494,7 +494,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(rate(vllm:generation_tokens_total[1m]))",
+     "expr": "(sum(rate(vllm:generation_tokens_total[1m]))) or (sum(rate(sglang:generation_tokens_total[1m])))",
      "legendFormat": "génération",
      "refId": "A",
      "range": true
@@ -504,7 +504,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(rate(vllm:prompt_tokens_total[1m]))",
+     "expr": "(sum(rate(vllm:prompt_tokens_total[1m]))) or (sum(rate(sglang:prompt_tokens_total[1m])))",
      "legendFormat": "lecture des questions",
      "refId": "B",
      "range": true
@@ -555,7 +555,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(vllm:num_requests_running)",
+     "expr": "(sum(vllm:num_requests_running)) or (sum(sglang:num_running_reqs))",
      "legendFormat": "en cours",
      "refId": "A",
      "range": true
@@ -565,7 +565,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(vllm:num_requests_waiting)",
+     "expr": "(sum(vllm:num_requests_waiting)) or (sum(sglang:num_queue_reqs))",
      "legendFormat": "en attente",
      "refId": "B",
      "range": true
@@ -575,7 +575,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(rate(vllm:request_success_total[5m])) * 60",
+     "expr": "(sum(rate(vllm:request_success_total[5m])) * 60) or (sum(rate(sglang:num_requests_total[5m])) * 60)",
      "legendFormat": "terminées par minute",
      "refId": "C",
      "range": true
@@ -635,7 +635,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "histogram_quantile(0.5, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))",
+     "expr": "(histogram_quantile(0.5, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))) or (histogram_quantile(0.5, sum by (le) (rate(sglang:time_to_first_token_seconds_bucket[5m]))))",
      "legendFormat": "premier token (médiane)",
      "refId": "A",
      "range": true
@@ -645,7 +645,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "histogram_quantile(0.95, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))",
+     "expr": "(histogram_quantile(0.95, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))) or (histogram_quantile(0.95, sum by (le) (rate(sglang:time_to_first_token_seconds_bucket[5m]))))",
      "legendFormat": "premier token (95 %)",
      "refId": "B",
      "range": true
@@ -655,7 +655,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "(histogram_quantile(0.5, sum by (le) (rate(vllm:inter_token_latency_seconds_bucket[5m])))) or (histogram_quantile(0.5, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket[5m]))))",
+     "expr": "(histogram_quantile(0.5, sum by (le) (rate(vllm:inter_token_latency_seconds_bucket[5m])))) or (histogram_quantile(0.5, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket[5m])))) or (histogram_quantile(0.5, sum by (le) (rate(sglang:inter_token_latency_seconds_bucket[5m]))))",
      "legendFormat": "entre deux tokens (médiane)",
      "refId": "C",
      "range": true
@@ -665,7 +665,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "histogram_quantile(0.95, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[5m])))",
+     "expr": "(histogram_quantile(0.95, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[5m])))) or (histogram_quantile(0.95, sum by (le) (rate(sglang:e2e_request_latency_seconds_bucket[5m]))))",
      "legendFormat": "réponse complète (95 %)",
      "refId": "D",
      "range": true
@@ -734,7 +734,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "(avg(vllm:kv_cache_usage_perc)) or (avg(vllm:gpu_cache_usage_perc))",
+     "expr": "(avg(vllm:kv_cache_usage_perc)) or (avg(vllm:gpu_cache_usage_perc)) or (avg(sglang:token_usage))",
      "legendFormat": "cache KV utilisé",
      "refId": "A",
      "range": true
@@ -744,7 +744,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(rate(vllm:prefix_cache_hits_total[5m])) / sum(rate(vllm:prefix_cache_queries_total[5m]))",
+     "expr": "(sum(rate(vllm:prefix_cache_hits_total[5m])) / sum(rate(vllm:prefix_cache_queries_total[5m]))) or (avg(sglang:cache_hit_rate))",
      "legendFormat": "cache de préfixes : réussite",
      "refId": "B",
      "range": true
@@ -785,25 +785,77 @@
      "sort": "desc"
     }
    },
-   "description": "Taux d'acceptation du décodage spéculatif : au-dessus de 60 %, il accélère nettement la génération."
+   "description": "Taux d'acceptation du décodage spéculatif (vLLM) : au-dessus de 60 %, il accélère nettement la génération. Avec SGLang, la longueur moyenne acceptée est sur le panneau suivant."
+  },
+  {
+   "type": "timeseries",
+   "title": "SGLang : tokens acceptés par passe",
+   "id": 13,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 24,
+    "x": 0,
+    "y": 22
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "avg(sglang:spec_accept_length)",
+     "legendFormat": "longueur acceptée",
+     "refId": "A",
+     "range": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "min": 0,
+     "decimals": 1,
+     "custom": {
+      "fillOpacity": 12,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "description": "Décodage spéculatif avec SGLang : nombre moyen de tokens produits à chaque passe (1 = aucun gain ; DFlash dépasse souvent 4). Vide avec vLLM."
   },
   {
    "type": "row",
    "title": "Cartes graphiques",
-   "id": 13,
+   "id": 14,
    "collapsed": false,
    "gridPos": {
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 22
+    "y": 28
    },
    "panels": []
   },
   {
    "type": "timeseries",
    "title": "Température",
-   "id": 14,
+   "id": 15,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -812,7 +864,7 @@
     "h": 8,
     "w": 8,
     "x": 0,
-    "y": 23
+    "y": 29
    },
    "targets": [
     {
@@ -873,7 +925,7 @@
   {
    "type": "timeseries",
    "title": "Consommation",
-   "id": 15,
+   "id": 16,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -882,7 +934,7 @@
     "h": 8,
     "w": 8,
     "x": 8,
-    "y": 23
+    "y": 29
    },
    "targets": [
     {
@@ -944,7 +996,7 @@
   {
    "type": "timeseries",
    "title": "Utilisation",
-   "id": 16,
+   "id": 17,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -953,7 +1005,7 @@
     "h": 8,
     "w": 8,
     "x": 16,
-    "y": 23
+    "y": 29
    },
    "targets": [
     {
@@ -1006,7 +1058,7 @@
   {
    "type": "timeseries",
    "title": "Mémoire graphique",
-   "id": 17,
+   "id": 18,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1015,7 +1067,7 @@
     "h": 7,
     "w": 8,
     "x": 0,
-    "y": 31
+    "y": 37
    },
    "targets": [
     {
@@ -1067,7 +1119,7 @@
   {
    "type": "timeseries",
    "title": "Fréquences",
-   "id": 18,
+   "id": 19,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1076,7 +1128,7 @@
     "h": 7,
     "w": 8,
     "x": 8,
-    "y": 31
+    "y": 37
    },
    "targets": [
     {
@@ -1128,7 +1180,7 @@
   {
    "type": "timeseries",
    "title": "Ventilateurs",
-   "id": 19,
+   "id": 20,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1137,7 +1189,7 @@
     "h": 7,
     "w": 4,
     "x": 16,
-    "y": 31
+    "y": 37
    },
    "targets": [
     {
@@ -1180,7 +1232,7 @@
   {
    "type": "stat",
    "title": "Liaison PCIe",
-   "id": 20,
+   "id": 21,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1189,7 +1241,7 @@
     "h": 7,
     "w": 4,
     "x": 20,
-    "y": 31
+    "y": 37
    },
    "targets": [
     {
@@ -1243,20 +1295,20 @@
   {
    "type": "row",
    "title": "Système",
-   "id": 21,
+   "id": 22,
    "collapsed": false,
    "gridPos": {
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 38
+    "y": 44
    },
    "panels": []
   },
   {
    "type": "timeseries",
    "title": "Processeur",
-   "id": 22,
+   "id": 23,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1265,7 +1317,7 @@
     "h": 7,
     "w": 6,
     "x": 0,
-    "y": 39
+    "y": 45
    },
    "targets": [
     {
@@ -1309,7 +1361,7 @@
   {
    "type": "timeseries",
    "title": "Température du processeur",
-   "id": 23,
+   "id": 24,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1318,7 +1370,7 @@
     "h": 7,
     "w": 5,
     "x": 6,
-    "y": 39
+    "y": 45
    },
    "targets": [
     {
@@ -1379,7 +1431,7 @@
   {
    "type": "timeseries",
    "title": "Mémoire vive",
-   "id": 24,
+   "id": 25,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1388,7 +1440,7 @@
     "h": 7,
     "w": 6,
     "x": 11,
-    "y": 39
+    "y": 45
    },
    "targets": [
     {
@@ -1440,7 +1492,7 @@
   {
    "type": "timeseries",
    "title": "Réseau",
-   "id": 25,
+   "id": 26,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1449,7 +1501,7 @@
     "h": 7,
     "w": 7,
     "x": 17,
-    "y": 39
+    "y": 45
    },
    "targets": [
     {
@@ -1501,7 +1553,7 @@
   {
    "type": "gauge",
    "title": "Disque libre",
-   "id": 26,
+   "id": 27,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1510,7 +1562,7 @@
     "h": 6,
     "w": 4,
     "x": 0,
-    "y": 46
+    "y": 52
    },
    "targets": [
     {
@@ -1566,7 +1618,7 @@
   {
    "type": "stat",
    "title": "Espace libre",
-   "id": 27,
+   "id": 28,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1575,7 +1627,7 @@
     "h": 6,
     "w": 4,
     "x": 4,
-    "y": 46
+    "y": 52
    },
    "targets": [
     {
@@ -1621,7 +1673,7 @@
   {
    "type": "stat",
    "title": "Allumée depuis",
-   "id": 28,
+   "id": 29,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1630,7 +1682,7 @@
     "h": 6,
     "w": 4,
     "x": 8,
-    "y": 46
+    "y": 52
    },
    "targets": [
     {
@@ -1676,7 +1728,7 @@
   {
    "type": "stat",
    "title": "Alertes",
-   "id": 29,
+   "id": 30,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1685,7 +1737,7 @@
     "h": 6,
     "w": 3,
     "x": 12,
-    "y": 46
+    "y": 52
    },
    "targets": [
     {
@@ -1735,7 +1787,7 @@
   {
    "type": "stat",
    "title": "Pare-feu",
-   "id": 30,
+   "id": 31,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1744,7 +1796,7 @@
     "h": 6,
     "w": 3,
     "x": 15,
-    "y": 46
+    "y": 52
    },
    "targets": [
     {
@@ -1807,7 +1859,7 @@
   {
    "type": "stat",
    "title": "Retour arrière",
-   "id": 31,
+   "id": 32,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1816,7 +1868,7 @@
     "h": 6,
     "w": 3,
     "x": 18,
-    "y": 46
+    "y": 52
    },
    "targets": [
     {
@@ -1882,7 +1934,7 @@
   {
    "type": "stat",
    "title": "ia bench",
-   "id": 32,
+   "id": 33,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1891,7 +1943,7 @@
     "h": 6,
     "w": 3,
     "x": 21,
-    "y": 46
+    "y": 52
    },
    "targets": [
     {
@@ -1949,20 +2001,20 @@
   {
    "type": "row",
    "title": "API distante",
-   "id": 33,
+   "id": 34,
    "collapsed": false,
    "gridPos": {
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 52
+    "y": 58
    },
    "panels": []
   },
   {
    "type": "timeseries",
    "title": "Requêtes par clé (par minute)",
-   "id": 34,
+   "id": 35,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1971,7 +2023,7 @@
     "h": 7,
     "w": 12,
     "x": 0,
-    "y": 53
+    "y": 59
    },
    "targets": [
     {
@@ -2013,7 +2065,7 @@
   {
    "type": "timeseries",
    "title": "Résultats (par minute)",
-   "id": 35,
+   "id": 36,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -2022,7 +2074,7 @@
     "h": 7,
     "w": 12,
     "x": 12,
-    "y": 53
+    "y": 59
    },
    "targets": [
     {
@@ -2064,20 +2116,20 @@
   {
    "type": "row",
    "title": "Onduleur",
-   "id": 36,
+   "id": 37,
    "collapsed": false,
    "gridPos": {
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 60
+    "y": 66
    },
    "panels": []
   },
   {
    "type": "stat",
    "title": "Alimentation",
-   "id": 37,
+   "id": 38,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -2086,7 +2138,7 @@
     "h": 5,
     "w": 6,
     "x": 0,
-    "y": 61
+    "y": 67
    },
    "targets": [
     {
@@ -2150,7 +2202,7 @@
   {
    "type": "gauge",
    "title": "Batterie",
-   "id": 38,
+   "id": 39,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -2159,7 +2211,7 @@
     "h": 5,
     "w": 6,
     "x": 6,
-    "y": 61
+    "y": 67
    },
    "targets": [
     {
@@ -2215,7 +2267,7 @@
   {
    "type": "stat",
    "title": "Autonomie",
-   "id": 39,
+   "id": 40,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -2224,7 +2276,7 @@
     "h": 5,
     "w": 6,
     "x": 12,
-    "y": 61
+    "y": 67
    },
    "targets": [
     {
@@ -2278,7 +2330,7 @@
   {
    "type": "timeseries",
    "title": "Puissance demandée",
-   "id": 40,
+   "id": 41,
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -2287,7 +2339,7 @@
     "h": 5,
     "w": 6,
     "x": 18,
-    "y": 61
+    "y": 67
    },
    "targets": [
     {

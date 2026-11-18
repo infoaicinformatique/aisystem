@@ -49,23 +49,17 @@ IGNORES = ["original/*", "metal/*", "*.pth", "*.gguf", "consolidated*.safetensor
 
 # Modeles verifies (publics, sans restriction) qui tiennent sur 2 x 32 Go. Taille : fichiers utiles.
 CATALOGUE = [
-    ("Qwen/Qwen3-32B-FP8", 34.3, "Généraliste", "32B en FP8, mode réflexion : le choix par défaut, très bonne qualité."),
-    ("RedHatAI/Qwen3-32B-quantized.w4a16", 19.2, "Généraliste", "Qwen3-32B en 4 bits : plus rapide, tient de justesse sur une carte."),
-    ("RedHatAI/Qwen3-32B-NVFP4", 20.7, "Généraliste", "Qwen3-32B au format 4 bits natif des RTX 50xx (expérimental)."),
-    ("Qwen/Qwen3-30B-A3B-Instruct-2507-FP8", 31.2, "Rapide", "MoE 30B (3B actifs), version 2507 : très rapide, contexte jusqu'à 256k."),
-    ("RedHatAI/Qwen3-30B-A3B-Instruct-2507-quantized.w4a16", 16.7, "Rapide", "Le même en 4 bits : une copie par carte, débit maximal."),
-    ("Qwen/Qwen3-30B-A3B-Thinking-2507-FP8", 31.2, "Raisonnement", "MoE 30B qui réfléchit avant de répondre : maths, logique, analyse."),
+    ("Qwen/Qwen3.8-27B-FP8", 30.9, "Généraliste", "Qwen 3.8 27B (août 2026) en FP8 : le meilleur choix pour 2 cartes, mode réflexion, MTP intégré, contexte 256k."),
+    ("nvidia/Qwen3.8-27B-NVFP4", 21.9, "Généraliste", "Le même au format 4 bits natif des RTX 50xx : tient sur une carte (une copie par carte)."),
+    ("nvidia/Qwen3.6-35B-A3B-NVFP4", 23.4, "Rapide", "MoE 35B (3B actifs) en 4 bits natif : très rapide, tient sur une carte, MTP intégré."),
+    ("Qwen/Qwen3.6-35B-A3B-FP8", 37.5, "Rapide", "Le même en FP8 : un peu plus précis, réparti sur les deux cartes."),
+    ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4", 21.6, "Rapide", "Nemotron 3.5 de NVIDIA (MoE hybride Mamba) : très rapide sur les longs contextes."),
+    ("nvidia/Gemma-4-31B-IT-NVFP4", 32.6, "Vision", "Gemma 4 31B de Google : multilingue, comprend les images et les documents scannés."),
+    ("nvidia/Gemma-4-26B-A4B-NVFP4", 18.8, "Vision", "Gemma 4 MoE 26B (4B actifs) : rapide, comprend les images, tient sur une carte."),
     ("Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8", 31.2, "Code", "Spécialisé en programmation et en appels d'outils (agents)."),
-    ("Qwen/Qwen2.5-72B-Instruct-AWQ", 41.6, "Qualité", "72B en 4 bits : la meilleure qualité, plus lent."),
-    ("RedHatAI/Llama-3.3-70B-Instruct-quantized.w4a16", 39.5, "Qualité", "Llama 3.3 70B en 4 bits : excellent en anglais, bon en français."),
-    ("openai/gpt-oss-20b", 13.8, "Rapide", "Modèle ouvert d'OpenAI (MoE 21B, 4 bits) : très rapide, contexte 128k."),
-    ("Qwen/Qwen3-14B-FP8", 16.3, "Léger", "14B en FP8 : rapide, laisse de la place à un long contexte."),
-    ("Qwen/Qwen3-8B-FP8", 9.5, "Léger", "8B en FP8 : très rapide pour les tâches simples."),
-    ("Qwen/Qwen3-VL-30B-A3B-Instruct-FP8", 32.3, "Vision", "Comprend les images et les documents scannés (MoE 30B)."),
-    ("RedHatAI/gemma-3-27b-it-FP8-dynamic", 29.3, "Vision", "Gemma 3 27B de Google : multilingue, comprend les images."),
-    ("RedHatAI/Qwen3-32B-speculator.eagle3", 3.1, "Accélération", "Brouillon EAGLE-3 pour Qwen3-32B (toutes versions) : génération ×1,5 à ×2."),
-    ("RedHatAI/Qwen3-30B-A3B-Instruct-2507-speculator.eagle3", 1.0, "Accélération", "Brouillon EAGLE-3 pour Qwen3-30B-A3B 2507."),
-    ("RedHatAI/Llama-3.3-70B-Instruct-speculator.eagle3", 4.9, "Accélération", "Brouillon EAGLE-3 pour Llama 3.3 70B."),
+    ("openai/gpt-oss-20b", 13.8, "Léger", "Modèle ouvert d'OpenAI (MoE 21B, 4 bits) : très rapide, contexte 128k."),
+    ("incoai/Qwen3.8-27B-DFlash2", 3.8, "Accélération", "Brouillon DFlash 2 pour Qwen 3.8 27B (toutes versions) : propose 7 tokens d'un coup, génération bien plus rapide."),
+    ("incoai/Qwen3.6-35B-A3B-DFlash2", 1.1, "Accélération", "Brouillon DFlash 2 pour Qwen 3.6 35B-A3B (toutes versions)."),
 ]
 
 
@@ -255,7 +249,7 @@ def installes(telech):
             except (OSError, ValueError):
                 pass
         archis = " ".join(cfg.get("architectures") or [])
-        nature = "brouillon" if (cfg.get("speculators_model_type") or "Eagle" in archis) else \
+        nature = "brouillon" if (cfg.get("speculators_model_type") or "Eagle" in archis or "DFlash" in archis) else \
             ("embeddings" if re.search(r"Embedding|BertModel|XLMRobertaModel", archis + depot) else "modèle")
         incomplet = not configs or bool(glob.glob(os.path.join(d, "blobs", "*.incomplete")))
         etat = lire_etat(depot)

@@ -430,7 +430,7 @@ def repondre(messages, mode, verbeux=False, juge=None):
 # ---------------------------------------------------------------- commandes
 
 def metriques_vllm():
-    """Quelques compteurs Prometheus de vLLM (les noms varient selon les versions)."""
+    """Quelques compteurs Prometheus du moteur (vLLM ou SGLang ; les noms varient selon les versions)."""
     try:
         with vllm("/metrics", timeout=3) as r:
             brut = r.read().decode()
@@ -449,9 +449,9 @@ def metriques_vllm():
     def lire(*noms):
         return next((valeurs[n] for n in noms if n in valeurs), None)
     return {
-        "en_cours": lire("vllm:num_requests_running"),
-        "en_attente": lire("vllm:num_requests_waiting"),
-        "cache_kv": lire("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"),
+        "en_cours": lire("vllm:num_requests_running", "sglang:num_running_reqs"),
+        "en_attente": lire("vllm:num_requests_waiting", "sglang:num_queue_reqs"),
+        "cache_kv": lire("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "sglang:token_usage"),
     }
 
 
@@ -467,7 +467,7 @@ def cmd_statut():
     else:
         print("  nvidia-smi introuvable : pilote NVIDIA absent ?")
 
-    print("\n== Moteur local (vLLM) ==")
+    print("\n== Moteur local ==")
     if local_disponible():
         m = infos_modele()
         version = "?"
@@ -500,9 +500,9 @@ def cmd_statut():
 
 def cmd_bench(paralleles=16):
     if not local_disponible():
-        erreur("vLLM n'est pas pret (journalctl -u vllm -f).")
+        erreur("Le moteur local n'est pas pret (journalctl -u vllm -f).")
         return 1
-    print(f"Mesure de {infos_modele()['nom']} via vLLM")
+    print(f"Mesure de {infos_modele()['nom']}")
     msg = [{"role": "user", "content": "Ecris un long texte sur l'histoire de l'informatique."}]
     # ignore_eos + max_tokens : chaque requete genere exactement 256 tokens
     opts = {"max_tokens": 256, "ignore_eos": True}
@@ -544,9 +544,12 @@ def enregistrer_mesure(un_flux, paralleles):
     except OSError:
         pass
     spec = v.get("VLLM_SPECULATIF", "non")
-    ligne = "\t".join([time.strftime("%Y-%m-%d %H:%M"), infos_modele()["nom"], v.get("VLLM_REPARTITION", "tp"),
+    nom = infos_modele()["nom"]
+    if nom == "local":   # SGLang ne renvoie que le nom servi : celui de la configuration
+        nom = v.get("VLLM_MODELE") or nom
+    ligne = "\t".join([time.strftime("%Y-%m-%d %H:%M"), nom, v.get("VLLM_REPARTITION", "tp"),
                        "ngram" if spec == "oui" else spec, v.get("VLLM_ASYNC", "auto"),
-                       f"{un_flux:.1f}", f"{paralleles:.1f}"])
+                       f"{un_flux:.1f}", f"{paralleles:.1f}", v.get("VLLM_MOTEUR", "vllm")])
     try:
         with open(os.environ.get("IA_MESURES", "/var/lib/ia/mesures.tsv"), "a", encoding="utf-8") as f:
             f.write(ligne + "\n")

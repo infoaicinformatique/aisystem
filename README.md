@@ -2,7 +2,7 @@
 
 Système d'inférence IA dédié pour **Ubuntu Server 24.04** et **2 × NVIDIA RTX 5090** (64 Go de mémoire graphique au total).
 
-Un modèle open source tourne en local avec **vLLM**, réparti sur les deux cartes. **Claude** prend le relais dans le cloud quand il le faut. Tout se règle depuis une **console web**.
+Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, comparés sur votre machine), réparti sur les deux cartes. **Claude** prend le relais dans le cloud quand il le faut. Tout se règle depuis une **console web**.
 
 ## Ce qui est installé
 
@@ -11,6 +11,7 @@ Un modèle open source tourne en local avec **vLLM**, réparti sur les deux cart
 | Pilote NVIDIA « open » 570+ | Obligatoire pour les RTX 50xx (architecture Blackwell). |
 | Docker + NVIDIA Container Toolkit | vLLM tourne dans son image officielle. |
 | vLLM | Modèle coupé en deux, une moitié par carte (*tensor parallel* = 2), API compatible OpenAI sur le port 8000 (accessible seulement depuis la machine). |
+| SGLang (second moteur) | Même API, même port : choisi dans la console ou par `ia-comparer`, qui mesure les deux moteurs et garde le plus rapide. |
 | Mise à jour automatique de vLLM | Suit les versions stables de github.com/vllm-project/vllm, avec test et retour arrière. |
 | Console d'administration | `https://<machine>:8443` : état, modèle, performances, optimisations, mises à jour, journaux. |
 | Commande `ia` | Assistant en terminal : local par défaut, cloud en renfort. |
@@ -18,7 +19,7 @@ Un modèle open source tourne en local avec **vLLM**, réparti sur les deux cart
 | API distante | `https://<machine>/v1`, compatible OpenAI, protégée par clés (passerelle nginx). |
 | Statistiques Grafana | `https://<machine>:3001` : débit, latences, requêtes, cartes, système, sur 90 jours. |
 | Pare-feu | Console, API, Open WebUI, Grafana et SSH réservés aux réseaux privés ; tout le reste fermé. |
-| Alertes | Sur téléphone (ntfy, Telegram) ou par e-mail : panne de vLLM, carte absente ou trop chaude, disque plein, échecs. |
+| Alertes | Sur téléphone (ntfy, Telegram) ou par e-mail : panne du moteur d'inférence, carte absente ou trop chaude, disque plein, échecs. |
 
 ## Installation
 
@@ -339,22 +340,23 @@ sudo ia-alertes envoyer "Titre" "Message"
 
 ## Profils de modèle (64 Go de mémoire graphique)
 
-Tous les dépôts ont été vérifiés sur huggingface.co : ils sont publics et sans restriction d'accès.
+Modèles de 2026, tous vérifiés sur huggingface.co (publics, sans restriction d'accès). Les profils démarrent sur vLLM ; SGLang se choisit ensuite (voir « Deux moteurs »).
 
-| Profil | Modèle | Tient sur une carte | Pour quoi |
-|---|---|---|---|
-| `rapide` | Qwen3-30B-A3B (FP8, MoE) | non | Très rapide, adapté à beaucoup de requêtes en parallèle. |
-| `rapide-4bits` | Qwen3-30B-A3B-Instruct-2507 (4 bits, environ 17 Go) | **oui** | Le plus rapide, surtout en « une copie par carte ». Sans mode réflexion. |
-| `equilibre` (défaut) | Qwen3-32B (FP8) | non | Bon compromis entre qualité et vitesse. |
-| `equilibre-4bits` | Qwen3-32B (4 bits, environ 19 Go) | de justesse | Plus rapide que le FP8, légère perte de qualité. |
-| `equilibre-nvfp4` | Qwen3-32B (NVFP4, le format 4 bits natif des RTX 50xx) | de justesse | Expérimental : à valider avec la mesure des performances. |
-| `qualite` | Qwen2.5-72B-Instruct (AWQ 4 bits) | non | Meilleure qualité, plus lent. Cache KV en FP8 pour tenir 32k tokens. |
+| Profil | Modèle | Tient sur une carte | Accélération | Pour quoi |
+|---|---|---|---|---|
+| `rapide` | Qwen 3.6 35B-A3B (MoE, NVFP4) | **oui** | DFlash | Très rapide, adapté à beaucoup de requêtes en parallèle. |
+| `equilibre` (défaut) | Qwen 3.8 27B (FP8) | non | DFlash | La meilleure qualité pour deux cartes, mode réflexion, contexte jusqu'à 256k. |
+| `equilibre-4bits` | Qwen 3.8 27B (NVFP4, 4 bits natif RTX 50xx) | **oui** | DFlash | Plus rapide ; une copie par carte possible. |
+| `qualite` | Gemma 4 31B (NVFP4) | non | — | Multilingue, comprend les images et les documents scannés. |
+| `code` | Qwen3 Coder 30B-A3B (FP8) | non | — | Programmation et agents (appels d'outils), contexte 64k. |
+
+Les brouillons DFlash (environ 1 à 4 Go) sont téléchargés avec le profil. Les modèles de plus de 64 Go (Laguna S 2.1, gpt-oss-120b, Nemotron 3 Super) ne tiennent pas sur deux RTX 5090 et ne sont pas proposés.
 
 ## Gestion des modèles
 
 Console, onglet « Modèle & inférence », carte « Gestion des modèles » :
 - **Place sur le disque** : espace libre et modèles présents, avec leur taille réelle.
-- **Catalogue** : 17 modèles vérifiés, publics, qui tiennent sur les deux cartes. Généralistes (Qwen3-32B en FP8, 4 bits, NVFP4), rapides (Qwen3-30B-A3B, gpt-oss-20b), raisonnement, code, qualité (72B, Llama 3.3 70B), vision (Qwen3-VL, Gemma 3) et brouillons EAGLE-3. Un modèle sans assez de place est grisé.
+- **Catalogue** : 11 modèles de 2026 vérifiés, publics, qui tiennent sur les deux cartes. Généralistes (Qwen 3.8 27B en FP8 et NVFP4), rapides (Qwen 3.6 35B-A3B, Nemotron 3.5 Lightning, gpt-oss-20b), vision (Gemma 4 31B et 26B-A4B), code (Qwen3 Coder) et brouillons DFlash 2. Un modèle sans assez de place est grisé.
 - **Autre dépôt Hugging Face** : n'importe quel modèle, en saisissant son nom (Organisation/Modèle).
 - **Téléchargement en arrière-plan** : progression, débit, temps restant. Il peut être arrêté, puis repris là où il s'était arrêté. Un seul à la fois ; la console reste utilisable pendant ce temps.
 - **Suppression** d'un modèle inutilisé, qui libère réellement la place. Le modèle en service ne peut pas être supprimé.
@@ -381,12 +383,14 @@ Pour chaque modèle **déjà téléchargé** sur la machine, IA-Station calcule 
 
 | Préréglage | Pour | Réglages typiques |
 |---|---|---|
-| Équilibré | Usage courant | Contexte de 32k, cache en précision d'origine si la place le permet, EAGLE-3 ou MTP s'ils existent pour ce modèle |
-| Réactivité | Une personne à la fois | Modèle coupé sur les 2 cartes, décodage spéculatif (EAGLE-3, MTP, sinon n-gram), 16 requêtes au plus |
+| Équilibré | Usage courant | Contexte de 32k, cache en précision d'origine si la place le permet, DFlash, EAGLE-3 ou MTP s'ils existent pour ce modèle |
+| Réactivité | Une personne à la fois | Modèle coupé sur les 2 cartes, décodage spéculatif (DFlash, EAGLE-3, MTP, sinon n-gram), 16 requêtes au plus |
 | Débit | API, plusieurs utilisateurs | Une copie par carte si le modèle tient dans 32 Go, cache FP8, 256 requêtes, sans décodage spéculatif |
 | Long contexte | Gros documents | Le plus long contexte que le modèle et la mémoire permettent (au moins 2 à la fois), cache FP8 |
 
-Chaque préréglage indique combien de requêtes de 4 000 tokens tiennent en mémoire. Les préréglages impossibles ne sont pas proposés ; un modèle trop gros pour les cartes est signalé. Les options d'analyse du raisonnement et d'appel d'outils (API compatible OpenAI) sont ajoutées selon la famille du modèle (Qwen, Llama). Les brouillons EAGLE-3 téléchargés sont reconnus automatiquement.
+Chaque préréglage indique combien de requêtes de 4 000 tokens tiennent en mémoire. Les préréglages impossibles ne sont pas proposés ; un modèle trop gros pour les cartes est signalé. Les options d'analyse du raisonnement et d'appel d'outils (API compatible OpenAI) sont ajoutées selon la famille du modèle (Qwen, Gemma, gpt-oss, Llama), avec les noms propres à chaque moteur. Les brouillons DFlash et EAGLE-3 téléchargés sont reconnus automatiquement.
+
+Chaque préréglage existe pour **vLLM et pour SGLang** : un sélecteur « vLLM / SGLang » au-dessus des préréglages choisit le moteur avec lequel il est appliqué.
 
 Dans la console (onglet « Modèle & inférence », carte « Modèles installés ») :
 - **un clic applique un préréglage** : vLLM redémarre, et l'ancienne configuration revient toute seule si le modèle ne démarre pas ;
@@ -397,7 +401,7 @@ En ligne de commande :
 ia-prereglages
 ```
 ```bash
-sudo ia-prereglages appliquer <dépôt> <equilibre|reactivite|debit|long>
+sudo ia-prereglages appliquer <dépôt> <equilibre|reactivite|debit|long> [vllm|sglang]
 ```
 
 Ce sont des estimations : mesurez ensuite avec « Mesurer les performances » pour comparer.
@@ -408,13 +412,29 @@ Ces réglages se trouvent dans la console, onglet « Modèle & inférence », se
 
 | Réglage | Effet |
 |---|---|
-| **Répartition** | « Coupé sur les 2 cartes » (par défaut) : pour les modèles qui ne tiennent pas sur une carte. « Une copie par carte » : plus de synchronisation entre les cartes à chaque token, puisque les RTX 5090 n'ont pas de NVLink, et un débit total doublé. Le modèle doit tenir dans 32 Go, par exemple `rapide-4bits`. |
-| **Décodage spéculatif** | Le résultat est toujours identique. **EAGLE-3** : un petit modèle « brouillon » propose plusieurs tokens que le modèle principal valide, d'où un gain d'environ ×1,5 à ×2 pour un utilisateur seul ; le brouillon est prérempli selon le profil (brouillons Red Hat pour Qwen3). **n-gram** : utile pour les résumés et corrections d'un texte fourni. **MTP** : uniquement pour les modèles qui intègrent la prédiction multi-tokens. Le gain diminue quand beaucoup de requêtes arrivent en même temps. |
+| **Répartition** | « Coupé sur les 2 cartes » (par défaut) : pour les modèles qui ne tiennent pas sur une carte. « Une copie par carte » : plus de synchronisation entre les cartes à chaque token, puisque les RTX 5090 n'ont pas de NVLink, et un débit total doublé. Le modèle doit tenir dans 32 Go, par exemple `rapide` ou `equilibre-4bits`. |
+| **Décodage spéculatif** | Le résultat est toujours identique. **DFlash** (le plus rapide en 2026) : un brouillon « par blocs » propose 7 tokens d'un coup, que le modèle principal valide en une passe ; activé par les profils Qwen 3.6 et 3.8. **EAGLE-3** : un petit modèle « brouillon » propose plusieurs tokens, d'où un gain d'environ ×1,5 à ×2 pour un utilisateur seul. **n-gram** : utile pour les résumés et corrections d'un texte fourni. **MTP** : uniquement pour les modèles qui intègrent la prédiction multi-tokens. Le gain diminue quand beaucoup de requêtes arrivent en même temps. |
 | **Ordonnancement asynchrone** | Le processeur prépare l'étape suivante pendant que les cartes calculent. Actif par défaut depuis vLLM 0.14 ; la console permet de le couper. |
 | **Cache KV étendu à la mémoire vive** | Les contextes qui ne tiennent plus dans les cartes sont gardés en mémoire vive au lieu d'être recalculés. Les longues conversations, les documents relus et les débuts de requête communs (instructions système, n8n) répondent bien plus vite. « Automatique » (par défaut) prend la moitié de la mémoire vive, en laissant toujours 24 Go au système : par exemple 64 Go de cache pour 128 Go de mémoire vive. |
 | **Profils 4 bits** | Deux fois moins de données lues par token qu'en FP8. |
 
 **Mesurez après chaque changement.** Le bouton « Mesurer les performances » (ou `sudo ia bench`) enregistre le débit pour une requête et pour 16 en parallèle, avec la configuration du moment. La console affiche l'historique et met en évidence le meilleur résultat. La configuration la plus rapide dépend du modèle et de votre usage : un utilisateur seul, ou beaucoup de requêtes.
+
+## Deux moteurs : vLLM et SGLang
+
+vLLM (par défaut) et SGLang servent le même modèle avec la même API (port 8000, nom « local ») : Open WebUI, `ia`, l'API distante, Grafana et les alertes fonctionnent à l'identique avec l'un ou l'autre. Selon le modèle et l'usage, l'un est plus rapide que l'autre : SGLang l'est souvent avec beaucoup de requêtes qui partagent un début commun (agents, n8n), vLLM sur les modèles les plus récents.
+
+- **Console**, onglet « Modèle & inférence » : sélecteur « Moteur » dans les réglages, ou « vLLM / SGLang » au-dessus des préréglages. Chaque changement est testé, avec retour automatique si le moteur ne démarre pas.
+- **« Comparer les deux moteurs »** (console, ou `sudo ia-comparer`) : mesure le moteur en service, bascule sur l'autre avec le même préréglage, mesure, puis garde le plus rapide. Plusieurs minutes ; la première fois, l'image de SGLang (environ 15 Go) est téléchargée. Les deux mesures restent dans l'historique, avec le moteur indiqué.
+
+```bash
+sudo ia-comparer
+```
+```bash
+sudo ia-comparer --critere paralleles
+```
+
+Les réglages communs (contexte, mémoire, cache KV, répartition, décodage spéculatif, cache en mémoire vive) sont traduits pour chaque moteur. Les options avancées propres à chacun : `VLLM_ARGS_SUP` et `SGLANG_ARGS_SUP` dans `/etc/ia/vllm.conf`.
 
 ## Optimisations
 
@@ -476,7 +496,9 @@ Chaque nuit vers 4 h, la machine consulte la dernière version **stable** publi�
 - aucune requête n'est en cours ;
 - l'image Docker correspondante est publiée.
 
-Elle redémarre alors vLLM sur la nouvelle version et pose une question test. En cas d'échec, elle revient à l'ancienne version et ne retentera plus celle-ci. Pendant la bascule, de quelques minutes, `ia` passe par le cloud.
+Elle redémarre alors vLLM sur la nouvelle version et pose une question test. En cas d'échec, elle revient à l'ancienne version et ne retentera plus celle-ci. Pendant la bascule, de quelques minutes, `ia` passe par le cloud. Quand SGLang est le moteur en service, cette mise à jour attend qu'on revienne à vLLM.
+
+SGLang se met à jour avec les autres composants (console, onglet « Mises à jour », ou `sudo ia-maj-systeme --sglang`) : dernière version stable, image CUDA 13, test et retour arrière s'il est en service.
 
 À la main :
 ```bash

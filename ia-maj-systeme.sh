@@ -9,6 +9,7 @@
 #   ia-maj-systeme --sdk        SDK Python d'Anthropic (commande « ia »)
 #   ia-maj-systeme --stats      statistiques : Grafana, Prometheus (historique conserve)
 #   ia-maj-systeme --sglang     derniere version stable de SGLang (testee s'il est en service)
+#   ia-maj-systeme --services   services annexes : documents (embeddings, reranker) et voix
 #   ia-maj-systeme --tout       tout ce qui precede, dans le bon ordre
 #
 # Le pilote et le noyau ne sont actifs qu'apres un redemarrage : dans ce cas, la mise a jour
@@ -97,9 +98,14 @@ maj_webui() {
   docker rm -f open-webui >/dev/null 2>&1 || true
   docker run -d --name open-webui --network host --restart always \
     -e PORT=3000 -e ENABLE_OLLAMA_API=false \
-    -e OPENAI_API_BASE_URL=http://127.0.0.1:8000/v1 -e OPENAI_API_KEY=local \
+    -e OPENAI_API_BASE_URL=http://127.0.0.1:8100/v1 -e OPENAI_API_KEY=local \
     -v open-webui:/app/backend/data ghcr.io/open-webui/open-webui:main >/dev/null
   echo "Open WebUI a jour (conversations conservees)."
+}
+
+maj_services() {
+  etape "Services annexes (documents, voix)"
+  "$BIN/ia-services" maj || echo "Services annexes : voir les messages ci-dessus."
 }
 
 maj_sglang() {
@@ -175,13 +181,14 @@ case "${1:-}" in
   --sdk) maj_sdk ;;
   --stats) maj_stats ;;
   --sglang) maj_sglang ;;
+  --services) maj_services ;;
   --tout)
     # D'abord ce qui a son propre retour arriere (et dont les images Docker rempliraient le point
     # de retour), puis le point de retour et le systeme, le noyau et le pilote
-    maj_sdk; maj_webui; maj_stats; maj_vllm; maj_sglang; maj_systeme; maj_pilote
+    maj_sdk; maj_webui; maj_stats; maj_services; maj_vllm; maj_sglang; maj_systeme; maj_pilote
     verifier >/dev/null
     etape "Termine"
     redemarrage_requis && echo "Redemarrez la machine pour activer le nouveau noyau ou pilote." || echo "Tout est a jour."
     ;;
-  *) sed -n '2,14p' "$0"; exit 1 ;;
+  *) sed -n '2,15p' "$0"; exit 1 ;;
 esac

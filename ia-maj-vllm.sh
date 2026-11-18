@@ -34,6 +34,10 @@ basculer() { fixer VLLM_IMAGE "$1"; redemarrer_et_verifier; }   # basculer <imag
 
 ACTUELLE=${VLLM_IMAGE##*:}
 
+if [ "$MODE" != --verifier ] && ! verrou_moteur; then
+  etat "réglage automatique ou comparaison en cours : mise à jour de vLLM reportée"; exit 0
+fi
+
 # SGLang en service : la nouvelle version de vLLM ne pourrait pas etre testee avec le modele
 if [ "${VLLM_MOTEUR:-vllm}" = sglang ] && [ "$MODE" != --verifier ]; then
   etat "SGLang en service : mise a jour de vLLM reportee (elle reprend quand vLLM est de nouveau le moteur)"; exit 0

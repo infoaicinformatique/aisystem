@@ -9,7 +9,15 @@
 set -euo pipefail
 # shellcheck source=/dev/null
 . "${IA_VLLM_CONF:-/etc/ia/vllm.conf}"
+# Second modele (option « deux modeles », service vllm2) : ses reglages s'ajoutent a ceux du principal
+# (meme image, memes mises a jour) et le placent sur la seconde carte, port 8001.
+# shellcheck source=/dev/null
+[ -n "${IA_VLLM_INSTANCE:-}" ] && . "$IA_VLLM_INSTANCE"
 MOTEUR=${VLLM_MOTEUR:-vllm}
+CONTENEUR=${VLLM_CONTENEUR:-vllm}
+PORT_HOTE=${VLLM_PORT:-8000}
+NOM_SERVI=${VLLM_NOM_SERVI:-local}
+GPUS=${VLLM_GPUS:-all}   # all, ou device=0 / device=1 en mode deux modeles
 
 ENV_FICHIER=()
 [ -f /etc/ia/vllm.env ] && ENV_FICHIER=(--env-file /etc/ia/vllm.env)   # HF_TOKEN eventuel
@@ -63,9 +71,9 @@ if [ "$MOTEUR" = sglang ]; then
   # Cache hierarchique : la memoire vive prolonge le cache de prefixes (taille par carte en Go)
   [ "$KV_RAM" != non ] && OPTS+=(--enable-hierarchical-cache --hicache-size $(( KV_RAM / CARTES )))
   # shellcheck disable=SC2086  # SGLANG_ARGS_SUP contient plusieurs options
-  exec docker run --rm --name vllm --gpus all --ipc=host \
+  exec docker run --rm --name "$CONTENEUR" --gpus "$GPUS" --ipc=host \
     --ulimit memlock=-1 --ulimit stack=67108864 \
-    -p 127.0.0.1:8000:8000 \
+    -p "127.0.0.1:$PORT_HOTE:8000" \
     -e NCCL_P2P_DISABLE=1 \
     "${ENV_FICHIER[@]}" \
     -v /opt/ia/huggingface:/root/.cache/huggingface \
@@ -75,7 +83,7 @@ if [ "$MOTEUR" = sglang ]; then
     --entrypoint python3 "${SGLANG_IMAGE:-lmsysorg/sglang:v0.5.23-cu130}" -m sglang.launch_server \
     --model-path "$VLLM_MODELE" \
     --host 0.0.0.0 --port 8000 \
-    --served-model-name local \
+    --served-model-name "$NOM_SERVI" \
     --context-length "$VLLM_MAX_LEN" \
     --enable-metrics \
     --disable-custom-all-reduce \
@@ -110,9 +118,9 @@ fi
 # --ulimit : memoire verrouillable illimitee (tampons « pinned » de CUDA et NCCL), pile large.
 # Caches persistants : la compilation torch.compile / Triton / FlashInfer
 # ne sont refaits qu'au changement de modele ou de version -> redemarrages bien plus rapides.
-exec docker run --rm --name vllm --gpus all --ipc=host \
+exec docker run --rm --name "$CONTENEUR" --gpus "$GPUS" --ipc=host \
   --ulimit memlock=-1 --ulimit stack=67108864 \
-  -p 127.0.0.1:8000:8000 \
+  -p "127.0.0.1:$PORT_HOTE:8000" \
   -e NCCL_P2P_DISABLE=1 \
   "${ENV_FICHIER[@]}" \
   -v /opt/ia/huggingface:/root/.cache/huggingface \
@@ -121,7 +129,7 @@ exec docker run --rm --name vllm --gpus all --ipc=host \
   -v /opt/ia/cache/triton:/root/.triton \
   --entrypoint vllm "$VLLM_IMAGE" serve "$VLLM_MODELE" \
   --host 0.0.0.0 --port 8000 \
-  --served-model-name local \
+  --served-model-name "$NOM_SERVI" \
   --max-model-len "$VLLM_MAX_LEN" \
   --gpu-memory-utilization "$VLLM_GPU_MEM" \
   --enable-prefix-caching \

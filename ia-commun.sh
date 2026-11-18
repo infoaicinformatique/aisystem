@@ -39,3 +39,11 @@ redemarrer_et_verifier() {
   systemctl restart vllm
   attendre_pret "${IA_DELAI_CHARGEMENT:-1800}" && tester
 }
+
+# Une seule operation longue a la fois sur le moteur (reglage automatique, comparaison,
+# mise a jour de vLLM) : verrou_moteur echoue si une autre est en cours.
+VERROU_MOTEUR=${IA_VERROU_MOTEUR:-/run/lock/ia-moteur.lock}
+verrou_moteur() {
+  exec 9>"$VERROU_MOTEUR"
+  flock -n 9
+}

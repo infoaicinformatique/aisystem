@@ -203,10 +203,18 @@ def infos_depot(depot):
 
 
 def en_service():
-    c = lire_conf(CONF)
-    actifs = {c.get("VLLM_MODELE", "")}
-    if c.get("VLLM_SPECULATIF") == "eagle3" and c.get("VLLM_SPEC_BROUILLON"):
-        actifs.add(c["VLLM_SPEC_BROUILLON"])
+    """Modeles utilises : principal et son brouillon, second modele, services des documents."""
+    actifs = set()
+    station = lire_conf(os.path.join(os.path.dirname(CONF), "station.conf"))
+    confs = [lire_conf(CONF)]
+    if station.get("IA_DEUX_MODELES") == "oui":
+        confs.append(lire_conf(os.path.join(os.path.dirname(CONF), "vllm2.conf")))
+    for c in confs:
+        actifs.add(c.get("VLLM_MODELE", ""))
+        if c.get("VLLM_SPECULATIF") in ("eagle3", "dflash") and c.get("VLLM_SPEC_BROUILLON"):
+            actifs.add(c["VLLM_SPEC_BROUILLON"])
+    if station.get("IA_RAG", "oui") == "oui":
+        actifs |= {"Qwen/Qwen3-Embedding-0.6B", "BAAI/bge-reranker-v2-m3"}
     return actifs - {""}
 
 

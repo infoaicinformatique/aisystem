@@ -122,6 +122,28 @@ else
   note ECHEC "$NOM_MOTEUR pret" "ne repond pas sur $VLLM (chargement en cours ? journalctl -u vllm -f)"
 fi
 
+# ------------------------------------------------------------------ routeur et services annexes
+section "Routeur, second modele, documents, voix"
+SANTE=$(curl -s -m 20 http://127.0.0.1:8100/sante 2>/dev/null)
+if [ -z "$SANTE" ]; then
+  note ECHEC "Routeur local" "ne repond pas (systemctl status ia-routeur) : API distante et Open WebUI sans modele"
+else
+  note OK "Routeur local" "127.0.0.1:8100"
+  for s in "second:Second modele" "embeddings:Embeddings" "reranker:Reranker" "voix:Voix"; do
+    e=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get(sys.argv[2], "?"))' "$SANTE" "${s%%:*}" 2>/dev/null)
+    case "$e" in
+      ok) note OK "${s#*:}" "pret" ;;
+      desactive) note INFO "${s#*:}" "desactive" ;;
+      *) note ATTENTION "${s#*:}" "$e (premier demarrage : telechargement en cours ?)" ;;
+    esac
+  done
+  if [ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("embeddings"))' "$SANTE")" = ok ]; then
+    DIM=$(curl -s -m 60 http://127.0.0.1:8100/v1/embeddings -H 'Content-Type: application/json' -d '{"input":"essai"}' \
+      | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))' 2>/dev/null)
+    [ -n "$DIM" ] && note OK "Embeddings : essai" "vecteur de $DIM dimensions" || note ECHEC "Embeddings : essai" "pas de reponse valide"
+  fi
+fi
+
 # ------------------------------------------------------------------ services
 section "Services"
 PORT_CONSOLE=${IA_CONSOLE_PORT:-8443}

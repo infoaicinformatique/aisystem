@@ -43,7 +43,8 @@ ICI="$(cd "$(dirname "$0")" && pwd)"
 SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
-         ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh)
+         ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
+         ia-routeur.py ia-services.sh ia-deux-modeles.sh)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -106,6 +107,11 @@ IA_STATS="$( [ "$STATS" = 1 ] && echo oui || echo non )"
 IA_SSH_CLES_SEULEMENT="non"
 # Onduleur : arret propre apres ce nombre de minutes sur batterie (0 = a la batterie faible)
 IA_ONDULEUR_DELAI="5"
+# Documents (embeddings + reranker sur le processeur) et voix (dictee + lecture) : oui | non
+IA_RAG="oui"
+IA_VOIX="non"
+# Deux modeles en meme temps, une carte chacun (ia-deux-modeles) : oui | non
+IA_DEUX_MODELES="non"
 EOF
 elif [ -n "$LIMITE_W" ] && [ "$DRY" = 0 ]; then
   sed -i "s/^IA_LIMITE_W=.*/IA_LIMITE_W=\"$LIMITE_W\"/" /etc/ia/station.conf
@@ -117,6 +123,11 @@ if [ "$DRY" = 0 ] && ! grep -q '^IA_PAREFEU=' /etc/ia/station.conf; then
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_SSH_CLES_SEULEMENT=' /etc/ia/station.conf; then
   printf '%s\n' 'IA_SSH_CLES_SEULEMENT="non"' 'IA_ONDULEUR_DELAI="5"' >> /etc/ia/station.conf
+fi
+if [ "$DRY" = 0 ] && ! grep -q '^IA_RAG=' /etc/ia/station.conf; then
+  printf '%s\n' '# Documents (embeddings + reranker sur le processeur) et voix (dictee + lecture) : oui | non' \
+    'IA_RAG="oui"' 'IA_VOIX="non"' '# Deux modeles en meme temps, une carte chacun (ia-deux-modeles) : oui | non' \
+    'IA_DEUX_MODELES="non"' >> /etc/ia/station.conf
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_STATS=' /etc/ia/station.conf; then
   printf '%s\n' '# Statistiques Grafana (https://<machine>:3001)' "IA_STATS=\"$( [ "$STATS" = 1 ] && echo oui || echo non )\"" >> /etc/ia/station.conf
@@ -314,7 +325,7 @@ EOF
 EOF
 fi
 run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer; do
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer ia-diagnostic ia-services ia-deux-modeles; do
   run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
 done
 run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
@@ -323,7 +334,9 @@ run install -m 755 /opt/ia-station/ia-metriques.py /usr/local/bin/ia-metriques
 run install -m 755 /opt/ia-station/ia-prereglages.py /usr/local/bin/ia-prereglages
 run install -m 755 /opt/ia-station/ia-modeles.py /usr/local/bin/ia-modeles
 run install -m 755 /opt/ia-station/ia-sauvegarde.py /usr/local/bin/ia-sauvegarde
-run mkdir -p /opt/ia/huggingface /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
+run install -m 755 /opt/ia-station/ia-regler.py /usr/local/bin/ia-regler
+run install -m 755 /opt/ia-station/ia-routeur.py /usr/local/bin/ia-routeur
+run mkdir -p /opt/ia/huggingface/hub /opt/ia/voix /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
 # Mise a niveau d'une installation anterieure : reglages du second moteur
 if [ "$DRY" = 0 ] && [ -f /etc/ia/vllm.conf ] && ! grep -q '^VLLM_MOTEUR=' /etc/ia/vllm.conf; then
   printf '%s\n' 'VLLM_MOTEUR="vllm"' 'SGLANG_IMAGE="lmsysorg/sglang:v0.5.23-cu130"' 'SGLANG_IMAGE_PRECEDENTE=""' 'SGLANG_ARGS_SUP=""' >> /etc/ia/vllm.conf
@@ -343,6 +356,40 @@ ExecStop=/usr/bin/docker stop -t 30 vllm
 Restart=on-failure
 RestartSec=30
 TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target
+EOF
+# Second modele (option « deux modeles ») : active par ia-deux-modeles ; suit les redemarrages de vllm
+ecrire /etc/systemd/system/vllm2.service <<'EOF'
+[Unit]
+Description=IA-Station : second modele (option deux modeles, seconde carte)
+After=docker.service vllm.service
+Requires=docker.service
+PartOf=vllm.service
+
+[Service]
+Environment=IA_VLLM_INSTANCE=/etc/ia/vllm2.conf
+ExecStartPre=-/usr/bin/docker rm -f vllm2
+ExecStart=/usr/local/bin/ia-vllm-lancer
+ExecStop=/usr/bin/docker stop -t 30 vllm2
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target
+EOF
+# Routeur local : un point d'entree pour les modeles et services, comptage des tokens par cle
+ecrire /etc/systemd/system/ia-routeur.service <<'EOF'
+[Unit]
+Description=IA-Station : routeur local (modeles, documents, voix, consommation par cle)
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/ia-routeur
+Restart=always
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
@@ -485,6 +532,8 @@ run systemctl enable --now ia-maj-vllm.timer
 run systemctl enable --now ia-instantane-surveiller.timer
 run systemctl enable --now ia-alertes.timer
 run systemctl enable --now ia-api-verifier.timer
+run systemctl enable ia-routeur.service
+run systemctl restart ia-routeur.service
 
 if [ "$DRY" = 0 ] && ! grep -q '^VLLM_MODELE="..*"' /etc/ia/vllm.conf; then
   /usr/local/bin/ia-modele "$PROFIL" >/dev/null
@@ -543,6 +592,14 @@ fi
 if [ "$WEBUI" = 1 ]; then
   etape "Interface web Open WebUI (http://localhost:3000), branchee sur vLLM"
   run /usr/local/bin/ia-maj-systeme --webui
+fi
+
+etape "Services annexes : documents (embeddings, reranker) et voix, branches sur Open WebUI"
+if [ "$DRY" = 1 ]; then
+  note "[simulation] ia-services appliquer"
+else
+  # Un echec (reseau, Hugging Face) ne bloque pas l'installation : la console permet de reessayer
+  /usr/local/bin/ia-services appliquer || note "Services annexes incomplets : console, onglet Optimisation, ou sudo ia-services appliquer"
 fi
 
 # ------------------------------------------------------------------ optimisations

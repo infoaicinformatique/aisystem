@@ -20,6 +20,11 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Statistiques Grafana | `https://<machine>:3001` : débit, latences, requêtes, cartes, système, sur 90 jours. |
 | Pare-feu | Console, API, Open WebUI, Grafana et SSH réservés aux réseaux privés ; tout le reste fermé. |
 | Alertes | Sur téléphone (ntfy, Telegram) ou par e-mail : panne du moteur d'inférence, carte absente ou trop chaude, disque plein, échecs. |
+| Routeur local | Une seule adresse (127.0.0.1:8100) pour les modèles et les services : choisit le modèle selon la requête, compte les tokens par clé et applique les quotas. |
+| Documents | Embeddings Qwen3 et reranker multilingue, sur le processeur : recherche dans les fichiers d'Open WebUI et `/v1/embeddings`, `/v1/rerank` dans l'API. |
+| Voix (option) | Dictée (Whisper) et lecture à voix haute (Kokoro, voix française) dans Open WebUI et l'API. |
+| Deux modèles (option) | Un modèle par carte, par exemple discussion et code, servis en même temps. |
+| Diagnostic et réglage automatique | Un rapport complet à envoyer en cas de problème ; un réglage qui essaie les options et garde la plus rapide. |
 
 ## Installation
 
@@ -168,7 +173,7 @@ sudo ia-console --definir-mot-de-passe
 
 ## API distante
 
-Les autres machines du réseau accèdent au modèle par une API **compatible OpenAI** : `https://<machine>/v1`, avec le nom de modèle `local`.
+Les autres machines du réseau accèdent au modèle par une API **compatible OpenAI** : `https://<machine>/v1`, avec le nom de modèle `local`. Un autre nom de modèle (par exemple `gpt-4o` réglé dans un outil) est envoyé au modèle principal. Avec l'option « deux modèles », le second est accessible sous son propre nom. L'API sert aussi les embeddings (`/v1/embeddings`), le reranking (`/v1/rerank`, format Cohere et Jina) et, si la voix est activée, `/v1/audio/transcriptions` et `/v1/audio/speech`.
 
 **Sécurité :**
 - vLLM reste fermé au réseau ;
@@ -192,14 +197,20 @@ curl --cacert ia-station.crt https://<machine>/v1/chat/completions \
 **Limites par clé** (à la création, ou à tout moment dans la liste des clés) :
 - **requêtes par minute** : sans limite (par défaut), 600, 60 ou 10. Au-delà, l'API répond par une erreur 429 au format OpenAI, que les bibliothèques clientes savent réessayer ;
 - **expiration** : jamais, 7 jours, 30 jours, 90 jours ou 1 an. Une clé expirée est désactivée dans l'heure. Un bouton la prolonge de 30 jours ;
-- **utilisation** : requêtes sur 24 heures et sur 30 jours, dernière utilisation, requêtes refusées par la limite. Grafana trace aussi les requêtes de chaque clé (partie « API distante »).
+- **quotas de tokens** : par jour et par mois (question et réponse comptées). Au-delà, l'API répond 429 `quota_exceeded` jusqu'au jour ou au mois suivant ;
+- **utilisation** : requêtes sur 24 heures et sur 30 jours, tokens du jour et du mois, dernière utilisation, requêtes refusées. Grafana trace les requêtes et les tokens de chaque clé et de chaque modèle (partie « API distante »).
+
+Les tokens sont comptés par le routeur local, y compris en streaming. Les appels faits depuis la machine (Open WebUI, `ia`) sont comptés sous le nom `local`, sans quota.
 
 En ligne de commande :
 ```bash
-sudo ia-api cle-creer n8n --limite normale --expire 90
+sudo ia-api cle-creer n8n --limite normale --expire 90 --quota-jour 2000000
 ```
 ```bash
 sudo ia-api usage
+```
+```bash
+sudo ia-api conso
 ```
 
 Le streaming fonctionne. Pour les outils qui refusent les certificats auto-signés, un accès HTTP non chiffré (port 8080) peut être activé : réservez-le à un réseau de confiance, car les clés y circulent en clair. Si l'adresse IP de la machine change, régénérez le certificat depuis la console.
@@ -435,6 +446,79 @@ sudo ia-comparer --critere paralleles
 ```
 
 Les réglages communs (contexte, mémoire, cache KV, répartition, décodage spéculatif, cache en mémoire vive) sont traduits pour chaque moteur. Les options avancées propres à chacun : `VLLM_ARGS_SUP` et `SGLANG_ARGS_SUP` dans `/etc/ia/vllm.conf`.
+
+## Deux modèles en même temps
+
+Option désactivée par défaut. Elle place un modèle par carte : par exemple le modèle de discussion (`local`) sur la carte 1, et Qwen3 Coder ou Gemma 4 sur la carte 2. Open WebUI propose les deux modèles, et l'API les accepte par leur nom.
+
+Chaque modèle doit tenir dans 32 Go : versions 4 bits (NVFP4) ou MoE, par exemple les profils `rapide` et `equilibre-4bits`, Gemma 4 26B-A4B, gpt-oss-20b. Console, onglet « Modèle & inférence », carte « Deux modèles en même temps » : choisissez le second modèle parmi ceux installés et son nom. Si l'un des deux ne démarre pas, la configuration à un seul modèle revient toute seule.
+
+```bash
+sudo ia-deux-modeles activer Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8 code
+```
+```bash
+sudo ia-deux-modeles desactiver
+```
+
+## Réglage automatique
+
+Le réglage automatique essaie, un par un, plusieurs réglages du modèle en service :
+- répartition sur les cartes ;
+- décodage spéculatif : aucun, DFlash, EAGLE-3, MTP, n-gram ;
+- nombre de tokens proposés ;
+- cache KV en précision d'origine ou en FP8.
+
+Il mesure chaque essai avec `ia bench` et garde le plus rapide. Un réglage n'est retenu que s'il fait mieux d'au moins 3 %, la marge de mesure. Le moteur redémarre à chaque essai, ce qui prend 20 à 60 minutes : le mieux est de le planifier pour la nuit. Le critère dépend de votre usage : un utilisateur à la fois, beaucoup de requêtes en parallèle, ou les deux. Le rapport s'affiche dans la console, onglet « Modèle & inférence ».
+
+```bash
+sudo ia-regler --planifier 02:30 --critere equilibre
+```
+```bash
+sudo ia-regler --critere un_flux
+```
+```bash
+ia-regler --etat
+```
+
+## Documents (recherche dans vos fichiers)
+
+Activé par défaut. Deux services tournent sur le processeur, sans prendre de mémoire graphique au modèle, pour environ 5 Go de mémoire vive :
+- les embeddings **Qwen3-Embedding-0.6B** ;
+- le reranker **bge-reranker-v2-m3**, multilingue.
+
+Open WebUI est réglé tout seul pour s'en servir, avec la recherche hybride (sens et mots-clés). Les passages retrouvés dans vos PDF et bases de connaissances sont bien plus pertinents qu'avec son modèle intégré, surtout en français. Après l'activation, réindexez les bases de connaissances existantes : Open WebUI, Administration, Documents.
+
+L'API distante propose les mêmes services, par exemple pour n8n : `/v1/embeddings` et `/v1/rerank`.
+
+## Voix
+
+Option désactivée par défaut, à activer dans la console, onglet « Optimisation », carte « Documents et voix ». Elle utilise environ 3 Go de mémoire vive :
+- **dictée** avec Whisper large-v3-turbo ;
+- **lecture à voix haute** avec Kokoro et une voix française.
+
+Les deux sont branchées sur le micro et le haut-parleur d'Open WebUI. Dans l'API, ce sont `/v1/audio/transcriptions` (modèle `whisper-1` accepté) et `/v1/audio/speech` (`tts-1`).
+
+```bash
+sudo ia-services etat
+```
+```bash
+sudo ia-services appliquer
+```
+
+## Rapport de diagnostic
+
+En cas de problème, créez un rapport : console, onglet « Journaux », bouton « Créer un rapport ». Téléchargez-le, puis envoyez-le. Il contient :
+- la machine ;
+- les cartes : pilote, liaisons PCIe, erreurs Xid ;
+- le moteur : réglages, version, modèle servi, mesures ;
+- les services, les journaux, le pare-feu et les mises à jour ;
+- une recette rapide.
+
+Les mots de passe, clés d'API, jetons Hugging Face et jetons d'alerte sont masqués.
+
+```bash
+sudo ia-diagnostic
+```
 
 ## Optimisations
 

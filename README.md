@@ -53,6 +53,7 @@ Les fichiers sources sont dans l'ISO (dossier `/ia-station`) et, sur la machine 
 ```bash
 ./fabriquer-iso.sh ubuntu-24.04.5-live-server-amd64.iso
 ```
+À chaque modification envoyée sur GitHub, des vérifications automatiques s'exécutent (onglet « Actions » du dépôt) : syntaxe et analyse des scripts, compilation du Python, tableau de bord Grafana, JavaScript de la console, fichiers nécessaires à l'ISO.
 
 ## Recette : vérifier que tout fonctionne
 
@@ -187,6 +188,19 @@ curl --cacert ia-station.crt https://<machine>/v1/chat/completions \
   -d '{"model": "local", "messages": [{"role": "user", "content": "Bonjour"}]}'
 ```
 
+**Limites par clé** (à la création, ou à tout moment dans la liste des clés) :
+- **requêtes par minute** : sans limite (par défaut), 600, 60 ou 10. Au-delà, l'API répond par une erreur 429 au format OpenAI, que les bibliothèques clientes savent réessayer ;
+- **expiration** : jamais, 7 jours, 30 jours, 90 jours ou 1 an. Une clé expirée est désactivée dans l'heure. Un bouton la prolonge de 30 jours ;
+- **utilisation** : requêtes sur 24 heures et sur 30 jours, dernière utilisation, requêtes refusées par la limite. Grafana trace aussi les requêtes de chaque clé (partie « API distante »).
+
+En ligne de commande :
+```bash
+sudo ia-api cle-creer n8n --limite normale --expire 90
+```
+```bash
+sudo ia-api usage
+```
+
 Le streaming fonctionne. Pour les outils qui refusent les certificats auto-signés, un accès HTTP non chiffré (port 8080) peut être activé : réservez-le à un réseau de confiance, car les clés y circulent en clair. Si l'adresse IP de la machine change, régénérez le certificat depuis la console.
 
 En ligne de commande :
@@ -252,6 +266,42 @@ sudo ia-parefeu etat
 sudo ia-parefeu desactiver
 ```
 
+## SSH
+
+Toujours appliqué :
+- connexion directe en `root` interdite ;
+- 3 essais par connexion, 30 secondes pour s'identifier ;
+- au-delà de 6 nouvelles connexions par minute depuis une même adresse, le pare-feu refuse les suivantes. Cela suffit à décourager les robots qui essaient des mots de passe.
+
+Le plus sûr : **la connexion par clé uniquement** (console, onglet « Sécurité & alertes », carte « SSH ») :
+1. Sur votre ordinateur, créez une clé si vous n'en avez pas :
+   ```bash
+   ssh-keygen -t ed25519
+   ```
+2. Collez le contenu de `~/.ssh/id_ed25519.pub` dans la console, puis cliquez sur « Autoriser cette clé ».
+3. Cochez « Connexion par clé uniquement », puis cliquez sur « Appliquer ».
+
+Pour ne jamais vous enfermer dehors, ce réglage est refusé tant qu'aucune clé n'est autorisée, et la dernière clé ne peut pas être retirée tant qu'il est actif. La console affiche aussi le nombre de tentatives de connexion échouées sur 24 heures.
+
+## Onduleur
+
+Avec un onduleur branché en USB, une coupure de courant n'éteint plus la machine brutalement, en pleine écriture :
+1. l'installation détecte l'onduleur toute seule (NUT, Network UPS Tools) ;
+2. au passage sur batterie, une alerte vous prévient ;
+3. si le courant n'est pas revenu au bout de 5 minutes (réglable, ou « à la batterie faible »), vLLM s'arrête proprement puis la machine s'éteint ;
+4. si le courant revient avant, rien ne se passe.
+
+La console (onglet « Sécurité & alertes », carte « Onduleur ») affiche l'état : secteur ou batterie, charge, autonomie, puissance demandée. Grafana garde l'historique (partie « Onduleur »). Les alertes signalent aussi une batterie à remplacer ou une communication perdue avec l'onduleur.
+
+Pour que la machine redémarre seule au retour du courant, réglez le BIOS de la carte mère : « Restore on AC power loss » (ou « AC Back ») sur « Power On ».
+
+Onduleur branché après l'installation : bouton « Détecter un onduleur ». Onduleur réseau (SNMP) ou série :
+```bash
+sudo ia-onduleur configurer --pilote snmp-ups --port 192.168.1.50
+```
+
+Testé avec le simulateur de NUT : une coupure courte n'arrête rien, une coupure longue déclenche l'arrêt propre.
+
 ## Alertes
 
 IA-Station vérifie la machine toutes les 2 minutes et vous prévient sur votre téléphone ou par e-mail :
@@ -266,6 +316,8 @@ IA-Station vérifie la machine toutes les 2 minutes et vous prévient sur votre 
 | Mise à jour de vLLM ratée | immédiatement |
 | Recette avec au moins un échec | immédiatement |
 | Mises à jour du noyau ou du pilote en attente | rappel chaque semaine |
+| Coupure de courant (machine sur batterie de l'onduleur) | immédiatement, rappel toutes les 10 minutes |
+| Onduleur injoignable, ou batterie de l'onduleur à remplacer | après 5 minutes ; rappel chaque semaine pour la batterie |
 | Redémarrage nécessaire depuis plus d'un jour | rappel tous les 3 jours |
 
 Un problème qui dure est rappelé toutes les 6 heures, et son retour à la normale est annoncé.
@@ -359,6 +411,7 @@ Ces réglages se trouvent dans la console, onglet « Modèle & inférence », se
 | **Répartition** | « Coupé sur les 2 cartes » (par défaut) : pour les modèles qui ne tiennent pas sur une carte. « Une copie par carte » : plus de synchronisation entre les cartes à chaque token, puisque les RTX 5090 n'ont pas de NVLink, et un débit total doublé. Le modèle doit tenir dans 32 Go, par exemple `rapide-4bits`. |
 | **Décodage spéculatif** | Le résultat est toujours identique. **EAGLE-3** : un petit modèle « brouillon » propose plusieurs tokens que le modèle principal valide, d'où un gain d'environ ×1,5 à ×2 pour un utilisateur seul ; le brouillon est prérempli selon le profil (brouillons Red Hat pour Qwen3). **n-gram** : utile pour les résumés et corrections d'un texte fourni. **MTP** : uniquement pour les modèles qui intègrent la prédiction multi-tokens. Le gain diminue quand beaucoup de requêtes arrivent en même temps. |
 | **Ordonnancement asynchrone** | Le processeur prépare l'étape suivante pendant que les cartes calculent. Actif par défaut depuis vLLM 0.14 ; la console permet de le couper. |
+| **Cache KV étendu à la mémoire vive** | Les contextes qui ne tiennent plus dans les cartes sont gardés en mémoire vive au lieu d'être recalculés. Les longues conversations, les documents relus et les débuts de requête communs (instructions système, n8n) répondent bien plus vite. « Automatique » (par défaut) prend la moitié de la mémoire vive, en laissant toujours 24 Go au système : par exemple 64 Go de cache pour 128 Go de mémoire vive. |
 | **Profils 4 bits** | Deux fois moins de données lues par token qu'en FP8. |
 
 **Mesurez après chaque changement.** Le bouton « Mesurer les performances » (ou `sudo ia bench`) enregistre le débit pour une requête et pour 16 en parallèle, avec la configuration du moment. La console affiche l'historique et met en évidence le meilleur résultat. La configuration la plus rapide dépend du modèle et de votre usage : un utilisateur seul, ou beaucoup de requêtes.

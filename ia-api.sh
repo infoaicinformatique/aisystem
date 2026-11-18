@@ -3,13 +3,20 @@
 #
 #   ia-api appliquer             (re)genere la configuration nginx depuis /etc/ia/station.conf
 #   ia-api cles                  liste les cles (noms et debut de la cle)
-#   ia-api cle-creer <nom>       cree une cle et l'affiche (une seule fois)
+#   ia-api cle-creer <nom> [--expire <jours>] [--limite lente|normale|rapide|illimitee]
+#                                cree une cle et l'affiche (une seule fois)
+#   ia-api cle-modifier <nom> [--expire <jours>|jamais] [--limite ...]
+#   ia-api usage [--json]        requetes par cle (24 h, 30 jours, derniere utilisation, refus)
+#   ia-api verifier              desactive les cles expirees (lance chaque heure)
 #   ia-api cle-supprimer <nom>   revoque une cle immediatement
 #   ia-api certificat            regenere le certificat HTTPS (adresses IP actuelles incluses)
 #
 # vLLM reste en ecoute sur 127.0.0.1:8000 (commande ia, Open WebUI, scripts locaux).
 # La passerelle n'expose que /v1/* et /health, uniquement avec une cle valide
 # (en-tete « Authorization: Bearer <cle> »), en streaming, et journalise le nom de la cle.
+# Chaque cle peut avoir une date d'expiration et une limite de requetes par minute :
+#   lente 10/min, normale 60/min, rapide 600/min, illimitee (par defaut). Au-dela : erreur 429.
+# Fichier des cles (api-cles.tsv) : nom, cle, date de creation, expiration (AAAA-MM-JJ ou « jamais »), limite.
 #
 # Reglages (/etc/ia/station.conf) :
 #   IA_API         oui | non   passerelle active (defaut : oui ; sans cle creee, tout est refuse)
@@ -40,16 +47,39 @@ parefeu() { # les ports ouverts suivent la configuration de l'API
   return 0
 }
 
-ecrire_carte() { # table « en-tete Authorization -> nom de la cle » lue par nginx
-  local nom cle
+NIVEAUX="lente normale rapide"
+debit() { case "$1" in lente) echo 10r/m ;; normale) echo 60r/m ;; rapide) echo 600r/m ;; esac; }
+rafale() { case "$1" in lente) echo 5 ;; normale) echo 20 ;; rapide) echo 100 ;; esac; }
+
+carte_attendue() { # table « en-tete Authorization -> nom de la cle », sans les cles expirees
+  local nom cle _date expire _lim aujourdhui
+  aujourdhui=$(date +%F)
+  [ -f "$CLES" ] || return 0
+  while IFS=$'\t' read -r nom cle _date expire _lim; do
+    [ -n "$nom" ] || continue
+    # « jamais » (ou ancien format sans colonne) : pas d'expiration ; sinon valable jusqu'au jour inclus
+    if [[ "$expire" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [[ "$expire" < "$aujourdhui" ]]; then continue; fi
+    printf '"Bearer %s" "%s";\n' "$cle" "$nom"
+  done < "$CLES"
+}
+
+ecrire_carte() {
   umask 077
-  : > "$CARTE.tmp"
-  if [ -f "$CLES" ]; then
-    while IFS=$'\t' read -r nom cle _; do
-      [ -n "$nom" ] && printf '"Bearer %s" "%s";\n' "$cle" "$nom" >> "$CARTE.tmp"
-    done < "$CLES"
-  fi
+  carte_attendue > "$CARTE.tmp"
   mv "$CARTE.tmp" "$CARTE"
+}
+
+limites_nginx() { # une table et une zone de limitation par niveau ; une variable vide n'est jamais limitee
+  local n nom _cle _date _exp lim
+  for n in $NIVEAUX; do
+    printf 'map $ia_cle_nom $ia_lim_%s {\n    default "";\n' "$n"
+    if [ -f "$CLES" ]; then
+      while IFS=$'\t' read -r nom _cle _date _exp lim; do
+        [ -n "$nom" ] && [ "${lim:-illimitee}" = "$n" ] && printf '    "%s" $ia_cle_nom;\n' "$nom"
+      done < "$CLES"
+    fi
+    printf '}\nlimit_req_zone $ia_lim_%s zone=ia_%s:1m rate=%s;\n' "$n" "$n" "$(debit "$n")"
+  done
 }
 
 appliquer() {
@@ -69,6 +99,8 @@ map \$http_authorization \$ia_cle_nom {
     include $CARTE;
 }
 log_format ia_api '\$time_iso8601 \$remote_addr cle=\$ia_cle_nom "\$request" \$status \$body_bytes_sent \$request_time';
+$(limites_nginx)
+limit_req_status 429;
 
 server {
     listen $IA_API_PORT ssl http2;
@@ -82,11 +114,17 @@ $http
     default_type application/json;
 
     location = /health { proxy_pass http://127.0.0.1:8000/health; }
+    error_page 429 /trop-de-requetes;
+    location = /trop-de-requetes {
+        internal;
+        return 429 '{"error":{"message":"Trop de requetes pour cette cle : reessayez dans un instant","type":"rate_limit_error","code":"rate_limit_exceeded"}}';
+    }
 
     location /v1/ {
         if (\$ia_cle_nom = "") {
             return 401 '{"error":{"message":"Cle API absente ou invalide (en-tete Authorization: Bearer <cle>)","type":"invalid_request_error","code":"invalid_api_key"}}';
         }
+$(for n in $NIVEAUX; do printf '        limit_req zone=ia_%s burst=%s nodelay;\n' "$n" "$(rafale "$n")"; done)
         proxy_pass http://127.0.0.1:8000;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
@@ -107,24 +145,76 @@ EOF
   echo "API distante active : https://<adresse>:$IA_API_PORT/v1$( [ "$IA_API_HTTP" = oui ] && echo " (et http://<adresse>:8080/v1)")"
 }
 
+options_cle() { # options_cle <args...> -> EXPIRE et LIMITE (valeurs validees)
+  EXPIRE=${EXPIRE-} LIMITE=${LIMITE-}
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --expire)
+        case "${2:-}" in
+          jamais|0) EXPIRE=jamais ;;
+          *) [[ "${2:-}" =~ ^[0-9]{1,4}$ ]] || { echo "Expiration : nombre de jours ou « jamais »." >&2; exit 1; }
+             EXPIRE=$(date -d "+$2 days" +%F) ;;
+        esac; shift ;;
+      --limite)
+        case "${2:-}" in lente|normale|rapide|illimitee) LIMITE=$2 ;;
+          *) echo "Limite : lente, normale, rapide ou illimitee." >&2; exit 1 ;; esac; shift ;;
+      *) echo "Option inconnue : $1" >&2; exit 1 ;;
+    esac
+    shift
+  done
+}
+
 nom_valide() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { echo "Nom invalide : lettres, chiffres, - et _ (32 max)." >&2; exit 1; }; }
 
 case "${1:-}" in
   appliquer) appliquer ;;
   cles)
     [ -s "$CLES" ] || { echo "Aucune cle."; exit 0; }
-    while IFS=$'\t' read -r nom cle date; do printf '%-32s %s...  creee le %s\n' "$nom" "${cle:0:12}" "$date"; done < "$CLES" ;;
+    while IFS=$'\t' read -r nom cle date expire lim; do
+      printf '%-32s %s...  creee le %s  expire : %-10s  limite : %s\n' "$nom" "${cle:0:12}" "$date" "${expire:-jamais}" "${lim:-illimitee}"
+    done < "$CLES" ;;
   cle-creer)
     nom_valide "${2:-}"
+    EXPIRE=jamais LIMITE=illimitee; options_cle "${@:3}"
     if [ -f "$CLES" ] && cut -f1 "$CLES" | grep -qxF "$2"; then echo "Une cle porte deja ce nom." >&2; exit 1; fi
     cle="sk-ia-$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 40)"
-    umask 077; printf '%s\t%s\t%s\n' "$2" "$cle" "$(date '+%F %H:%M')" >> "$CLES"
+    umask 077; printf '%s\t%s\t%s\t%s\t%s\n' "$2" "$cle" "$(date '+%F %H:%M')" "$EXPIRE" "$LIMITE" >> "$CLES"
     if ! appliquer >/dev/null; then
       # nginx a refuse la configuration : la cle est annulee (la passerelle reste fermee)
       awk -F'\t' -v n="$2" '$1 != n' "$CLES" > "$CLES.tmp" && cat "$CLES.tmp" > "$CLES" && rm -f "$CLES.tmp"
       ecrire_carte; echo "Echec de la configuration nginx : cle non creee." >&2; exit 1
     fi
     echo "$cle" ;;
+  cle-modifier)
+    nom_valide "${2:-}"
+    [ -f "$CLES" ] && cut -f1 "$CLES" | grep -qxF "$2" || { echo "Cle introuvable." >&2; exit 1; }
+    ligne=$(awk -F'\t' -v n="$2" '$1 == n' "$CLES")
+    IFS=$'\t' read -r _ _ _ EXPIRE LIMITE <<< "$ligne"
+    EXPIRE=${EXPIRE:-jamais} LIMITE=${LIMITE:-illimitee}
+    options_cle "${@:3}"
+    awk -F'\t' -v OFS='\t' -v n="$2" -v e="$EXPIRE" -v l="$LIMITE" '$1 == n {$4 = e; $5 = l} {print $1, $2, $3, $4, $5}' \
+      "$CLES" > "$CLES.tmp" && cat "$CLES.tmp" > "$CLES" && rm -f "$CLES.tmp"
+    appliquer >/dev/null
+    echo "Cle « $2 » : expiration $EXPIRE, limite $LIMITE." ;;
+  verifier)
+    # Cles expirees : retirees de la table de nginx (lance chaque heure par ia-api-verifier.timer)
+    [ "$IA_API" = oui ] || exit 0
+    if [ "$(carte_attendue)" != "$(cat "$CARTE" 2>/dev/null)" ]; then
+      appliquer >/dev/null; echo "Cles mises a jour (expiration)."
+    fi ;;
+  usage)
+    JOURNAL=${IA_API_JOURNAL:-/var/log/nginx/ia-api.log}
+    hier=$(date -d '-1 day' +%Y-%m-%dT%H:%M:%S); mois=$(date -d '-30 days' +%Y-%m-%dT%H:%M:%S)
+    archives=(); for f in "$JOURNAL".*.gz; do [ -f "$f" ] && archives+=("$f"); done
+    { [ ${#archives[@]} -gt 0 ] && zcat "${archives[@]}"; [ -f "$JOURNAL.1" ] && cat "$JOURNAL.1"; [ -f "$JOURNAL" ] && cat "$JOURNAL"; true; } | awk -v h="$hier" -v m="$mois" -v json="${2:-}" '
+      { t = substr($1, 1, 19); if (t < m) next; c = $3; sub(/^cle=/, "", c); if (c == "") next
+        n30[c]++; if (t >= h) n24[c]++; if (t > der[c]) der[c] = t
+        st = $(NF - 2); if (st == 429) lim[c]++; if (st >= 500) err[c]++ }
+      END {
+        if (json == "--json") { printf "{"; s = ""
+          for (c in n30) { printf "%s\"%s\": {\"jour\": %d, \"mois\": %d, \"derniere\": \"%s\", \"limitees\": %d, \"erreurs\": %d}", s, c, n24[c], n30[c], der[c], lim[c], err[c]; s = ", " }
+          print "}" }
+        else for (c in n30) printf "%-32s %6d requetes sur 24 h, %7d sur 30 jours, derniere %s, %d limitee(s)\n", c, n24[c], n30[c], der[c], lim[c] }' ;;
   cle-supprimer)
     nom_valide "${2:-}"
     [ -f "$CLES" ] && cut -f1 "$CLES" | grep -qxF "$2" || { echo "Cle introuvable." >&2; exit 1; }
@@ -144,5 +234,5 @@ case "${1:-}" in
       systemctl --no-block restart ia-console 2>/dev/null || true
       [ -x "${IA_BIN:-/usr/local/bin}/ia-stats" ] && "${IA_BIN:-/usr/local/bin}/ia-stats" certificat || true
     fi ;;
-  *) sed -n '2,17p' "$0"; exit 1 ;;
+  *) sed -n '2,24p' "$0"; exit 1 ;;
 esac

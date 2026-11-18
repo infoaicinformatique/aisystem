@@ -30,6 +30,21 @@ esac
 # Ordonnancement asynchrone : actif par defaut depuis vLLM 0.14 ; « non » le coupe
 [ "${VLLM_ASYNC:-auto}" = non ] && OPTS+=(--no-async-scheduling)
 
+# Cache KV etendu a la memoire vive : les blocs de contexte qui ne tiennent plus dans les cartes
+# sont gardes en RAM au lieu d'etre recalcules (longues conversations, documents relus, prefixes
+# communs). auto = la moitie de la RAM, en laissant toujours 24 Go au systeme.
+# Taille en Go : totale pour un modele coupe ; avec une copie par carte, chaque copie a sa part.
+KV_RAM=${VLLM_KV_RAM:-non}
+if [ "$KV_RAM" != non ]; then
+  RAM_GO=$(awk '/^MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
+  if [ "$KV_RAM" = auto ]; then
+    KV_RAM=$(( RAM_GO / 2 )); [ "$KV_RAM" -gt $(( RAM_GO - 24 )) ] && KV_RAM=$(( RAM_GO - 24 ))
+  fi
+  COPIES=1; [ "${VLLM_REPARTITION:-tp}" = dp ] && COPIES=${VLLM_TP:-1}
+  KV_RAM=$(( KV_RAM / COPIES ))
+  [ "$KV_RAM" -ge 4 ] && OPTS+=(--kv-offloading-size "$KV_RAM" --kv-offloading-backend native)
+fi
+
 # Repartition sur les cartes :
 #   tp : le modele est coupe en deux (grands modeles) ; les cartes se synchronisent a chaque couche
 #   dp : une copie complete par carte (le modele doit tenir dans une carte) : debit total double,

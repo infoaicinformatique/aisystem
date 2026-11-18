@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sauvegarde chiffree de la configuration d'IA-Station, restaurable sur une nouvelle installation.
 
-  ia-sauvegarde creer [--sans-conversations]       cree une sauvegarde (mot de passe demande)
+  ia-sauvegarde creer [--sans-conversations] [--libelle auto]   cree une sauvegarde (mot de passe demande)
   ia-sauvegarde liste [--json]                     sauvegardes presentes sur la machine
   ia-sauvegarde restaurer <fichier> [--sans-conversations]
   ia-sauvegarde supprimer <nom>
@@ -318,6 +318,12 @@ def restaurer(chemin, mdp, conversations=True, client=None):
             print(r.stdout.strip())
     if os.path.exists(f"{BIN}/ia-stats"):
         print(lancer([f"{BIN}/ia-stats", "appliquer"], timeout=600).stdout.strip())
+    if os.path.exists(f"{BIN}/ia-sauvegarde-auto"):
+        print(lancer([f"{BIN}/ia-sauvegarde-auto", "appliquer"], timeout=120).stdout.strip())
+    if os.path.exists(f"{BIN}/ia-services"):
+        # Services annexes (documents, voix, recherche, code) : en arriere-plan, telechargements possibles
+        lancer(["systemd-run", "--quiet", "--unit=ia-services-apres-restauration", f"{BIN}/ia-services", "appliquer"])
+        print("Services annexes : remise en route en arrière-plan.")
     r = lancer([f"{BIN}/ia-optimiser"], timeout=600)
     print("Optimisations réappliquées." if r.returncode == 0 else "Optimisations : à vérifier (sudo ia-optimiser).")
     if lire_conf(f"{ETC}/vllm.conf") != avant_vllm:
@@ -352,7 +358,10 @@ def main():
         if a[:1] == ["creer"]:
             if os.geteuid() != 0:
                 raise SystemExit("Lancez avec sudo.")
-            creer(lire_mdp(a, True), "--sans-conversations" not in a)
+            lib = a[a.index("--libelle") + 1] if "--libelle" in a else ""
+            if lib and not re.fullmatch(r"[a-z]{1,20}", lib):
+                raise SystemExit("Libellé : lettres minuscules seulement.")
+            creer(lire_mdp(a, True), "--sans-conversations" not in a, libelle=lib)
         elif a[:1] == ["liste"]:
             l = liste()
             if "--json" in a:

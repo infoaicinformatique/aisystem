@@ -104,7 +104,7 @@ done
 [ -f "$ETAT/reglage/dernier.txt" ] && cmd "Dernier reglage automatique" cat "$ETAT/reglage/dernier.txt"
 fichier prereglages.json "$BIN/ia-prereglages" --json
 fichier modeles.json "$BIN/ia-modeles" liste --json
-cmd "Services annexes (documents, voix, deux modeles)" sh -c "grep -E '^IA_(RAG|VOIX|DEUX_MODELES)' $ETC/station.conf 2>/dev/null; curl -s -m 5 http://127.0.0.1:8100/sante 2>/dev/null"
+cmd "Services annexes (documents, voix, deux modeles)" sh -c "grep -E '^IA_(RAG|VOIX|DEUX_MODELES|DOCLING|RECHERCHE_WEB|CODE)=' $ETC/station.conf 2>/dev/null; curl -s -m 5 http://127.0.0.1:8100/sante 2>/dev/null"
 
 # ------------------------------------------------------------------ services
 titre "Services"
@@ -125,6 +125,8 @@ cmd "Paquets bloques" apt-mark showhold
 cmd "Dernieres installations" sh -c 'grep -E "^(Start-Date|Commandline|Upgrade|Install)" /var/log/apt/history.log 2>/dev/null | tail -40'
 cmd "Redemarrage necessaire" sh -c 'cat /var/run/reboot-required 2>/dev/null || echo non'
 cmd "Points de retour" "$BIN/ia-instantane" liste
+cmd "Sauvegarde automatique" "$BIN/ia-sauvegarde-auto" etat
+cmd "Isolement du bac a sable" sh -c 'nft list table inet ia_bac_a_sable 2>&1 | grep -E "drop|table"'
 
 # ------------------------------------------------------------------ journaux
 journal() { fichier "journaux/$1.log" journalctl --no-pager -o short-iso "${@:2}"; }
@@ -136,7 +138,7 @@ journal maj-vllm -u ia-maj-vllm -n 1000
 journal alertes -u ia-alertes -n 500
 journal avertissements -b -p warning -n 3000
 journal demarrage-precedent -b -1 -p err -n 1000
-for c in ia-embeddings ia-reranker ia-voix open-webui; do fichier "journaux/$c.log" sh -c "docker logs --tail 1000 $c"; done
+for c in ia-embeddings ia-reranker ia-voix ia-docling ia-recherche ia-code open-webui; do fichier "journaux/$c.log" sh -c "docker logs --tail 1000 $c"; done
 fichier journaux/installation.log tail -n 3000 /var/log/ia-station.log
 fichier journaux/nginx-erreurs.log tail -n 1000 /var/log/nginx/error.log
 fichier journaux/kern-dmesg.log dmesg -T

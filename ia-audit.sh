@@ -57,6 +57,9 @@ if command -v docker >/dev/null; then
       vllm2) printf '   %-45s second modele (option deux modeles)\n' "$nom" ;;
       ia-embeddings|ia-reranker) printf '   %-45s documents : embeddings et reranker\n' "$nom" ;;
       ia-voix) printf '   %-45s voix : dictee et lecture (optionnelle)\n' "$nom" ;;
+      ia-docling) printf '   %-45s lecture des documents (Docling)\n' "$nom" ;;
+      ia-recherche) printf '   %-45s recherche web (SearXNG)\n' "$nom" ;;
+      ia-code) printf '   %-45s bac a sable du code (isole du reseau)\n' "$nom" ;;
       open-webui) printf '   %-45s interface de discussion (optionnelle)\n' "$nom" ;;
       ia-grafana|ia-prometheus|ia-noeud) printf '   %-45s statistiques (optionnelles)\n' "$nom" ;;
       *) printf '   %-45s A VERIFIER\n' "$nom"; A_VERIFIER+=("conteneur $nom") ;;

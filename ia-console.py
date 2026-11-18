@@ -43,6 +43,11 @@ F_STATION = f"{ETC}/station.conf"
 F_IA = f"{ETC}/ia.conf"
 F_CONSOLE = f"{ETC}/console.conf"
 F_ALERTES = f"{ETC}/alertes.conf"
+F_SAUV_AUTO = f"{ETC}/sauvegarde-auto.conf"
+F_SAUV_SECRET = f"{ETC}/sauvegarde-auto.secret"
+CLES_SAUV_PUBLIQUES = ("IA_SAUV_AUTO", "IA_SAUV_TYPE", "IA_SAUV_CHEMIN", "IA_SAUV_HOTE", "IA_SAUV_PORT", "IA_SAUV_UTILISATEUR",
+                       "IA_SAUV_S3_FOURNISSEUR", "IA_SAUV_S3_POINT", "IA_SAUV_S3_REGION", "IA_SAUV_S3_CLE", "IA_SAUV_HEURE",
+                       "IA_SAUV_JOURS", "IA_SAUV_SEMAINES", "IA_SAUV_MOIS", "IA_SAUV_CONVERSATIONS")
 DUREE_SESSION = 12 * 3600
 MODELES_CLOUD = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
 
@@ -550,7 +555,44 @@ def configuration():
         "sante": routeur("/sante", timeout=15),
         "conso_locale": consommation().get("local"),
         "diagnostics": liste_diagnostics(),
+        "sauvegarde_auto": config_sauvegarde_auto(),
     }
+
+
+def config_sauvegarde_auto():
+    """Reglages de la sauvegarde automatique, sans jamais renvoyer un mot de passe ni un secret."""
+    c = lire_conf(F_SAUV_AUTO)
+    return {"reglages": {k: c.get(k, "") for k in CLES_SAUV_PUBLIQUES},
+            "mdp_destination": bool(c.get("IA_SAUV_MDP")), "secret_s3": bool(c.get("IA_SAUV_S3_SECRET")),
+            "etat": json_outil("ia-sauvegarde-auto", "etat", "--json", timeout=20)}
+
+
+def valider_sauvegarde_auto(d):
+    t = choix(d.get("type"), ("dossier", "sftp", "smb", "s3"), "Destination")
+    texte = lambda k, nom, regex=r"[^\n\r\"$`\\]{0,300}": motif(str(d.get(k, "")).strip(), regex, nom)
+    m = {"IA_SAUV_AUTO": choix(d.get("active"), OUI_NON, "Sauvegarde automatique"), "IA_SAUV_TYPE": t,
+         "IA_SAUV_CHEMIN": texte("chemin", "Dossier, partage ou bucket"),
+         "IA_SAUV_HOTE": texte("hote", "Serveur", r"[A-Za-z0-9.:_-]{0,253}"),
+         "IA_SAUV_PORT": str(entier(d.get("port"), 1, 65535, "Port", vide_ok=True)),
+         "IA_SAUV_UTILISATEUR": texte("utilisateur", "Utilisateur", r"[^\s\"$`\\]{0,100}"),
+         "IA_SAUV_S3_FOURNISSEUR": choix(d.get("fournisseur") or "Other", ("AWS", "Other", "Wasabi", "Scaleway", "Minio", "Cloudflare", "IDrive"), "Fournisseur S3"),
+         "IA_SAUV_S3_POINT": texte("point", "Adresse S3", r"(https?://[A-Za-z0-9.:/_-]{1,250})?"),
+         "IA_SAUV_S3_REGION": texte("region", "Région S3", r"[A-Za-z0-9_-]{0,40}"),
+         "IA_SAUV_S3_CLE": texte("cle", "Clé d'accès S3", r"[A-Za-z0-9/+=_-]{0,200}"),
+         "IA_SAUV_HEURE": motif(str(d.get("heure", "03:15")), r"[0-2]\d:[0-5]\d", "Heure"),
+         "IA_SAUV_JOURS": str(entier(d.get("jours", 7), 1, 60, "Jours")),
+         "IA_SAUV_SEMAINES": str(entier(d.get("semaines", 4), 0, 52, "Semaines")),
+         "IA_SAUV_MOIS": str(entier(d.get("mois", 6), 0, 60, "Mois")),
+         "IA_SAUV_CONVERSATIONS": choix(d.get("conversations", "oui"), OUI_NON, "Conversations")}
+    if m["IA_SAUV_AUTO"] == "oui" and not m["IA_SAUV_CHEMIN"]:
+        raise Invalide("Indiquez le dossier (ou le partage, ou le bucket S3) de destination.")
+    if t in ("sftp", "smb") and m["IA_SAUV_AUTO"] == "oui" and not m["IA_SAUV_HOTE"]:
+        raise Invalide("Indiquez le serveur (nom ou adresse IP du NAS).")
+    if d.get("mdp_destination"):
+        m["IA_SAUV_MDP"] = texte("mdp_destination", "Mot de passe de la destination", r"[^\n\r\"$`\\]{1,200}")
+    if d.get("secret"):
+        m["IA_SAUV_S3_SECRET"] = texte("secret", "Secret S3", r"[A-Za-z0-9/+=_-]{1,200}")
+    return m
 
 
 def historique_mesures():
@@ -1090,8 +1132,39 @@ class Console(http.server.BaseHTTPRequestHandler):
                                   commande("ia-deux-modeles", "activer", depot, nom, ctx))
             if url.path == "/api/config/services":
                 ecrire_conf(F_STATION, {"IA_RAG": choix(d.get("rag"), OUI_NON, "Documents"),
-                                        "IA_VOIX": choix(d.get("voix"), OUI_NON, "Voix")})
+                                        "IA_VOIX": choix(d.get("voix"), OUI_NON, "Voix"),
+                                        "IA_DOCLING": choix(d.get("docling", "oui"), OUI_NON, "Lecture des documents"),
+                                        "IA_RECHERCHE_WEB": choix(d.get("recherche", "oui"), OUI_NON, "Recherche web"),
+                                        "IA_CODE": choix(d.get("code", "oui"), OUI_NON, "Exécution du code")})
                 return self.tache("services", "Services annexes (documents, voix)", commande("ia-services", "appliquer"))
+            if url.path == "/api/sauvegarde-auto/config":
+                modifs = valider_sauvegarde_auto(d)
+                mdp = str(d.get("mot_de_passe", ""))
+                if mdp:
+                    if not 8 <= len(mdp) <= 200 or "\n" in mdp:
+                        raise Invalide("Mot de passe de chiffrement : 8 caractères au moins.")
+                    with open(F_SAUV_SECRET + ".tmp", "w", encoding="utf-8") as f:
+                        os.chmod(F_SAUV_SECRET + ".tmp", 0o600)
+                        f.write(mdp + "\n")
+                    os.replace(F_SAUV_SECRET + ".tmp", F_SAUV_SECRET)
+                elif modifs["IA_SAUV_AUTO"] == "oui" and not os.path.exists(F_SAUV_SECRET):
+                    raise Invalide("Choisissez le mot de passe qui chiffrera les sauvegardes.")
+                ecrire_conf(F_SAUV_AUTO, modifs, mode=0o600)
+                code, sortie, erreurs = lancer_outil("ia-sauvegarde-auto", "appliquer", timeout=60)
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie or "Enregistré."})
+            if url.path == "/api/sauvegarde-auto/tester":
+                code, sortie, erreurs = lancer_outil("ia-sauvegarde-auto", "tester", timeout=240)
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+            if url.path == "/api/sauvegarde-auto/lancer":
+                return self.tache("sauvegarde_auto", "Sauvegarde automatique (maintenant)", commande("ia-sauvegarde-auto", "lancer"))
+            if url.path == "/api/sauvegarde-auto/liste":
+                code, sortie, erreurs = lancer_outil("ia-sauvegarde-auto", "liste", "--json", timeout=240)
+                if code:
+                    return self.json({"erreur": erreurs or sortie}, 400)
+                return self.json({"liste": json.loads(sortie or "[]")})
+            if url.path == "/api/sauvegarde-auto/rapatrier":
+                nom = motif(d.get("nom"), NOM_SAUVEGARDE, "Sauvegarde")
+                return self.tache("rapatrier", "Rapatriement d'une sauvegarde", commande("ia-sauvegarde-auto", "rapatrier", nom))
             if url.path == "/api/diagnostic/creer":
                 return self.tache("diagnostic", "Rapport de diagnostic", commande("ia-diagnostic"))
             if url.path == "/api/diagnostic/supprimer":
@@ -1412,10 +1485,16 @@ PAGE = """<!doctype html>
         <small>La vérification liste tout ce qui tourne et signale ce qui ne sert pas à l'inférence.</small>
       </form>
       <form id="f-services" class="carte">
-        <h2>Documents et voix</h2>
+        <h2>Documents, recherche, code et voix</h2>
         <p class="discret">Services locaux, sur le processeur : ils ne prennent pas de mémoire graphique au modèle. Open WebUI est réglé automatiquement pour s'en servir, et l'API distante les propose.</p>
         <label class="case"><input type="checkbox" name="rag"> Recherche dans les documents (embeddings et reranker)
           <small>Qwen3-Embedding et bge-reranker-v2-m3, multilingues : bien meilleurs que le modèle intégré d'Open WebUI pour retrouver un passage dans vos PDF et bases de connaissances. Environ 5 Go de mémoire vive. Après le premier passage, réindexez les bases de connaissances existantes (Open WebUI, Administration, Documents).</small></label>
+        <label class="case"><input type="checkbox" name="docling"> Lecture fine des documents (Docling)
+          <small>Tableaux, colonnes, titres et PDF scannés (reconnaissance du texte en français) : les réponses sur vos documents s'appuient sur un texte fidèle. Environ 3 à 6 Go de mémoire vive pendant la lecture.</small></label>
+        <label class="case"><input type="checkbox" name="recherche"> Recherche web (SearXNG)
+          <small>Moteur de recherche local, sans compte ni pistage : dans Open WebUI, le bouton « Recherche web » d'une conversation permet au modèle de citer des pages à jour. Seules les questions de recherche sortent de la machine, vers les moteurs publics.</small></label>
+        <label class="case"><input type="checkbox" name="code"> Exécution du code (bac à sable)
+          <small>Le modèle peut écrire et exécuter du Python (calculs, pandas, graphiques, Excel) dans un conteneur isolé : aucun accès à Internet, au réseau local ni à la machine. Bouton « Interpréteur de code » d'Open WebUI.</small></label>
         <label class="case"><input type="checkbox" name="voix"> Voix : dictée et lecture à voix haute
           <small>Whisper large-v3-turbo pour la dictée, Kokoro (voix française) pour la lecture, dans Open WebUI (micro et haut-parleur) et l'API (/v1/audio/…). Environ 3 Go de mémoire vive.</small></label>
         <dl id="etat-services"></dl>
@@ -1460,6 +1539,50 @@ PAGE = """<!doctype html>
         <h3>Restaurer une sauvegarde venant d'ailleurs</h3>
         <div class="barre"><input type="file" id="fichier-sauvegarde" accept=".sauvegarde"><button type="button" id="envoyer-sauvegarde">Envoyer sur la machine</button></div>
       </div>
+      <form id="f-sauv-auto" class="carte">
+        <h2>Sauvegarde automatique</h2>
+        <p class="discret">Chaque nuit, une sauvegarde chiffrée part hors de la machine : disque USB, NAS, serveur SFTP ou stockage S3. Une alerte prévient si elle échoue. Gardez le mot de passe de chiffrement ailleurs : il est indispensable pour restaurer sur une autre machine.</p>
+        <dl id="etat-sauv-auto"></dl>
+        <label class="case"><input type="checkbox" name="active"> Activer la sauvegarde automatique</label>
+        <div class="champs">
+          <label>Destination
+            <select name="type">
+              <option value="dossier">Dossier (disque USB, partage déjà monté)</option>
+              <option value="smb">NAS ou partage Windows (SMB)</option>
+              <option value="sftp">Serveur SFTP (SSH)</option>
+              <option value="s3">Stockage S3 (Backblaze B2, Wasabi, Scaleway, OVH, AWS…)</option></select></label>
+          <label data-sauv="smb sftp">Serveur (nom ou adresse IP)<input name="hote" placeholder="ex. 192.168.1.20 ou nas.local"></label>
+          <label data-sauv="smb sftp">Port<input name="port" type="number" min="1" max="65535" placeholder="par défaut"></label>
+          <label data-sauv="smb sftp">Utilisateur<input name="utilisateur" autocomplete="off"></label>
+          <label data-sauv="smb sftp">Mot de passe<input name="mdp_destination" type="password" autocomplete="new-password">
+            <small id="aide-mdp-dest">Laissez vide pour garder celui enregistré.</small></label>
+          <label data-sauv="s3">Fournisseur
+            <select name="fournisseur"><option value="Other">Autre (Backblaze B2, OVH, MinIO…)</option><option value="AWS">Amazon S3</option>
+              <option value="Wasabi">Wasabi</option><option value="Scaleway">Scaleway</option><option value="Cloudflare">Cloudflare R2</option>
+              <option value="IDrive">IDrive e2</option></select></label>
+          <label data-sauv="s3">Adresse du service (endpoint)<input name="point" placeholder="ex. https://s3.eu-central-003.backblazeb2.com"></label>
+          <label data-sauv="s3">Région<input name="region" placeholder="ex. eu-central-003"></label>
+          <label data-sauv="s3">Clé d'accès<input name="cle" autocomplete="off"></label>
+          <label data-sauv="s3">Secret<input name="secret" type="password" autocomplete="new-password">
+            <small id="aide-secret">Laissez vide pour garder celui enregistré.</small></label>
+          <label><span id="libelle-chemin">Dossier</span><input name="chemin" placeholder="/media/sauvegarde">
+            <small id="aide-chemin"></small></label>
+          <label>Heure<input name="heure" type="time" value="03:15"></label>
+          <label>Mot de passe de chiffrement<input name="mot_de_passe" type="password" minlength="8" autocomplete="new-password">
+            <small id="aide-mdp-chiffrement">8 caractères au moins.</small></label>
+          <label>Garder (jours / semaines / mois)
+            <span class="barre"><input name="jours" type="number" min="1" max="60" style="max-width:5em">
+              <input name="semaines" type="number" min="0" max="52" style="max-width:5em">
+              <input name="mois" type="number" min="0" max="60" style="max-width:5em"></span>
+            <small>Une sauvegarde par jour sur 7 jours, une par semaine sur 4 semaines, une par mois sur 6 mois.</small></label>
+        </div>
+        <label class="case"><input type="checkbox" name="conversations"> Inclure les conversations et documents d'Open WebUI</label>
+        <div class="boutons"><button class="principal">Enregistrer</button>
+          <button type="button" id="sauv-tester">Tester la destination</button>
+          <button type="button" id="sauv-maintenant">Sauvegarder maintenant</button>
+          <button type="button" id="sauv-liste">Voir les sauvegardes à la destination</button></div>
+        <div id="liste-sauv-distantes"></div>
+      </form>
       <div class="carte">
         <h2>État</h2><dl id="detail-maj"></dl>
         <div class="boutons">
@@ -1952,7 +2075,7 @@ async function chargerConfig() {
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
   afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c);
-  afficherDiagnostics(c.diagnostics || []);
+  afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto);
   $('#f-onduleur').delai.value = c.station.IA_ONDULEUR_DELAI || 5;
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
@@ -2371,12 +2494,17 @@ $('#deux-desactiver').onclick = () => {
 function afficherServices(c) {
   const s = c.station, sv = c.services || {}, sante = c.sante || {}, f = $('#f-services');
   f.rag.checked = (s.IA_RAG || 'oui') === 'oui'; f.voix.checked = s.IA_VOIX === 'oui';
+  f.docling.checked = (s.IA_DOCLING || 'oui') === 'oui'; f.recherche.checked = (s.IA_RECHERCHE_WEB || 'oui') === 'oui';
+  f.code.checked = (s.IA_CODE || 'oui') === 'oui';
   const texte = x => ({pret: 'prêt', running: 'démarrage (téléchargement du modèle ?)', absent: 'arrêté', exited: 'arrêté (erreur)',
     restarting: 'redémarre en boucle'})[x] || x || '?';
   const cls = x => x === 'pret' ? 'etat-ok' : (x === 'absent' ? '' : 'etat-att');
   dl($('#etat-services'), [
     ['Routeur local', c.sante ? 'en service' : 'injoignable (systemctl status ia-routeur)', c.sante ? 'etat-ok' : 'etat-ko'],
     ['Embeddings', texte(sv.embeddings), cls(sv.embeddings)], ['Reranker', texte(sv.reranker), cls(sv.reranker)],
+    ['Lecture (Docling)', texte(sv.docling_service), cls(sv.docling_service)],
+    ['Recherche web', texte(sv.recherche_service), cls(sv.recherche_service)],
+    ['Bac à sable du code', texte(sv.code_service), cls(sv.code_service)],
     ['Voix', texte(sv.voix_service), cls(sv.voix_service)]]);
   const modeles = ['local'].concat(c.deux_modeles && c.deux_modeles.actif ? [c.deux_modeles.nom] : [])
     .concat(sante.embeddings === 'ok' ? ['Qwen/Qwen3-Embedding-0.6B (embeddings)', 'BAAI/bge-reranker-v2-m3 (/v1/rerank)'] : [])
@@ -2384,7 +2512,66 @@ function afficherServices(c) {
   $('#modeles-api').replaceChildren(...modeles.flatMap((m, i) => { const code = document.createElement('code'); code.textContent = m;
     return i ? [document.createTextNode(', '), code] : [code]; }));
 }
-formulaire('#f-services', '/api/config/services', f => ({rag: ouiNon(f.rag.checked), voix: ouiNon(f.voix.checked)}));
+formulaire('#f-services', '/api/config/services', f => ({rag: ouiNon(f.rag.checked), voix: ouiNon(f.voix.checked),
+  docling: ouiNon(f.docling.checked), recherche: ouiNon(f.recherche.checked), code: ouiNon(f.code.checked)}));
+
+// ---------------------------------------------------------------- sauvegarde automatique
+function majChampsSauv() {
+  const f = $('#f-sauv-auto'), t = f.type.value;
+  $$('#f-sauv-auto [data-sauv]').forEach(l => l.hidden = !l.dataset.sauv.split(' ').includes(t));
+  $('#libelle-chemin').textContent = {dossier: 'Dossier', smb: 'Partage et dossier', sftp: 'Dossier sur le serveur', s3: 'Bucket et dossier'}[t];
+  f.chemin.placeholder = {dossier: '/media/sauvegarde', smb: 'sauvegardes/ia-station', sftp: 'sauvegardes/ia-station', s3: 'mon-bucket/ia-station'}[t];
+  $('#aide-chemin').textContent = {dossier: 'Un disque branché ou un partage monté, pas le disque du système.',
+    smb: 'Nom du partage, puis le dossier (créé s\'il n\'existe pas).', sftp: 'Relatif au dossier de l\'utilisateur, ou absolu (/...).',
+    s3: 'Le bucket est créé s\'il n\'existe pas et si la clé en a le droit.'}[t];
+}
+function afficherSauvAuto(sa) {
+  if (!sa) return;
+  const f = $('#f-sauv-auto'), r = sa.reglages, e = sa.etat || {};
+  f.active.checked = r.IA_SAUV_AUTO === 'oui'; f.type.value = r.IA_SAUV_TYPE || 'dossier';
+  for (const [champ, cle] of [['chemin', 'IA_SAUV_CHEMIN'], ['hote', 'IA_SAUV_HOTE'], ['port', 'IA_SAUV_PORT'],
+      ['utilisateur', 'IA_SAUV_UTILISATEUR'], ['point', 'IA_SAUV_S3_POINT'], ['region', 'IA_SAUV_S3_REGION'], ['cle', 'IA_SAUV_S3_CLE']])
+    f[champ].value = r[cle] || '';
+  f.fournisseur.value = r.IA_SAUV_S3_FOURNISSEUR || 'Other'; f.heure.value = r.IA_SAUV_HEURE || '03:15';
+  f.jours.value = r.IA_SAUV_JOURS || 7; f.semaines.value = r.IA_SAUV_SEMAINES || 4; f.mois.value = r.IA_SAUV_MOIS || 6;
+  f.conversations.checked = (r.IA_SAUV_CONVERSATIONS || 'oui') === 'oui';
+  $('#aide-mdp-dest').textContent = sa.mdp_destination ? 'Mot de passe enregistré : laissez vide pour le garder.' : 'Aucun mot de passe enregistré.';
+  $('#aide-secret').textContent = sa.secret_s3 ? 'Secret enregistré : laissez vide pour le garder.' : 'Aucun secret enregistré.';
+  $('#aide-mdp-chiffrement').textContent = e.mot_de_passe ? 'Mot de passe enregistré : laissez vide pour le garder. S\'il change, les anciennes sauvegardes gardent l\'ancien.' : 'À choisir (8 caractères au moins) et à noter ailleurs.';
+  majChampsSauv();
+  const lignes = [['Sauvegarde automatique', e.active ? `active, chaque nuit à ${e.heure}` : 'désactivée', e.active ? 'etat-ok' : '']];
+  if (e.destination) lignes.push(['Destination', e.destination]);
+  if (e.en_cours) lignes.push(['En cours', 'depuis ' + e.debut, 'etat-att']);
+  if (e.derniere) lignes.push(['Dernière', `${e.derniere} : ${e.ok ? 'réussie' : 'ÉCHEC'}`, e.ok ? 'etat-ok' : 'etat-ko'], ['Détail', e.message || '']);
+  if (e.prochaine) lignes.push(['Prochaine', e.prochaine]);
+  dl($('#etat-sauv-auto'), lignes);
+}
+$('#f-sauv-auto').type.onchange = majChampsSauv;
+$('#f-sauv-auto').addEventListener('submit', async e => { e.preventDefault(); const f = e.target;
+  const d = {active: ouiNon(f.active.checked), type: f.type.value, chemin: f.chemin.value, hote: f.hote.value, port: f.port.value,
+    utilisateur: f.utilisateur.value, mdp_destination: f.mdp_destination.value, fournisseur: f.fournisseur.value, point: f.point.value,
+    region: f.region.value, cle: f.cle.value, secret: f.secret.value, heure: f.heure.value, mot_de_passe: f.mot_de_passe.value,
+    jours: f.jours.value, semaines: f.semaines.value, mois: f.mois.value, conversations: ouiNon(f.conversations.checked)};
+  try { message((await api('/api/sauvegarde-auto/config', d)).message);
+    f.mdp_destination.value = ''; f.secret.value = ''; f.mot_de_passe.value = ''; chargerConfig(); }
+  catch (err) { message(err.message, true); } });
+$('#sauv-tester').onclick = async () => { message('Test de la destination…');
+  try { message((await api('/api/sauvegarde-auto/tester', {})).message); } catch (err) { message(err.message, true); } };
+$('#sauv-maintenant').onclick = () => lancerTache(api('/api/sauvegarde-auto/lancer', {}));
+$('#sauv-liste').onclick = async () => {
+  const zone = $('#liste-sauv-distantes'); zone.innerHTML = '<p class="discret">Lecture de la destination…</p>';
+  try {
+    const l = (await api('/api/sauvegarde-auto/liste', {})).liste;
+    if (!l.length) { zone.innerHTML = '<p class="discret">Aucune sauvegarde à la destination.</p>'; return; }
+    zone.replaceChildren(...l.map(s => {
+      const ligne = document.createElement('div'); ligne.className = 'ligne-modele';
+      const n = document.createElement('span'); n.textContent = s.date;
+      const i = document.createElement('small'); i.textContent = `${(s.octets / 1e6).toLocaleString('fr-FR', {maximumFractionDigits: 1})} Mo · ${s.nom}`; n.append(i);
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'petit'; b.textContent = 'Rapatrier sur la machine';
+      b.onclick = () => lancerTache(api('/api/sauvegarde-auto/rapatrier', {nom: s.nom}));
+      ligne.append(n, b); return ligne; }));
+  } catch (err) { zone.innerHTML = ''; message(err.message, true); }
+};
 
 // ---------------------------------------------------------------- diagnostic
 function afficherDiagnostics(liste) {

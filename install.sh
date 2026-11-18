@@ -44,7 +44,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
-         ia-routeur.py ia-services.sh ia-deux-modeles.sh)
+         ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -112,6 +112,10 @@ IA_RAG="oui"
 IA_VOIX="non"
 # Deux modeles en meme temps, une carte chacun (ia-deux-modeles) : oui | non
 IA_DEUX_MODELES="non"
+# Open WebUI : lecture des documents (Docling), recherche web (SearXNG), execution du code (bac a sable)
+IA_DOCLING="oui"
+IA_RECHERCHE_WEB="oui"
+IA_CODE="oui"
 EOF
 elif [ -n "$LIMITE_W" ] && [ "$DRY" = 0 ]; then
   sed -i "s/^IA_LIMITE_W=.*/IA_LIMITE_W=\"$LIMITE_W\"/" /etc/ia/station.conf
@@ -128,6 +132,10 @@ if [ "$DRY" = 0 ] && ! grep -q '^IA_RAG=' /etc/ia/station.conf; then
   printf '%s\n' '# Documents (embeddings + reranker sur le processeur) et voix (dictee + lecture) : oui | non' \
     'IA_RAG="oui"' 'IA_VOIX="non"' '# Deux modeles en meme temps, une carte chacun (ia-deux-modeles) : oui | non' \
     'IA_DEUX_MODELES="non"' >> /etc/ia/station.conf
+fi
+if [ "$DRY" = 0 ] && ! grep -q '^IA_DOCLING=' /etc/ia/station.conf; then
+  printf '%s\n' '# Open WebUI : lecture des documents (Docling), recherche web (SearXNG), execution du code (bac a sable)' \
+    'IA_DOCLING="oui"' 'IA_RECHERCHE_WEB="oui"' 'IA_CODE="oui"' >> /etc/ia/station.conf
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_STATS=' /etc/ia/station.conf; then
   printf '%s\n' '# Statistiques Grafana (https://<machine>:3001)' "IA_STATS=\"$( [ "$STATS" = 1 ] && echo oui || echo non )\"" >> /etc/ia/station.conf
@@ -177,7 +185,7 @@ fi
 etape "Paquets de base"
 run apt-get update -q
 run apt-get install -y -q curl ca-certificates gnupg git jq pciutils htop btop nvtop \
-  python3 python3-venv ubuntu-drivers-common mokutil nginx nftables nut-server nut-client
+  python3 python3-venv ubuntu-drivers-common mokutil nginx nftables nut-server nut-client rclone
 # tuned : profils d'optimisation systeme maintenus (accelerator-performance pour les GPU)
 run apt-get install -y -q tuned || note "tuned indisponible : optimisations manuelles seulement"
 
@@ -336,6 +344,7 @@ run install -m 755 /opt/ia-station/ia-modeles.py /usr/local/bin/ia-modeles
 run install -m 755 /opt/ia-station/ia-sauvegarde.py /usr/local/bin/ia-sauvegarde
 run install -m 755 /opt/ia-station/ia-regler.py /usr/local/bin/ia-regler
 run install -m 755 /opt/ia-station/ia-routeur.py /usr/local/bin/ia-routeur
+run install -m 755 /opt/ia-station/ia-sauvegarde-auto.py /usr/local/bin/ia-sauvegarde-auto
 run mkdir -p /opt/ia/huggingface/hub /opt/ia/voix /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
 # Mise a niveau d'une installation anterieure : reglages du second moteur
 if [ "$DRY" = 0 ] && [ -f /etc/ia/vllm.conf ] && ! grep -q '^VLLM_MOTEUR=' /etc/ia/vllm.conf; then
@@ -379,6 +388,34 @@ TimeoutStartSec=infinity
 
 [Install]
 WantedBy=multi-user.target
+EOF
+# Isolement du bac a sable du code, avant que Docker ne relance ses conteneurs au demarrage
+ecrire /etc/systemd/system/ia-bac-a-sable.service <<'EOF'
+[Unit]
+Description=IA-Station : isolement reseau du bac a sable du code (nftables)
+Before=docker.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/ia-services pare-feu
+
+[Install]
+WantedBy=multi-user.target
+EOF
+# Sauvegarde automatique hors de la machine (heure : ia-sauvegarde-auto appliquer, depuis la console)
+ecrire /etc/systemd/system/ia-sauvegarde-auto.service <<'EOF'
+[Unit]
+Description=IA-Station : sauvegarde automatique hors de la machine
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-sauvegarde-auto lancer
+Nice=10
+IOSchedulingClass=idle
 EOF
 # Routeur local : un point d'entree pour les modeles et services, comptage des tokens par cle
 ecrire /etc/systemd/system/ia-routeur.service <<'EOF'
@@ -534,6 +571,23 @@ run systemctl enable --now ia-alertes.timer
 run systemctl enable --now ia-api-verifier.timer
 run systemctl enable ia-routeur.service
 run systemctl restart ia-routeur.service
+run systemctl enable ia-bac-a-sable.service
+if [ ! -f /etc/ia/sauvegarde-auto.conf ]; then
+  ecrire /etc/ia/sauvegarde-auto.conf 600 <<'EOF'
+# Sauvegarde automatique hors de la machine (console, onglet Mises a jour) : oui | non
+IA_SAUV_AUTO="non"
+# Destination : dossier | sftp | smb | s3
+IA_SAUV_TYPE="dossier"
+IA_SAUV_CHEMIN=""
+IA_SAUV_HEURE="03:15"
+# Rotation : sauvegardes gardees par jour, par semaine et par mois
+IA_SAUV_JOURS="7"
+IA_SAUV_SEMAINES="4"
+IA_SAUV_MOIS="6"
+IA_SAUV_CONVERSATIONS="oui"
+EOF
+fi
+run /usr/local/bin/ia-sauvegarde-auto appliquer
 
 if [ "$DRY" = 0 ] && ! grep -q '^VLLM_MODELE="..*"' /etc/ia/vllm.conf; then
   /usr/local/bin/ia-modele "$PROFIL" >/dev/null

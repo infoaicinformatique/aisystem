@@ -23,6 +23,10 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Routeur local | Une seule adresse (127.0.0.1:8100) pour les modèles et les services : choisit le modèle selon la requête, compte les tokens par clé et applique les quotas. |
 | Documents | Embeddings Qwen3 et reranker multilingue, sur le processeur : recherche dans les fichiers d'Open WebUI et `/v1/embeddings`, `/v1/rerank` dans l'API. |
 | Voix (option) | Dictée (Whisper) et lecture à voix haute (Kokoro, voix française) dans Open WebUI et l'API. |
+| Lecture des documents | Docling : tableaux, colonnes et PDF scannés (OCR en français) lus fidèlement par Open WebUI. |
+| Recherche web | SearXNG, moteur local sans pistage : le modèle cite des pages à jour. |
+| Exécution du code | Bac à sable Jupyter (Python, pandas, graphiques, Excel), sans accès au réseau ni à la machine. |
+| Sauvegarde automatique | Chaque nuit, chiffrée, vers un disque USB, un NAS (SMB), un serveur SFTP ou un stockage S3, avec rotation et alerte. |
 | Deux modèles (option) | Un modèle par carte, par exemple discussion et code, servis en même temps. |
 | Diagnostic et réglage automatique | Un rapport complet à envoyer en cas de problème ; un réglage qui essaie les options et garde la plus rapide. |
 
@@ -140,6 +144,33 @@ sudo ia-sauvegarde liste
 ```
 ```bash
 sudo ia-sauvegarde restaurer <fichier>
+```
+
+## Sauvegarde automatique
+
+Console, onglet « Mises à jour », carte « Sauvegarde automatique ». Chaque nuit (03 h 15 par défaut), une sauvegarde complète et chiffrée part hors de la machine. Destinations possibles :
+- **dossier** : disque USB ou partage déjà monté (le disque du système est refusé) ;
+- **NAS ou partage Windows (SMB)** : Synology, QNAP, Windows ;
+- **serveur SFTP** ;
+- **stockage S3** : Backblaze B2, Wasabi, Scaleway, OVH, Cloudflare R2, Amazon S3. Le bucket est créé s'il manque.
+
+Fonctionnement :
+- **rotation** à la destination : une sauvegarde par jour sur 7 jours, une par semaine sur 4 semaines, une par mois sur 6 mois (réglable) ;
+- la **taille** de chaque envoi est vérifiée. La dernière sauvegarde reste aussi sur la machine pour une restauration rapide ;
+- une **alerte** prévient si la sauvegarde échoue ou si aucune n'a réussi depuis plus d'un jour et demi ;
+- « Tester la destination » vérifie l'accès en écriture ; les erreurs sont expliquées en clair : mot de passe refusé, bucket absent, serveur injoignable…
+- « Voir les sauvegardes à la destination » permet d'en **rapatrier** une sur la machine, puis de la restaurer comme d'habitude.
+
+Le mot de passe de chiffrement est enregistré sur la machine (lisible par root seulement) pour la sauvegarde de nuit. **Notez-le ailleurs** : il est indispensable pour restaurer sur une nouvelle machine.
+
+```bash
+sudo ia-sauvegarde-auto tester
+```
+```bash
+sudo ia-sauvegarde-auto lancer
+```
+```bash
+sudo ia-sauvegarde-auto liste
 ```
 
 ## Console web d'administration
@@ -489,6 +520,21 @@ Activé par défaut. Deux services tournent sur le processeur, sans prendre de m
 Open WebUI est réglé tout seul pour s'en servir, avec la recherche hybride (sens et mots-clés). Les passages retrouvés dans vos PDF et bases de connaissances sont bien plus pertinents qu'avec son modèle intégré, surtout en français. Après l'activation, réindexez les bases de connaissances existantes : Open WebUI, Administration, Documents.
 
 L'API distante propose les mêmes services, par exemple pour n8n : `/v1/embeddings` et `/v1/rerank`.
+
+## Lecture des documents, recherche web et exécution du code
+
+Activés par défaut. Ils se règlent dans la console, onglet « Optimisation », carte « Documents, recherche, code et voix ». Open WebUI est réglé tout seul.
+
+- **Lecture des documents (Docling)** : PDF, Word, PowerPoint et images sont convertis en texte structuré, avec les titres, les colonnes et les tableaux. Les PDF scannés passent par la reconnaissance de texte (français, puis anglais). Les réponses sur vos documents s'appuient ainsi sur un texte fidèle et non sur une extraction approximative. Le tout tourne sur le processeur.
+- **Recherche web (SearXNG)** : un moteur de recherche installé sur la machine, sans compte ni pistage. Dans une conversation d'Open WebUI, le bouton « Recherche web » permet au modèle de chercher puis de citer ses sources. Seules les questions de recherche sortent de la machine, vers les moteurs publics.
+- **Exécution du code** : le bouton « Interpréteur de code » d'Open WebUI permet au modèle d'écrire puis d'exécuter du Python (calculs, pandas, graphiques, fichiers Excel). Le code tourne dans un conteneur Jupyter **isolé** :
+  - aucun accès à Internet, au réseau local ni à la machine ;
+  - un réseau sans sortie, plus des règles nftables qui refusent toute connexion lancée depuis le conteneur ;
+  - limité en mémoire et en processus, sans privilèges.
+
+```bash
+sudo ia-services etat
+```
 
 ## Voix
 

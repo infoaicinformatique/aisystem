@@ -50,6 +50,9 @@ REGLES = {
     "onduleur": (0, 10 * 60),            # sur batterie : rappel toutes les 10 minutes
     "onduleur_com": (5 * 60, 6 * HEURE),
     "onduleur_batterie": (0, 7 * 24 * HEURE),
+    "routeur": (5 * 60, 6 * HEURE),
+    "service": (10 * 60, 12 * HEURE),    # second modele, documents, voix
+    "sauvegarde": (0, 24 * HEURE),
 }
 SANS_RETOUR = {"noyau", "redemarrage", "onduleur_batterie"}   # leur disparition n'est pas annoncee
 UNITES = re.compile(r"^(vllm|nginx|docker|containerd|ia-[\w@.-]+)\.(service|timer|socket)$")
@@ -250,6 +253,24 @@ def constats(conf, etat):
             trouves.append((f"service_{cle}", "service", "alerte", f"{libelle} ne répond pas",
                             f"{libelle} ne répond plus. Console, onglet Optimisation (services) ou Modèle & inférence ; "
                             f"journal : « {'journalctl -u vllm2' if cle == 'second' else 'docker logs ' + unite} »."))
+
+    # Sauvegarde automatique : echec, ou aucune reussite depuis plus d'un jour et demi
+    sauv = lire_conf(f"{ETC}/sauvegarde-auto.conf")
+    if sauv.get("IA_SAUV_AUTO") == "oui":
+        try:
+            with open(f"{ETAT_DIR}/sauvegarde-auto.json", encoding="utf-8") as f:
+                e = json.load(f)
+        except (OSError, ValueError):
+            e = {}
+        reussie = e.get("horodatage_reussite") or 0
+        if e.get("ok") is False and not e.get("en_cours"):
+            trouves.append(("sauvegarde", "sauvegarde", "alerte", "Sauvegarde automatique en échec",
+                            f"La sauvegarde du {e.get('derniere', '?')} a échoué : {e.get('message', '?')} "
+                            "Console, onglet Mises à jour, « Tester la destination »."))
+        elif reussie and maintenant - reussie > 36 * 3600:
+            trouves.append(("sauvegarde", "sauvegarde", "alerte", "Sauvegarde automatique en retard",
+                            f"Aucune sauvegarde réussie depuis le {e.get('derniere_reussie', '?')} : la machine était-elle éteinte "
+                            "à l'heure prévue ? Console, onglet Mises à jour."))
 
     # Cartes graphiques
     vllm_conf = lire_conf(f"{ETC}/vllm.conf")

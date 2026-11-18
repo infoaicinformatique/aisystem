@@ -1,0 +1,46 @@
+# Verifications automatiques d'IA-Station a chaque modification
+name: Vérifications
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verifier:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scripts shell (syntaxe et shellcheck)
+        run: |
+          sudo apt-get install -y -q shellcheck >/dev/null
+          for f in *.sh; do bash -n "$f"; done
+          shellcheck -S warning -x ./*.sh
+
+      - name: Python (compilation)
+        run: python3 -m py_compile ia.py ia-*.py
+
+      - name: Tableau de bord Grafana (JSON valide)
+        run: python3 -c "import json; d = json.load(open('ia-grafana-tableau.json')); assert d['uid'] == 'ia-station' and d['panels']"
+
+      - name: Console web (syntaxe du JavaScript)
+        run: |
+          python3 - <<'PY'
+          import importlib.util, sys
+          sys.argv = ["ia-console"]
+          spec = importlib.util.spec_from_file_location("console", "ia-console.py")
+          m = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(m)
+          open("/tmp/console.js", "w", encoding="utf-8").write(m.JS)
+          PY
+          node --check /tmp/console.js
+
+      - name: Fichiers de l'ISO présents
+        run: |
+          for f in $(sed -n '/^FICHIERS=(/,/)/p' fabriquer-iso.sh | tr -d '()' | sed 's/FICHIERS=//'); do
+            [ -f "$f" ] || { echo "Fichier manquant pour l'ISO : $f"; exit 1; }
+          done

@@ -3,10 +3,15 @@
 #   documents : embeddings Qwen3-Embedding-0.6B et reranker bge-reranker-v2-m3 (recherche dans les
 #               fichiers et bases de connaissances d'Open WebUI, /v1/embeddings et /v1/rerank de l'API) ;
 #   voix      : dictee (Whisper large-v3-turbo) et lecture a voix haute (Kokoro, voix francaise),
-#               /v1/audio/transcriptions et /v1/audio/speech de l'API.
+#               /v1/audio/transcriptions et /v1/audio/speech de l'API ;
+#   lecture   : Docling lit les PDF, Word, PowerPoint, images (tableaux, colonnes, scans par OCR) ;
+#   recherche : SearXNG, moteur de recherche web local et sans pistage, pour Open WebUI ;
+#   code      : bac a sable Jupyter (Python, pandas, graphiques) pour executer le code du modele,
+#               sans aucun acces au reseau ni a la machine.
 #
-#   ia-services appliquer        demarre ou arrete selon /etc/ia/station.conf (IA_RAG, IA_VOIX),
-#                                puis regle Open WebUI pour s'en servir
+#   ia-services appliquer        demarre ou arrete selon /etc/ia/station.conf (IA_RAG, IA_VOIX,
+#                                IA_DOCLING, IA_RECHERCHE_WEB, IA_CODE), puis regle Open WebUI
+#   ia-services pare-feu         regles d'isolement du bac a sable (au demarrage de la machine)
 #   ia-services etat [--json]    etat des services
 #   ia-services maj              met a jour les images, puis appliquer
 #
@@ -19,9 +24,18 @@ ETAT=${IA_ETAT_DIR:-/var/lib/ia}
 [ -f "$ETC/station.conf" ] && . "$ETC/station.conf"
 IA_RAG=${IA_RAG:-oui}
 IA_VOIX=${IA_VOIX:-non}
+IA_DOCLING=${IA_DOCLING:-oui}
+IA_RECHERCHE_WEB=${IA_RECHERCHE_WEB:-oui}
+IA_CODE=${IA_CODE:-oui}
 IA_WEBUI=${IA_WEBUI:-oui}
 IMAGE_TEI=${IA_IMAGE_TEI:-ghcr.io/huggingface/text-embeddings-inference:cpu-1.9}
 IMAGE_VOIX=${IA_IMAGE_VOIX:-ghcr.io/speaches-ai/speaches:0.8.3-cpu}
+IMAGE_DOCLING=${IA_IMAGE_DOCLING:-ghcr.io/docling-project/docling-serve-cpu:v1.38.2}
+IMAGE_RECHERCHE=${IA_IMAGE_RECHERCHE:-ghcr.io/searxng/searxng:latest}
+IMAGE_CODE=${IA_IMAGE_CODE:-quay.io/jupyter/scipy-notebook:latest}
+RESEAU_BAC=ia-bac-a-sable
+JETON_CODE=$ETC/code.jeton
+DOSSIER_RECHERCHE=$ETC/searxng
 EMBEDDINGS=Qwen/Qwen3-Embedding-0.6B
 RERANKER=BAAI/bge-reranker-v2-m3
 STT=deepdml/faster-whisper-large-v3-turbo-ct2
@@ -36,12 +50,15 @@ export no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost'
 CPUS=$(( $(nproc) / 2 )); [ "$CPUS" -lt 2 ] && CPUS=2
 ENV_HF=(); [ -f "$ETC/vllm.env" ] && ENV_HF=(--env-file "$ETC/vllm.env")
 
-etat_conteneur() { docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null || echo absent; }
-sain() { curl -sf -m 3 "http://127.0.0.1:$1/health" >/dev/null; }
-attendre() { # attendre <nom> <port> <secondes>
+etat_conteneur() { local e; e=$(docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null | head -1); echo "${e:-absent}"; }
+sain() { # sain <port> [chemin] : le service repond (Jupyter refuse sans jeton : 403 suffit)
+  local c; c=$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$1${2:-/health}" 2>/dev/null)
+  [ "$c" = 200 ] || { [ "${2:-}" = /api/status ] && [ "$c" = 403 ]; }
+}
+attendre() { # attendre <nom> <port> <secondes> [chemin de sante]
   local fin=$(( $(date +%s) + $3 ))
   while [ "$(date +%s)" -lt "$fin" ]; do
-    sain "$2" && return 0
+    sain "$2" "${4:-/health}" && return 0
     [ "$(etat_conteneur "$1")" = running ] || { echo "  $1 s'est arrete :"; docker logs --tail 15 "$1" 2>&1 | sed 's/^/    /'; return 1; }
     sleep 5
   done
@@ -68,6 +85,57 @@ lancer() {
 
 arreter() { for n in "$@"; do docker rm -f "$n" >/dev/null 2>&1 || true; done; }
 
+# Bac a sable du code : reseau Docker sans traduction d'adresse (pas d'Internet) et regles nftables qui
+# refusent toute connexion lancee depuis le conteneur, vers Internet comme vers la machine et le reseau
+# local. Seule la machine peut ouvrir une connexion vers lui (Open WebUI, par le port 127.0.0.1:8890).
+pare_feu_bac() {
+  command -v nft >/dev/null || { echo "  nftables absent : bac a sable du code non isole." >&2; return 1; }
+  nft -f - <<'EOF'
+table inet ia_bac_a_sable
+delete table inet ia_bac_a_sable
+table inet ia_bac_a_sable {
+  chain entree {
+    type filter hook input priority filter - 10; policy accept;
+    iifname "ia-bac" ct state established,related accept
+    iifname "ia-bac" counter drop
+  }
+  chain transit {
+    type filter hook forward priority filter - 10; policy accept;
+    iifname "ia-bac" counter drop
+  }
+}
+EOF
+}
+reseau_bac() {
+  docker network inspect "$RESEAU_BAC" >/dev/null 2>&1 && return 0
+  docker network create -d bridge -o com.docker.network.bridge.name=ia-bac \
+    -o com.docker.network.bridge.enable_ip_masquerade=false -o com.docker.network.bridge.enable_icc=false "$RESEAU_BAC" >/dev/null
+}
+
+reglages_recherche() { # SearXNG : format JSON pour Open WebUI, francais, sans limiteur (usage local)
+  mkdir -p "$DOSSIER_RECHERCHE"
+  [ -f "$DOSSIER_RECHERCHE/settings.yml" ] && return 0
+  umask 077
+  cat > "$DOSSIER_RECHERCHE/settings.yml" <<EOF
+# SearXNG d'IA-Station (genere par ia-services ; vos modifications sont conservees)
+use_default_settings: true
+general:
+  instance_name: "IA-Station"
+server:
+  secret_key: "$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')"
+  limiter: false
+  image_proxy: false
+  public_instance: false
+search:
+  safe_search: 1
+  default_lang: "fr"
+  formats: [html, json]
+ui:
+  default_locale: "fr"
+EOF
+  chmod 755 "$DOSSIER_RECHERCHE"; chmod 644 "$DOSSIER_RECHERCHE/settings.yml"
+}
+
 # Reglages d'Open WebUI ecrits dans sa base (ses variables d'environnement ne comptent qu'au tout
 # premier demarrage), avec son propre code, puis redemarrage pour qu'il les relise.
 regler_webui() {
@@ -76,10 +144,31 @@ regler_webui() {
   local json memo="$ETAT/webui-services.json"
   # Premier demarrage : Open WebUI cree sa base avant de repondre ; on attend qu'il soit pret
   for _ in $(seq 1 60); do curl -sf -m 3 http://127.0.0.1:3000/health >/dev/null && break; sleep 5; done
-  json=$(python3 - "$IA_RAG" "$IA_VOIX" <<EOF
+  local jeton=""; [ -f "$JETON_CODE" ] && jeton=$(cat "$JETON_CODE")
+  json=$(python3 - "$IA_RAG" "$IA_VOIX" "$IA_DOCLING" "$IA_RECHERCHE_WEB" "$IA_CODE" "$jeton" <<EOF
 import json, sys
-rag, voix = sys.argv[1] == "oui", sys.argv[2] == "oui"
+rag, voix, docling, recherche, code = (x == "oui" for x in sys.argv[1:6])
+jeton = sys.argv[6]
 r = {}
+if docling:
+    # Lecture des documents par Docling : tableaux, colonnes, OCR des scans (francais puis anglais)
+    r.update({"rag.content_extraction_engine": "docling", "rag.docling_server_url": "http://127.0.0.1:5001",
+              "rag.docling_params": {"do_ocr": True, "ocr_lang": ["fr", "en"], "table_mode": "accurate"}})
+else:
+    r.update({"rag.content_extraction_engine": ""})
+if recherche:
+    r.update({"web.search.enable": True, "web.search.engine": "searxng",
+              "web.search.searxng_query_url": "http://127.0.0.1:8888/search", "web.search.searxng_language": "fr",
+              "web.search.result_count": 5})
+else:
+    r.update({"web.search.enable": False})
+if code and jeton:
+    for k in ("code_execution", "code_interpreter"):
+        r.update({f"{k}.enable": True, f"{k}.engine": "jupyter", f"{k}.jupyter.url": "http://127.0.0.1:8890",
+                  f"{k}.jupyter.auth": "token", f"{k}.jupyter.auth_token": jeton, f"{k}.jupyter.timeout": 120})
+else:
+    # Sans le bac a sable : execution dans le navigateur (Pyodide), le reglage d'origine d'Open WebUI
+    r.update({"code_execution.engine": "pyodide", "code_interpreter.engine": "pyodide"})
 if rag:
     r.update({"rag.embedding_engine": "openai", "rag.embedding_model": "$EMBEDDINGS",
               "rag.openai.api_base_url": "$ROUTEUR", "rag.openai.api_key": "local",
@@ -120,12 +209,15 @@ EOF
   then
     echo "$json" > "$memo"
     docker restart open-webui >/dev/null
-    echo "  Open WebUI regle (documents : $IA_RAG, voix : $IA_VOIX)."
+    echo "  Open WebUI regle (documents : $IA_RAG, lecture Docling : $IA_DOCLING, recherche web : $IA_RECHERCHE_WEB, code : $IA_CODE, voix : $IA_VOIX)."
   else
     echo "  ATTENTION : Open WebUI n'a pas pu etre regle automatiquement (version differente ?)."
     echo "  A regler a la main dans Open WebUI, Administration :"
     [ "$IA_RAG" = oui ] && echo "    Documents : moteur OpenAI, URL $ROUTEUR, cle local, modele $EMBEDDINGS ; reranking externe $ROUTEUR/rerank"
     [ "$IA_VOIX" = oui ] && echo "    Audio : OpenAI, URL $ROUTEUR, cle local, dictee $STT, voix $TTS ($VOIX_FR)"
+    [ "$IA_DOCLING" = oui ] && echo "    Documents, extraction : Docling, URL http://127.0.0.1:5001"
+    [ "$IA_RECHERCHE_WEB" = oui ] && echo "    Recherche web : SearXNG, URL http://127.0.0.1:8888/search"
+    [ "$IA_CODE" = oui ] && echo "    Execution du code : Jupyter, URL http://127.0.0.1:8890, jeton dans $JETON_CODE"
     return 1
   fi
 }
@@ -162,29 +254,71 @@ appliquer() {
     arreter ia-voix
     echo "Voix : service arrete (Open WebUI revient a la dictee et a la lecture du navigateur)."
   fi
+  if [ "$IA_DOCLING" = oui ]; then
+    echo "Lecture des documents : Docling (premier demarrage : image d'environ 8 Go)"
+    # Un gros PDF scanne peut demander plusieurs minutes d'OCR sur le processeur
+    lancer ia-docling 5001 "$IMAGE_DOCLING" 5001 --memory 12g -e DOCLING_SERVE_ENABLE_UI=false \
+      -e DOCLING_SERVE_MAX_SYNC_WAIT=900 --
+    attendre ia-docling 5001 900 || ok=1
+  else
+    arreter ia-docling
+    echo "Lecture des documents : Docling arrete (Open WebUI revient a son extraction simple)."
+  fi
+  if [ "$IA_RECHERCHE_WEB" = oui ]; then
+    echo "Recherche web : SearXNG"
+    reglages_recherche
+    # GRANIAN_HOST : ecoute en IPv4 (certaines machines n'ont pas d'IPv6)
+    lancer ia-recherche 8888 "$IMAGE_RECHERCHE" 8080 -v "$DOSSIER_RECHERCHE:/etc/searxng" -e GRANIAN_HOST=0.0.0.0 \
+      -e SEARXNG_BASE_URL=http://127.0.0.1:8888/ --
+    attendre ia-recherche 8888 300 /healthz || ok=1
+  else
+    arreter ia-recherche
+    echo "Recherche web : SearXNG arrete."
+  fi
+  if [ "$IA_CODE" = oui ]; then
+    echo "Execution du code : bac a sable Jupyter isole (premier demarrage : image d'environ 4 Go)"
+    if pare_feu_bac; then
+      [ -s "$JETON_CODE" ] || { umask 077; head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' > "$JETON_CODE"; }
+      reseau_bac
+      lancer ia-code 8890 "$IMAGE_CODE" 8888 --network "$RESEAU_BAC" --memory 8g --pids-limit 512 \
+        --security-opt no-new-privileges --cap-drop ALL --env-file <(printf 'JUPYTER_TOKEN=%s\n' "$(cat "$JETON_CODE")") -- \
+        start-notebook.py --MappingKernelManager.cull_idle_timeout=900 --MappingKernelManager.cull_interval=120
+      attendre ia-code 8890 300 /api/status || ok=1
+    else
+      arreter ia-code; ok=1
+    fi
+  else
+    arreter ia-code
+    echo "Execution du code : bac a sable arrete (Open WebUI execute le code dans le navigateur)."
+  fi
   regler_webui || ok=1
   [ "$ok" = 0 ] && echo "Services annexes a jour." || echo "Services annexes : voir les messages ci-dessus."
   return "$ok"
 }
 
 etat() {
-  local e r v
+  local e r v d w c
   e=$(etat_conteneur ia-embeddings); r=$(etat_conteneur ia-reranker); v=$(etat_conteneur ia-voix)
+  d=$(etat_conteneur ia-docling); w=$(etat_conteneur ia-recherche); c=$(etat_conteneur ia-code)
   sain 8002 && e=pret; sain 8003 && r=pret; sain 8004 && v=pret
+  sain 5001 && d=pret; sain 8888 /healthz && w=pret; sain 8890 /api/status && c=pret
   if [ "${1:-}" = --json ]; then
-    printf '{"rag": "%s", "voix": "%s", "embeddings": "%s", "reranker": "%s", "voix_service": "%s", "modeles": {"embeddings": "%s", "reranker": "%s", "dictee": "%s", "lecture": "%s"}}\n' \
-      "$IA_RAG" "$IA_VOIX" "$e" "$r" "$v" "$EMBEDDINGS" "$RERANKER" "$STT" "$TTS"
+    printf '{"rag": "%s", "voix": "%s", "docling": "%s", "recherche_web": "%s", "code": "%s", "embeddings": "%s", "reranker": "%s", "voix_service": "%s", "docling_service": "%s", "recherche_service": "%s", "code_service": "%s", "modeles": {"embeddings": "%s", "reranker": "%s", "dictee": "%s", "lecture": "%s"}}\n' \
+      "$IA_RAG" "$IA_VOIX" "$IA_DOCLING" "$IA_RECHERCHE_WEB" "$IA_CODE" "$e" "$r" "$v" "$d" "$w" "$c" "$EMBEDDINGS" "$RERANKER" "$STT" "$TTS"
   else
-    printf 'Documents (%s) : embeddings %s, reranker %s\nVoix (%s) : %s\n' "$IA_RAG" "$e" "$r" "$IA_VOIX" "$v"
+    printf 'Documents (%s) : embeddings %s, reranker %s\nLecture Docling (%s) : %s\nRecherche web (%s) : %s\nCode (%s) : %s\nVoix (%s) : %s\n' \
+      "$IA_RAG" "$e" "$r" "$IA_DOCLING" "$d" "$IA_RECHERCHE_WEB" "$w" "$IA_CODE" "$c" "$IA_VOIX" "$v"
   fi
 }
 
 case "${1:-}" in
   appliquer) appliquer ;;
   etat) etat "${2:-}" ;;
+  pare-feu) [ "$IA_CODE" = oui ] && pare_feu_bac || true ;;
   maj)
-    docker pull -q "$IMAGE_TEI" >/dev/null
-    [ "$IA_VOIX" = oui ] && docker pull -q "$IMAGE_VOIX" >/dev/null
+    for i in "$IMAGE_TEI:$IA_RAG" "$IMAGE_VOIX:$IA_VOIX" "$IMAGE_DOCLING:$IA_DOCLING" "$IMAGE_RECHERCHE:$IA_RECHERCHE_WEB" "$IMAGE_CODE:$IA_CODE"; do
+      [ "${i##*:}" = oui ] && { docker pull -q "${i%:*}" >/dev/null || echo "  mise a jour impossible : ${i%:*}"; }
+    done
     appliquer ;;
-  *) sed -n '2,15p' "$0"; exit 1 ;;
+  *) sed -n '2,22p' "$0"; exit 1 ;;
 esac

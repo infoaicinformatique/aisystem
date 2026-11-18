@@ -23,6 +23,13 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Routeur local | Une seule adresse (127.0.0.1:8100) pour les modèles et les services : choisit le modèle selon la requête, compte les tokens par clé et applique les quotas. |
 | Documents | Embeddings Qwen3 et reranker multilingue, sur le processeur : recherche dans les fichiers d'Open WebUI et `/v1/embeddings`, `/v1/rerank` dans l'API. |
 | Voix (option) | Dictée (Whisper) et lecture à voix haute (Kokoro, voix française) dans Open WebUI et l'API. |
+| Lecture des documents | Docling : tableaux, colonnes et PDF scannés (OCR en français) lus fidèlement par Open WebUI. |
+| Recherche web | SearXNG, moteur local sans pistage : le modèle cite des pages à jour. |
+| Exécution du code | Bac à sable Jupyter (Python, pandas, graphiques, Excel), sans accès au réseau ni à la machine. |
+| Sauvegarde automatique | Chaque nuit, chiffrée, vers un disque USB, un NAS (SMB), un serveur SFTP ou un stockage S3, avec rotation et alerte. |
+| Accès à distance | VPN WireGuard : téléphone et portable rejoignent la machine depuis l'extérieur (QR code par appareil). |
+| Sécurité de la console | Double authentification (code à 6 chiffres) et journal des actions d'administration. |
+| Qualité et consommation | Évaluation automatique des réponses en français ; réglage de la limite de puissance des cartes. |
 | Deux modèles (option) | Un modèle par carte, par exemple discussion et code, servis en même temps. |
 | Diagnostic et réglage automatique | Un rapport complet à envoyer en cas de problème ; un réglage qui essaie les options et garde la plus rapide. |
 
@@ -140,6 +147,33 @@ sudo ia-sauvegarde liste
 ```
 ```bash
 sudo ia-sauvegarde restaurer <fichier>
+```
+
+## Sauvegarde automatique
+
+Console, onglet « Mises à jour », carte « Sauvegarde automatique ». Chaque nuit (03 h 15 par défaut), une sauvegarde complète et chiffrée part hors de la machine. Destinations possibles :
+- **dossier** : disque USB ou partage déjà monté (le disque du système est refusé) ;
+- **NAS ou partage Windows (SMB)** : Synology, QNAP, Windows ;
+- **serveur SFTP** ;
+- **stockage S3** : Backblaze B2, Wasabi, Scaleway, OVH, Cloudflare R2, Amazon S3. Le bucket est créé s'il manque.
+
+Fonctionnement :
+- **rotation** à la destination : une sauvegarde par jour sur 7 jours, une par semaine sur 4 semaines, une par mois sur 6 mois (réglable) ;
+- la **taille** de chaque envoi est vérifiée. La dernière sauvegarde reste aussi sur la machine pour une restauration rapide ;
+- une **alerte** prévient si la sauvegarde échoue ou si aucune n'a réussi depuis plus d'un jour et demi ;
+- « Tester la destination » vérifie l'accès en écriture ; les erreurs sont expliquées en clair : mot de passe refusé, bucket absent, serveur injoignable…
+- « Voir les sauvegardes à la destination » permet d'en **rapatrier** une sur la machine, puis de la restaurer comme d'habitude.
+
+Le mot de passe de chiffrement est enregistré sur la machine (lisible par root seulement) pour la sauvegarde de nuit. **Notez-le ailleurs** : il est indispensable pour restaurer sur une nouvelle machine.
+
+```bash
+sudo ia-sauvegarde-auto tester
+```
+```bash
+sudo ia-sauvegarde-auto lancer
+```
+```bash
+sudo ia-sauvegarde-auto liste
 ```
 
 ## Console web d'administration
@@ -277,6 +311,41 @@ sudo ia-parefeu etat
 ```bash
 sudo ia-parefeu desactiver
 ```
+
+## Accès à distance (VPN)
+
+Console, onglet « Sécurité & alertes », carte « Accès à distance (VPN) ». Le VPN utilise WireGuard. Une seule chose est exposée sur Internet : un port UDP, qui ne répond même pas sans clé.
+
+Mise en place :
+1. Indiquez l'adresse publique : un nom DynDNS si l'IP de votre box change, sinon l'adresse est détectée.
+2. Activez le VPN, puis redirigez le port UDP (51820) de votre box vers la machine.
+3. Ajoutez un appareil, puis scannez son QR code dans l'application WireGuard (Android, iPhone). Pour un ordinateur, téléchargez son fichier.
+
+Une fois connecté, la machine est à l'adresse 10.88.0.1 :
+- console : `https://10.88.0.1:8443` ;
+- Open WebUI : `http://10.88.0.1:3000` ;
+- API : `https://10.88.0.1/v1`.
+
+Les appareils ne voient que la machine, pas le reste de votre réseau, et leur trafic Internet ne passe pas par le VPN. Révoquer un appareil le coupe immédiatement. Les clés sont comprises dans les sauvegardes : après une restauration, les appareils fonctionnent toujours.
+
+```bash
+sudo ia-vpn ajouter telephone
+```
+```bash
+sudo ia-vpn liste
+```
+
+## Double authentification et journal des actions
+
+Console, onglet « Sécurité & alertes ».
+
+**Double authentification.** En plus du mot de passe, la console demande un code à 6 chiffres donné par une application d'authentification : Google Authenticator, Microsoft Authenticator, Aegis, 2FAS, Bitwarden… Un code ne sert qu'une fois. Si vous perdez votre téléphone, désactivez-la depuis la machine :
+
+```bash
+sudo ia-console --desactiver-2fa
+```
+
+**Journal des actions.** Chaque action d'administration est enregistrée : connexion, réglage modifié, clé créée, préréglage appliqué… avec la date, l'adresse du navigateur et le résultat. Les mots de passe, clés et codes n'y figurent jamais. Pour le consulter : onglet « Journaux », « Actions d'administration ».
 
 ## SSH
 
@@ -489,6 +558,52 @@ Activé par défaut. Deux services tournent sur le processeur, sans prendre de m
 Open WebUI est réglé tout seul pour s'en servir, avec la recherche hybride (sens et mots-clés). Les passages retrouvés dans vos PDF et bases de connaissances sont bien plus pertinents qu'avec son modèle intégré, surtout en français. Après l'activation, réindexez les bases de connaissances existantes : Open WebUI, Administration, Documents.
 
 L'API distante propose les mêmes services, par exemple pour n8n : `/v1/embeddings` et `/v1/rerank`.
+
+## Qualité des réponses
+
+La mesure des performances dit si le modèle est rapide, pas s'il répond bien. L'évaluation pose une trentaine de questions types en français et les corrige automatiquement :
+
+| Domaine | Ce qui est vérifié |
+|---|---|
+| Faits | Connaissances générales simples |
+| Calcul | TVA, pourcentages, dates, petit problème |
+| Consignes | Répondre en un mot, OUI/NON, exactement trois puces, dix mots au plus |
+| Extraction | Rendre un JSON exact à partir d'une facture, d'un courriel, d'un contact |
+| Appels d'outils | Choisir la bonne fonction avec les bons arguments (agents, n8n) |
+| Code | Fonctions Python vérifiées par des tests, **exécutées dans le bac à sable isolé** |
+| Long document | Retrouver un code caché dans un règlement de 60 articles |
+
+Chaque résultat est gardé avec la configuration du moment : modèle, moteur, décodage spéculatif. Vous pouvez ainsi comparer deux modèles, ou vérifier qu'un modèle 4 bits, DFlash ou une mise à jour ne dégradent pas les réponses. Console : onglet « Modèle & inférence », carte « Qualité des réponses », avec le détail des questions ratées.
+
+```bash
+ia-evaluer
+```
+```bash
+ia-evaluer --historique
+```
+
+## Consommation des cartes
+
+Une RTX 5090 consomme jusqu'à 575 W. Au-delà d'un certain point, chaque watt supplémentaire n'apporte presque plus de vitesse. Le réglage de la consommation essaie plusieurs limites (575, 525, 475 W…). Il mesure la vitesse et la puissance réellement consommée à chaque palier, puis garde la limite la plus basse qui reste à 5 % de la vitesse maximale (2, 5 ou 10 %, au choix). Il ne redémarre pas le moteur et prend quelques minutes. La limite retenue est réappliquée à chaque démarrage.
+
+```bash
+sudo ia-regler --energie --perte 5
+```
+
+## Lecture des documents, recherche web et exécution du code
+
+Activés par défaut. Ils se règlent dans la console, onglet « Optimisation », carte « Documents, recherche, code et voix ». Open WebUI est réglé tout seul.
+
+- **Lecture des documents (Docling)** : PDF, Word, PowerPoint et images sont convertis en texte structuré, avec les titres, les colonnes et les tableaux. Les PDF scannés passent par la reconnaissance de texte (français, puis anglais). Les réponses sur vos documents s'appuient ainsi sur un texte fidèle et non sur une extraction approximative. Le tout tourne sur le processeur.
+- **Recherche web (SearXNG)** : un moteur de recherche installé sur la machine, sans compte ni pistage. Dans une conversation d'Open WebUI, le bouton « Recherche web » permet au modèle de chercher puis de citer ses sources. Seules les questions de recherche sortent de la machine, vers les moteurs publics.
+- **Exécution du code** : le bouton « Interpréteur de code » d'Open WebUI permet au modèle d'écrire puis d'exécuter du Python (calculs, pandas, graphiques, fichiers Excel). Le code tourne dans un conteneur Jupyter **isolé** :
+  - aucun accès à Internet, au réseau local ni à la machine ;
+  - un réseau sans sortie, plus des règles nftables qui refusent toute connexion lancée depuis le conteneur ;
+  - limité en mémoire et en processus, sans privilèges.
+
+```bash
+sudo ia-services etat
+```
 
 ## Voix
 

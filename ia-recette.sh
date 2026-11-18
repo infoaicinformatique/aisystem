@@ -144,6 +144,32 @@ else
   fi
 fi
 
+if [ -x "$BIN/ia-services" ]; then
+  SV=$("$BIN/ia-services" etat --json 2>/dev/null)
+  for s in "docling:Lecture (Docling)" "recherche_web:Recherche web" "code:Bac a sable du code"; do
+    voulu=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get(sys.argv[2], "?"))' "$SV" "${s%%:*}" 2>/dev/null)
+    e=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get({"recherche_web": "recherche_service"}.get(sys.argv[2], sys.argv[2] + "_service"), "?"))' "$SV" "${s%%:*}" 2>/dev/null)
+    if [ "$voulu" != oui ]; then note INFO "${s#*:}" "desactive"
+    elif [ "$e" = pret ]; then note OK "${s#*:}" "pret"
+    else note ATTENTION "${s#*:}" "$e (sudo ia-services appliquer)"; fi
+  done
+  if [ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("code"))' "$SV" 2>/dev/null)" = oui ]; then
+    nft list table inet ia_bac_a_sable >/dev/null 2>&1 && note OK "Isolement du bac a sable" "regles nftables en place" \
+      || note ECHEC "Isolement du bac a sable" "regles absentes (sudo ia-services pare-feu)"
+  fi
+fi
+if [ "${IA_VPN:-non}" = oui ]; then
+  ip link show wg-ia >/dev/null 2>&1 && note OK "VPN" "actif ($IA_VPN_ADRESSE, UDP $IA_VPN_PORT)" \
+    || note ECHEC "VPN" "active mais interface absente (journalctl -u wg-quick@wg-ia)"
+fi
+if grep -q '^IA_CONSOLE_TOTP="..*"' "$ETC/console.conf" 2>/dev/null; then note OK "Double authentification" "active"
+else note INFO "Double authentification" "desactivee (console, Securite & alertes)"; fi
+if grep -q '^IA_SAUV_AUTO="oui"' "$ETC/sauvegarde-auto.conf" 2>/dev/null; then
+  SA=$(python3 -c 'import json; e=json.load(open("/var/lib/ia/sauvegarde-auto.json")); print(("OK" if e.get("ok") else "ATTENTION") + "\t" + e.get("derniere", "?") + " : " + e.get("message", "")[:120])' 2>/dev/null)
+  if [ -n "$SA" ]; then note "${SA%%$'\t'*}" "Sauvegarde automatique" "${SA#*$'\t'}"
+  else note INFO "Sauvegarde automatique" "active, pas encore lancee"; fi
+fi
+
 # ------------------------------------------------------------------ services
 section "Services"
 PORT_CONSOLE=${IA_CONSOLE_PORT:-8443}

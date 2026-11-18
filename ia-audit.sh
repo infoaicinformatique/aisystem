@@ -12,7 +12,7 @@ set -uo pipefail
 
 # Motifs (syntaxe des « case » du shell)
 SOCLE='cron.service|dbus.service|getty@*|serial-getty@*|ssh.service|ssh.socket|systemd-*|polkit.service|user@*|irqbalance.service|unattended-upgrades.service|dm-event.socket|lvm2-*|uuidd.socket|dbus.socket|apt-daily.timer|apt-daily-upgrade.timer|dpkg-db-backup.timer|logrotate.timer|fstrim.timer'
-IA='docker.service|docker.socket|containerd.service|vllm.service|vllm2.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target'
+IA='docker.service|docker.socket|containerd.service|vllm.service|vllm2.service|wg-quick@wg-ia.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target'
 
 conforme() { # conforme <unite> -> "socle", "ia" ou "" (a verifier)
   local u=$1
@@ -35,7 +35,7 @@ done < <( { systemctl list-units --type=service --state=running --no-legend --pl
 echo
 echo "== Ports ouverts sur le reseau"
 # Attendus : 22 (SSH), 443 et 8080 (API), 8443 (console), 3000 (Open WebUI), 3001 (Grafana), 68 (DHCP)
-PORTS_OK=' 22 443 8080 8443 3000 3001 68 '
+PORTS_OK=' 22 443 8080 8443 3000 3001 68 51820 '
 # Clients systeme dont le port local change a chaque requete (horloge NTP, DNS, DHCP)
 PROCESSUS_SOCLE=' systemd-timesyn systemd-resolve systemd-network '
 while read -r proto adresse processus; do
@@ -57,6 +57,9 @@ if command -v docker >/dev/null; then
       vllm2) printf '   %-45s second modele (option deux modeles)\n' "$nom" ;;
       ia-embeddings|ia-reranker) printf '   %-45s documents : embeddings et reranker\n' "$nom" ;;
       ia-voix) printf '   %-45s voix : dictee et lecture (optionnelle)\n' "$nom" ;;
+      ia-docling) printf '   %-45s lecture des documents (Docling)\n' "$nom" ;;
+      ia-recherche) printf '   %-45s recherche web (SearXNG)\n' "$nom" ;;
+      ia-code) printf '   %-45s bac a sable du code (isole du reseau)\n' "$nom" ;;
       open-webui) printf '   %-45s interface de discussion (optionnelle)\n' "$nom" ;;
       ia-grafana|ia-prometheus|ia-noeud) printf '   %-45s statistiques (optionnelles)\n' "$nom" ;;
       *) printf '   %-45s A VERIFIER\n' "$nom"; A_VERIFIER+=("conteneur $nom") ;;

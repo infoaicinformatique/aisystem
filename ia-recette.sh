@@ -86,15 +86,19 @@ else
 fi
 
 # ------------------------------------------------------------------ vLLM
-section "Moteur vLLM"
+MOTEUR=${VLLM_MOTEUR:-vllm}; NOM_MOTEUR=vLLM; [ "$MOTEUR" = sglang ] && NOM_MOTEUR=SGLang
+section "Moteur d'inference ($NOM_MOTEUR)"
 if [ "$ATTENDRE" = 1 ]; then
   echo "  Attente du chargement du modele (45 min au plus)..."
   for _ in $(seq 1 180); do curl -sf -m 5 "$VLLM/health" >/dev/null && break; sleep 15; done
 fi
 systemctl is-active -q vllm && note OK "Service vllm" "actif" || note ECHEC "Service vllm" "$(systemctl is-active vllm 2>/dev/null) (journalctl -u vllm)"
 if curl -sf -m 5 "$VLLM/health" >/dev/null; then
-  note OK "vLLM pret" "$(curl -s -m 5 "$VLLM/version" | python3 -c 'import json,sys; print("version " + json.load(sys.stdin).get("version", "?"))' 2>/dev/null)"
+  ROUTE_VERSION=/version; [ "$MOTEUR" = sglang ] && ROUTE_VERSION=/get_server_info
+  note OK "$NOM_MOTEUR pret" "$(curl -s -m 5 "$VLLM$ROUTE_VERSION" | python3 -c 'import json,sys; print("version " + json.load(sys.stdin).get("version", "?"))' 2>/dev/null)"
   SERVI=$(curl -s -m 5 "$VLLM/v1/models" | python3 -c 'import json,sys; m=json.load(sys.stdin)["data"][0]; print(m.get("root") or m["id"], m.get("max_model_len"))' 2>/dev/null)
+  # SGLang annonce le modele sous son nom de service (« local ») : le depot est celui de la configuration
+  [ "${SERVI%% *}" = local ] && SERVI="${VLLM_MODELE:-?} ${SERVI#* }"
   if [ "${SERVI%% *}" = "${VLLM_MODELE:-}" ]; then note OK "Modele servi" "$SERVI tokens de contexte"
   else note ATTENTION "Modele servi" "$SERVI (configure : ${VLLM_MODELE:-?})"; fi
   SORTIE=$(curl -s -m 120 -w '\n%{time_total}' "$VLLM/v1/chat/completions" -H 'Content-Type: application/json' \
@@ -115,7 +119,7 @@ if curl -sf -m 5 "$VLLM/health" >/dev/null; then
       || note ATTENTION "Performances" "mesure impossible"
   fi
 else
-  note ECHEC "vLLM pret" "ne repond pas sur $VLLM (chargement en cours ? journalctl -u vllm -f)"
+  note ECHEC "$NOM_MOTEUR pret" "ne repond pas sur $VLLM (chargement en cours ? journalctl -u vllm -f)"
 fi
 
 # ------------------------------------------------------------------ services

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Prereglages vLLM calcules pour chaque modele telecharge sur la machine.
+"""Prereglages calcules pour chaque modele telecharge sur la machine, pour vLLM et pour SGLang.
 
-  ia-prereglages                                  modeles installes et leurs prereglages
-  ia-prereglages --json                           la meme chose pour la console web
-  ia-prereglages appliquer <depot> <prereglage>   applique (retour automatique si vLLM ne demarre pas)
+  ia-prereglages                                            modeles installes et leurs prereglages
+  ia-prereglages --json                                     la meme chose pour la console web
+  ia-prereglages appliquer <depot> <prereglage> [moteur]    applique (vllm par defaut, ou sglang) ;
+                                                            retour automatique si le moteur ne demarre pas
 
 Pour chaque modele present dans le cache Hugging Face (/opt/ia/huggingface), la configuration
 du modele (couches, tetes d'attention, quantification, contexte maximal, MoE, MTP) et la memoire
@@ -16,6 +17,8 @@ contexte et le nombre de requetes simultanees possibles. Prereglages proposes :
   long         le plus long contexte possible (gros documents)
 
 Un prereglage impossible (modele trop gros, contexte sans interet) n'est pas propose.
+Decodage speculatif choisi par ordre d'efficacite : DFlash (brouillon par blocs), EAGLE-3, MTP
+(integre au modele), sinon n-gram pour la reactivite.
 """
 import glob
 import json
@@ -34,11 +37,18 @@ CONTEXTE_COURANT = 32768
 REQUETE_TYPE = 4096   # taille d'une requete courante (question + reponse), pour les estimations
 TYPES_SANS_KV_FP8 = {"gpt_oss"}   # attention a « sinks » : cache KV FP8 non pris en charge
 
-# Brouillons EAGLE-3 publies pour des modeles connus (telecharges au premier lancement si absents)
+MOTEURS = ("vllm", "sglang")
+# Brouillons publies pour des modeles connus (methode, depot) ; telecharges au premier lancement si absents
 BROUILLONS_CONNUS = {
-    "qwen3-32b": "RedHatAI/Qwen3-32B-speculator.eagle3",
-    "qwen3-30b-a3b-instruct-2507": "RedHatAI/Qwen3-30B-A3B-Instruct-2507-speculator.eagle3",
+    "qwen3.8-27b": ("dflash", "incoai/Qwen3.8-27B-DFlash2"),
+    "qwen3.6-35b-a3b": ("dflash", "incoai/Qwen3.6-35B-A3B-DFlash2"),
+    "qwen3-32b": ("eagle3", "RedHatAI/Qwen3-32B-speculator.eagle3"),
+    "qwen3-30b-a3b-instruct-2507": ("eagle3", "RedHatAI/Qwen3-30B-A3B-Instruct-2507-speculator.eagle3"),
+    "llama-3.3-70b-instruct": ("eagle3", "RedHatAI/Llama-3.3-70B-Instruct-speculator.eagle3"),
 }
+PRIORITE_SPEC = {"dflash": 0, "eagle3": 1}
+# Tokens proposes par etape : DFlash propose un bloc entier (8 = 7 tokens + 1)
+TOKENS_SPEC = {"dflash": "7", "eagle3": "3", "mtp": "3", "ngram": "3", "non": "3"}
 
 TITRES = {
     "equilibre": "Équilibré",
@@ -81,7 +91,8 @@ def cartes(conf):
 def nom_court(depot):
     """« RedHatAI/Qwen3-32B-quantized.w4a16 » -> « qwen3-32b » : le modele d'origine, sans quantification."""
     n = depot.split("/")[-1].lower()
-    suffixes = r"[-_.](fp8(-dynamic)?|awq|gptq(-int[48])?|nvfp4|mxfp4|quantized|w4a16|w8a8|w8a16|int4|int8|bf16|fp16|gguf)$"
+    suffixes = (r"[-_.](fp8(-dynamic)?|awq(-int4)?|gptq(-int[48])?|nvfp4|mxfp4|quantized|w4a16|w8a8|w8a16|int4|int8|bf16|"
+                r"fp16|gguf|dflash2?|speculator|eagle3|it)$")
     precedent = None
     while precedent != n:
         precedent, n = n, re.sub(suffixes, "", n)
@@ -105,18 +116,45 @@ def quantification(cfg):
             "bitsandbytes": "bitsandbytes", "modelopt": "NVFP4 / FP8 (ModelOpt)"}.get(m, m)
 
 
-def options_modele(depot, type_):
+# Noms des analyseurs (verifies dans les sources de vLLM et de SGLang) : (vLLM, SGLang)
+ANALYSEURS_RAISONNEMENT = {"deepseek_r1": ("deepseek_r1", "deepseek-r1"), "qwen3": ("qwen3", "qwen3"),
+                           "gemma4": ("gemma4", "gemma4")}
+ANALYSEURS_OUTILS = {"hermes": ("hermes", "hermes"), "qwen3_coder": ("qwen3_coder", "qwen3_coder"),
+                     "qwen_xml": ("qwen3_xml", "qwen3_coder"), "qwen25": ("hermes", "qwen25"),
+                     "llama3": ("llama3_json", "llama3"), "gemma4": ("gemma4", None), "gpt_oss": ("openai", "gpt-oss")}
+
+
+def options_modele(depot, type_, quant, moteur="vllm"):
     """Analyse du raisonnement et appels d'outils (API compatible OpenAI) selon la famille du modele."""
     n = depot.lower()
-    opts = []
+    i = MOTEURS.index(moteur)
+    raisonnement = outils = None
     if "thinking-2507" in n or "qwq" in n or "deepseek-r1" in n:
-        opts.append("--reasoning-parser deepseek_r1")
-    elif type_.startswith("qwen3") and "instruct-2507" not in n and "coder" not in n and type_ != "qwen3_next":
-        opts.append("--reasoning-parser qwen3")
-    if type_.startswith(("qwen2", "qwen3")):
-        opts.append("--enable-auto-tool-choice --tool-call-parser " + ("qwen3_coder" if "coder" in n else "hermes"))
+        raisonnement = "deepseek_r1"
+    elif type_.startswith("qwen3") and "instruct" not in n and "coder" not in n and type_ != "qwen3_next":
+        raisonnement = "qwen3"
+    elif type_.startswith("gemma4"):
+        raisonnement = "gemma4"
+    if type_.startswith(("qwen3_5", "qwen3_6", "qwen4")):
+        outils = "qwen_xml"            # Qwen 3.5 et suivants : appels d'outils au format XML
+    elif type_.startswith("qwen3"):
+        outils = "qwen3_coder" if "coder" in n else "hermes"
+    elif type_.startswith("qwen2"):
+        outils = "qwen25"
     elif type_ == "llama" and "llama-3" in n:
-        opts.append("--enable-auto-tool-choice --tool-call-parser llama3_json")
+        outils = "llama3"
+    elif type_.startswith("gemma4"):
+        outils = "gemma4"
+    elif type_ == "gpt_oss":
+        outils = "gpt_oss"
+    opts = []
+    if raisonnement:
+        opts.append(f"--reasoning-parser {ANALYSEURS_RAISONNEMENT[raisonnement][i]}")
+    if outils and ANALYSEURS_OUTILS[outils][i]:
+        opts.append(("--enable-auto-tool-choice " if moteur == "vllm" else "")
+                    + f"--tool-call-parser {ANALYSEURS_OUTILS[outils][i]}")
+    if quant == "modelopt" and moteur == "vllm":
+        opts.append("--quantization modelopt")   # NVFP4 de NVIDIA (recommande sur leurs fiches)
     return " ".join(opts)
 
 
@@ -136,9 +174,12 @@ def lire_modele(dossier):
                 if os.path.exists(p))
     incomplet = bool(glob.glob(f"{dossier}/blobs/*.incomplete"))
     archis = " ".join(cfg.get("architectures") or [])
+    if "DFlash" in archis or "dflash" in depot.lower():
+        # Le brouillon DFlash porte le nom de son modele : « Qwen3.8-27B-DFlash2 » -> qwen3.8-27b
+        return {"depot": depot, "brouillon_pour": nom_court(depot), "methode": "dflash", "poids": poids}
     if cfg.get("speculators_model_type") or "Eagle" in archis or "eagle" in depot.lower():
         verif = ((cfg.get("speculators_config") or {}).get("verifier") or {}).get("name_or_path", "")
-        return {"depot": depot, "brouillon_pour": verif, "poids": poids}
+        return {"depot": depot, "brouillon_pour": nom_court(verif) if verif else "", "methode": "eagle3", "poids": poids}
     t = cfg.get("text_config") or cfg
     if not t.get("num_hidden_layers") or not re.search(r"ForCausalLM|ForConditionalGeneration", archis):
         return None
@@ -166,7 +207,9 @@ def lire_modele(dossier):
         "moe": int(experts) if experts else None, "kv_valeurs_par_token": kv_valeurs, "mla": mla,
         "tetes_kv": tetes_kv, "mtp": bool(t.get("num_nextn_predict_layers") or t.get("mtp_num_hidden_layers")
                                         or type_ == "qwen3_next"),
-        "options": options_modele(depot, type_), "kv_fp8": type_ not in TYPES_SANS_KV_FP8,
+        "options": {mo: options_modele(depot, type_, (cfg.get("quantization_config") or t.get("quantization_config") or {})
+                                       .get("quant_method", ""), mo) for mo in MOTEURS},
+        "kv_fp8": type_ not in TYPES_SANS_KV_FP8,
     }
 
 
@@ -191,13 +234,13 @@ def arrondi(x, pas=1024):
     return int(x // pas * pas)
 
 
-def prereglages(m, memoires, conf, brouillons):
+def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
     util = float(conf.get("VLLM_GPU_MEM") or 0.92)
     n = len(memoires)
     ctx_courant = min(m["contexte_max"], CONTEXTE_COURANT)
     kv_fp8 = "fp8" if m["kv_fp8"] else "auto"
     brouillon = brouillons.get(nom_court(m["depot"]))
-    spec = ("eagle3", brouillon) if brouillon else (("mtp", "") if m["mtp"] else ("non", ""))
+    spec = brouillon if brouillon else (("mtp", "") if m["mtp"] else ("non", ""))
     if capacite(m, memoires, util, "tp", kv_fp8) is None:
         return [], (f"trop gros : {m['poids'] / 1e9:.0f} Go de poids pour {n} carte(s) de "
                     f"{min(memoires) / GIO:.0f} Go (prenez une version quantifiée en 4 bits)")
@@ -217,13 +260,14 @@ def prereglages(m, memoires, conf, brouillons):
         if ctx < 4096:
             return
         reglages = {
-            "VLLM_MODELE": m["depot"], "VLLM_MAX_LEN": str(ctx), "VLLM_KV_DTYPE": kv, "VLLM_ARGS_SUP": m["options"],
+            "VLLM_MOTEUR": moteur, "VLLM_MODELE": m["depot"], "VLLM_MAX_LEN": str(ctx), "VLLM_KV_DTYPE": kv,
+            ("VLLM_ARGS_SUP" if moteur == "vllm" else "SGLANG_ARGS_SUP"): m["options"][moteur],
             "VLLM_REPARTITION": repartition, "VLLM_MAX_SEQS": str(seqs), "VLLM_MAX_BATCH_TOKENS": str(lot),
-            "VLLM_SPECULATIF": speculatif[0], "VLLM_SPEC_BROUILLON": speculatif[1], "VLLM_SPEC_TOKENS": "3",
-            "VLLM_ASYNC": "auto", "VLLM_KV_RAM": "auto",
+            "VLLM_SPECULATIF": speculatif[0], "VLLM_SPEC_BROUILLON": speculatif[1],
+            "VLLM_SPEC_TOKENS": TOKENS_SPEC.get(speculatif[0], "3"), "VLLM_ASYNC": "auto", "VLLM_KV_RAM": "auto",
         }
         liste.append({
-            "nom": nom, "titre": TITRES[nom], "description": description, "reglages": reglages,
+            "nom": nom, "titre": TITRES[nom], "description": description, "reglages": reglages, "moteur": moteur,
             "estimation": {"tokens_cache": cap, "requetes_courantes": cap // REQUETE_TYPE,
                            "requetes_contexte_plein": cap // ctx},
         })
@@ -251,34 +295,43 @@ def inventaire():
     trouves = [x for x in (lire_modele(d) for d in sorted(glob.glob(f"{HUB}/models--*"))) if x]
     brouillons = dict(BROUILLONS_CONNUS)
     installes = {}
-    for b in trouves:
-        if "brouillon_pour" in b:
-            installes[b["depot"]] = b
-            if b["brouillon_pour"]:
-                brouillons[nom_court(b["brouillon_pour"])] = b["depot"]
+    for b in sorted((x for x in trouves if "brouillon_pour" in x), key=lambda x: PRIORITE_SPEC.get(x["methode"], 9), reverse=True):
+        installes[b["depot"]] = b
+        if b["brouillon_pour"]:
+            # Un brouillon installe remplace un brouillon connu moins efficace (DFlash avant EAGLE-3)
+            connu = brouillons.get(b["brouillon_pour"])
+            if not connu or PRIORITE_SPEC.get(b["methode"], 9) <= PRIORITE_SPEC.get(connu[0], 9):
+                brouillons[b["brouillon_pour"]] = (b["methode"], b["depot"])
+    moteur_actuel = conf.get("VLLM_MOTEUR") or "vllm"
     modeles = []
     for m in trouves:
         if "brouillon_pour" in m:
             continue
-        liste, raison = prereglages(m, memoires, conf, brouillons) if not m["incomplet"] else ([], "téléchargement en cours ou interrompu")
         actuel = m["depot"] == conf.get("VLLM_MODELE")
-        modeles.append({
-            "depot": m["depot"], "taille_go": round(m["poids"] / 1e9, 1), "quantification": m["quantification"],
-            "type": m["type"], "moe": m["moe"], "contexte_max": m["contexte_max"], "mtp": m["mtp"],
-            "actuel": actuel, "prereglages": liste, "remarque": raison,
-            "prereglage_actuel": next((p["nom"] for p in liste if actuel and all(
-                conf.get(k, "") == v for k, v in p["reglages"].items())), None),
-        })
-    return {"cartes": [round(x / GIO, 1) for x in memoires], "modeles": modeles,
+        fiche = {"depot": m["depot"], "taille_go": round(m["poids"] / 1e9, 1), "quantification": m["quantification"],
+                 "type": m["type"], "moe": m["moe"], "contexte_max": m["contexte_max"], "mtp": m["mtp"], "actuel": actuel}
+        for moteur in MOTEURS:
+            cle = "prereglages" if moteur == "vllm" else f"prereglages_{moteur}"
+            liste, raison = prereglages(m, memoires, conf, brouillons, moteur) if not m["incomplet"] \
+                else ([], "téléchargement en cours ou interrompu")
+            fiche[cle], fiche["remarque"] = liste, raison
+            if actuel and moteur == moteur_actuel:
+                fiche["prereglage_actuel"] = next((p["nom"] for p in liste if all(
+                    conf.get(k, "") == v for k, v in p["reglages"].items())), None)
+        fiche.setdefault("prereglage_actuel", None)
+        modeles.append(fiche)
+    return {"cartes": [round(x / GIO, 1) for x in memoires], "modeles": modeles, "moteur": moteur_actuel,
             "brouillons": sorted(installes)}
 
 
-def appliquer(depot, nom):
+def appliquer(depot, nom, moteur="vllm"):
+    if moteur not in MOTEURS:
+        sys.exit(f"Moteur inconnu : {moteur} (vllm ou sglang)")
     inv = inventaire()
     m = next((x for x in inv["modeles"] if x["depot"] == depot), None)
     if not m:
         sys.exit(f"Modèle non installé : {depot}")
-    p = next((x for x in m["prereglages"] if x["nom"] == nom), None)
+    p = next((x for x in m["prereglages" if moteur == "vllm" else f"prereglages_{moteur}"] if x["nom"] == nom), None)
     if not p:
         sys.exit(f"Préréglage indisponible pour ce modèle : {nom}" + (f" ({m['remarque']})" if m["remarque"] else ""))
     try:
@@ -296,7 +349,8 @@ def appliquer(depot, nom):
     with open(proposee, "w", encoding="utf-8") as f:
         f.write("\n".join(lignes) + "\n")
     r = p["reglages"]
-    print(f"Préréglage « {p['titre']} » pour {depot} : contexte {r['VLLM_MAX_LEN']} tokens, cache KV {r['VLLM_KV_DTYPE']}, "
+    print(f"Préréglage « {p['titre']} » ({'SGLang' if moteur == 'sglang' else 'vLLM'}) pour {depot} : "
+          f"contexte {r['VLLM_MAX_LEN']} tokens, cache KV {r['VLLM_KV_DTYPE']}, "
           f"{'une copie par carte' if r['VLLM_REPARTITION'] == 'dp' else 'modèle coupé sur les cartes'}, "
           f"décodage spéculatif {r['VLLM_SPECULATIF']}, {r['VLLM_MAX_SEQS']} requêtes simultanées au plus.", flush=True)
     os.execv(f"{BIN}/ia-appliquer-vllm", [f"{BIN}/ia-appliquer-vllm", proposee])
@@ -307,29 +361,30 @@ def afficher():
     print(f"Cartes : {len(inv['cartes'])} x {min(inv['cartes'] or [0]):.0f} Go")
     if not inv["modeles"]:
         print("Aucun modèle téléchargé (choisissez-en un dans la console, onglet Modèle & inférence).")
+    print(f"Moteur en service : {'SGLang' if inv['moteur'] == 'sglang' else 'vLLM'}")
     for m in inv["modeles"]:
         print(f"\n{m['depot']}{'   <- actuel' if m['actuel'] else ''}")
         print(f"  {m['taille_go']} Go, {m['quantification']}" + (f", MoE {m['moe']} experts" if m["moe"] else "")
               + f", contexte jusqu'à {m['contexte_max']} tokens")
         if m["remarque"]:
             print(f"  {m['remarque']}")
-        for p in m["prereglages"]:
+        for p in m["prereglages"] + m["prereglages_sglang"]:
             r, e = p["reglages"], p["estimation"]
-            print(f"  {p['nom']:11} {p['titre']:14} contexte {int(r['VLLM_MAX_LEN']):>7}  KV {r['VLLM_KV_DTYPE']:4}  "
+            print(f"  {p['moteur']:6} {p['nom']:11} {p['titre']:14} contexte {int(r['VLLM_MAX_LEN']):>7}  KV {r['VLLM_KV_DTYPE']:4}  "
                   f"{'1 copie/carte' if r['VLLM_REPARTITION'] == 'dp' else 'coupé       '}  spéculatif {r['VLLM_SPECULATIF']:6}  "
                   f"~{e['requetes_courantes']} requêtes de 4k tokens en cache"
-                  + ("  <- appliqué" if p["nom"] == m["prereglage_actuel"] else ""))
+                  + ("  <- appliqué" if p["nom"] == m["prereglage_actuel"] and p["moteur"] == inv["moteur"] and m["actuel"] else ""))
     if inv["brouillons"]:
-        print(f"\nModèles brouillons (EAGLE-3) installés : {', '.join(inv['brouillons'])}")
-    print("\nAppliquer : sudo ia-prereglages appliquer <dépôt> <préréglage>   (ou console, onglet Modèle & inférence)")
+        print(f"\nModèles brouillons (DFlash, EAGLE-3) installés : {', '.join(inv['brouillons'])}")
+    print("\nAppliquer : sudo ia-prereglages appliquer <dépôt> <préréglage> [vllm|sglang]   (ou console, onglet Modèle & inférence)")
 
 
 def main():
     args = sys.argv[1:]
     if args[:1] == ["--json"]:
         print(json.dumps(inventaire(), ensure_ascii=False))
-    elif args[:1] == ["appliquer"] and len(args) == 3:
-        appliquer(args[1], args[2])
+    elif args[:1] == ["appliquer"] and len(args) in (3, 4):
+        appliquer(args[1], args[2], args[3] if len(args) == 4 else "vllm")
     elif not args:
         afficher()
     else:

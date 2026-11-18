@@ -216,8 +216,8 @@ def constats(conf, etat):
         except (OSError, ValueError):
             pass
     if not sante:
-        trouves.append(("vllm", "vllm", "critique", "vLLM ne répond plus",
-                        f"Le serveur d'inférence ne répond plus (service : {actif}). Les questions passent par le cloud "
+        trouves.append(("vllm", "vllm", "critique", "Le moteur d'inférence ne répond plus",
+                        f"Le moteur d'inférence (vLLM ou SGLang) ne répond plus (service : {actif}). Les questions passent par le cloud "
                         "si une clé est configurée. Journal : console, onglet Journaux, ou « journalctl -u vllm »."))
 
     # Cartes graphiques

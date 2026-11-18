@@ -43,7 +43,7 @@ ICI="$(cd "$(dirname "$0")" && pwd)"
 SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
-         ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh)
+         ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -292,6 +292,11 @@ VLLM_SPEC_TOKENS="3"
 VLLM_ASYNC="auto"
 # Repartition : tp (modele coupe sur les cartes) | dp (une copie par carte)
 VLLM_REPARTITION="tp"
+# Moteur d'inference : vllm ou sglang (meme API ; « ia-comparer » mesure les deux)
+VLLM_MOTEUR="vllm"
+SGLANG_IMAGE="lmsysorg/sglang:v0.5.23-cu130"
+SGLANG_IMAGE_PRECEDENTE=""
+SGLANG_ARGS_SUP=""
 # Cache KV etendu a la memoire vive : non | auto (la moitie de la RAM, 24 Go toujours laisses au systeme) | Go
 VLLM_KV_RAM="auto"
 # Nombre de cartes sur lesquelles le modele est reparti
@@ -309,7 +314,7 @@ EOF
 EOF
 fi
 run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur; do
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer; do
   run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
 done
 run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
@@ -318,7 +323,11 @@ run install -m 755 /opt/ia-station/ia-metriques.py /usr/local/bin/ia-metriques
 run install -m 755 /opt/ia-station/ia-prereglages.py /usr/local/bin/ia-prereglages
 run install -m 755 /opt/ia-station/ia-modeles.py /usr/local/bin/ia-modeles
 run install -m 755 /opt/ia-station/ia-sauvegarde.py /usr/local/bin/ia-sauvegarde
-run mkdir -p /opt/ia/huggingface /opt/ia/cache/vllm /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
+run mkdir -p /opt/ia/huggingface /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
+# Mise a niveau d'une installation anterieure : reglages du second moteur
+if [ "$DRY" = 0 ] && [ -f /etc/ia/vllm.conf ] && ! grep -q '^VLLM_MOTEUR=' /etc/ia/vllm.conf; then
+  printf '%s\n' 'VLLM_MOTEUR="vllm"' 'SGLANG_IMAGE="lmsysorg/sglang:v0.5.23-cu130"' 'SGLANG_IMAGE_PRECEDENTE=""' 'SGLANG_ARGS_SUP=""' >> /etc/ia/vllm.conf
+fi
 
 ecrire /etc/systemd/system/vllm.service <<'EOF'
 [Unit]

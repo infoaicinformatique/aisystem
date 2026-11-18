@@ -209,6 +209,8 @@ ACTIONS = {
     "instantane_supprimer": ("Validation de la mise à jour", commande("ia-instantane", "supprimer")),
     "alertes_tester": ("Envoi d'une alerte d'essai", commande("ia-alertes", "tester")),
     "maj_stats": ("Mise à jour des statistiques (Grafana)", commande("ia-maj-systeme", "--stats")),
+    "maj_sglang": ("Mise à jour de SGLang", commande("ia-maj-systeme", "--sglang")),
+    "comparer_moteurs": ("Comparaison de vLLM et SGLang", commande("ia-comparer")),
     "onduleur_detecter": ("Recherche d'un onduleur", commande("ia-onduleur", "detecter")),
     "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
 }
@@ -265,17 +267,20 @@ def http_local(chemin, timeout=3):
 def etat_vllm():
     actif = executer(["systemctl", "is-active", "vllm"]).strip() or "inconnu"
     pret = http_local("/health") is not None
-    e = {"service": actif, "pret": pret}
+    moteur = lire_conf(F_VLLM).get("VLLM_MOTEUR") or "vllm"
+    e = {"service": actif, "pret": pret, "moteur": moteur}
     if not pret:
         return e
     try:
-        e["version"] = json.loads(http_local("/version") or "{}").get("version")
+        e["version"] = json.loads(http_local("/get_server_info" if moteur == "sglang" else "/version") or "{}").get("version")
         m = json.loads(http_local("/v1/models") or "{}")["data"][0]
         e["modele"] = m.get("root") or m.get("id")
+        if e["modele"] == "local":   # SGLang ne renvoie que le nom servi
+            e["modele"] = lire_conf(F_VLLM).get("VLLM_MODELE") or "local"
         e["contexte"] = m.get("max_model_len")
     except (ValueError, KeyError, IndexError):
         pass
-    valeurs = {}
+    valeurs, comptes = {}, {}
     for ligne in (http_local("/metrics") or "").splitlines():
         if ligne.startswith("#") or " " not in ligne:
             continue
@@ -283,9 +288,14 @@ def etat_vllm():
         nom = nom.split("{")[0]
         if nombre(val) is not None:
             valeurs[nom] = valeurs.get(nom, 0) + nombre(val)
-    e["en_cours"] = valeurs.get("vllm:num_requests_running")
-    e["en_attente"] = valeurs.get("vllm:num_requests_waiting")
-    e["cache_kv"] = valeurs.get("vllm:kv_cache_usage_perc", valeurs.get("vllm:gpu_cache_usage_perc"))
+            comptes[nom] = comptes.get(nom, 0) + 1
+    def premiere(*noms):
+        return next((valeurs[n] for n in noms if n in valeurs), None)
+    e["en_cours"] = premiere("vllm:num_requests_running", "sglang:num_running_reqs")
+    e["en_attente"] = premiere("vllm:num_requests_waiting", "sglang:num_queue_reqs")
+    # Taux d'occupation : moyenne des copies du modele (une par carte en « une copie par carte »)
+    kv = next((n for n in ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "sglang:token_usage") if n in valeurs), None)
+    e["cache_kv"] = valeurs[kv] / comptes[kv] if kv else None
     return e
 
 
@@ -439,9 +449,10 @@ def profils():
     liste = []
     for ligne in executer(commande("ia-modele", "--liste-brute")).splitlines():
         p = ligne.split("|")
-        if len(p) == 8:
+        if len(p) in (8, 9):
             liste.append({"nom": p[0], "modele": p[1], "contexte": p[2], "kv": p[3], "options": p[4],
-                          "brouillon": p[5], "une_carte": p[6], "description": p[7]})
+                          "brouillon": p[5], "une_carte": p[6], "description": p[7],
+                          "speculatif": p[8] if len(p) == 9 else ("eagle3" if p[5] else "non")})
     return liste
 
 
@@ -513,8 +524,8 @@ def historique_mesures():
             lignes = [l.rstrip("\n").split("\t") for l in f if l.strip()]
     except OSError:
         return []
-    cles = ["date", "modele", "repartition", "speculatif", "async", "un_flux", "paralleles"]
-    return [dict(zip(cles, l)) for l in lignes[-15:] if len(l) == len(cles)][::-1]
+    cles = ["date", "modele", "repartition", "speculatif", "async", "un_flux", "paralleles", "moteur"]
+    return [{"moteur": "vllm", **dict(zip(cles, l))} for l in lignes[-15:] if len(l) in (7, 8)][::-1]
 
 
 # ================================================================ validation
@@ -563,12 +574,15 @@ PROFILS_TUNED = ("accelerator-performance", "throughput-performance", "latency-p
 
 
 def valider_vllm(d):
+    moteur = choix(d.get("moteur", "vllm"), ("vllm", "sglang"), "Moteur")
     return {
+        "VLLM_MOTEUR": moteur,
         "VLLM_MODELE": motif(d.get("modele"), r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", "Modèle"),
         "VLLM_MAX_LEN": entier(d.get("contexte"), 1024, 1048576, "Contexte"),
         "VLLM_KV_DTYPE": choix(d.get("kv"), ("auto", "fp8"), "Cache KV"),
         # Options vLLM supplementaires : pas de guillemets, $, ;, *, etc.
-        "VLLM_ARGS_SUP": motif(d.get("options", ""), r"[A-Za-z0-9 ._=:/,-]{0,300}", "Options avancées"),
+        ("SGLANG_ARGS_SUP" if moteur == "sglang" else "VLLM_ARGS_SUP"):
+            motif(d.get("options", ""), r"[A-Za-z0-9 ._=:/,-]{0,300}", "Options avancées"),
         "VLLM_GPU_MEM": decimal(d.get("gpu_mem"), 0.5, 0.97, "Mémoire GPU"),
         "VLLM_MAX_SEQS": entier(d.get("max_seqs"), 1, 2048, "Requêtes simultanées", vide_ok=True),
         "VLLM_MAX_BATCH_TOKENS": entier(d.get("max_batch"), 256, 262144, "Tokens par lot", vide_ok=True),
@@ -584,16 +598,16 @@ def kv_ram(v):
 
 
 def valider_acceleration(d):
-    spec = choix(d.get("speculatif"), ("non", "ngram", "eagle3", "mtp"), "Décodage spéculatif")
+    spec = choix(d.get("speculatif"), ("non", "ngram", "eagle3", "dflash", "mtp"), "Décodage spéculatif")
     brouillon = str(d.get("brouillon", "")).strip()
-    if spec == "eagle3" and not brouillon:
-        raise Invalide("Modèle brouillon EAGLE-3 : obligatoire pour EAGLE-3")
+    if spec in ("eagle3", "dflash") and not brouillon:
+        raise Invalide("Modèle brouillon : obligatoire pour EAGLE-3 et DFlash")
     if brouillon:
-        brouillon = motif(brouillon, r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", "Modèle brouillon EAGLE-3")
+        brouillon = motif(brouillon, r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", "Modèle brouillon")
     return {
         "VLLM_SPECULATIF": spec,
         "VLLM_SPEC_BROUILLON": brouillon,
-        "VLLM_SPEC_TOKENS": entier(d.get("spec_tokens"), 1, 8, "Tokens proposés par étape"),
+        "VLLM_SPEC_TOKENS": entier(d.get("spec_tokens"), 1, 15, "Tokens proposés par étape"),
         "VLLM_REPARTITION": choix(d.get("repartition"), ("tp", "dp"), "Répartition sur les cartes"),
         "VLLM_KV_RAM": kv_ram(d.get("kv_ram")),
         "VLLM_ASYNC": choix(d.get("async"), ("auto", "non"), "Ordonnancement asynchrone"),
@@ -995,8 +1009,9 @@ class Console(http.server.BaseHTTPRequestHandler):
             if url.path == "/api/config/prereglage":
                 depot = motif(d.get("depot"), r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", "Modèle")
                 nom = choix(d.get("nom"), ("equilibre", "reactivite", "debit", "long"), "Préréglage")
-                return self.tache("appliquer_vllm", f"Préréglage pour {depot.split('/')[-1]}",
-                                  commande("ia-prereglages", "appliquer", depot, nom))
+                moteur = choix(d.get("moteur", "vllm"), ("vllm", "sglang"), "Moteur")
+                return self.tache("appliquer_vllm", f"Préréglage pour {depot.split('/')[-1]} ({'SGLang' if moteur == 'sglang' else 'vLLM'})",
+                                  commande("ia-prereglages", "appliquer", depot, nom, moteur))
             if url.path == "/api/config/stats":
                 ecrire_conf(F_STATION, {"IA_STATS": choix(d.get("active"), OUI_NON, "Statistiques")})
                 return self.tache("stats_appliquer", "Statistiques : " + ("activation" if d.get("active") == "oui" else "désactivation"),
@@ -1127,7 +1142,7 @@ PAGE = """<!doctype html>
     <section id="tableau" class="onglet">
       <div class="grille" id="cartes-gpu"></div>
       <div class="grille">
-        <div class="carte"><h2>Moteur vLLM</h2><dl id="vllm"></dl>
+        <div class="carte"><h2 id="titre-moteur">Moteur d'inférence</h2><dl id="vllm"></dl>
           <div class="boutons">
             <button data-action="redemarrer_vllm">Redémarrer vLLM</button>
             <button data-action="bench">Mesurer les performances</button>
@@ -1175,7 +1190,13 @@ PAGE = """<!doctype html>
       </div>
       <div class="carte">
         <h2>Modèles installés : préréglages</h2>
-        <p class="discret">Pour chaque modèle déjà téléchargé, des réglages calculés d'après sa taille, sa quantification, son contexte maximal et la mémoire de vos cartes. Un clic applique le préréglage ; si vLLM ne démarre pas, l'ancienne configuration revient toute seule.</p>
+        <div class="boutons" style="margin:0 0 10px">
+          <span class="discret">Préréglages pour :</span>
+          <button type="button" class="petit choix-moteur" data-moteur="vllm">vLLM</button>
+          <button type="button" class="petit choix-moteur" data-moteur="sglang">SGLang</button>
+          <button type="button" class="petit" data-action="comparer_moteurs" data-confirmer="Comparer vLLM et SGLang sur le modèle et le préréglage en service ? Chaque moteur est chargé puis mesuré (plusieurs minutes, 15 Go à télécharger la première fois pour SGLang) ; le plus rapide est gardé.">Comparer les deux moteurs</button>
+        </div>
+        <p class="discret">Pour chaque modèle déjà téléchargé, des réglages calculés d'après sa taille, sa quantification, son contexte maximal et la mémoire de vos cartes. Un clic applique le préréglage avec le moteur choisi (vLLM ou SGLang) ; s'il ne démarre pas, l'ancienne configuration revient toute seule.</p>
         <div id="liste-installes"></div>
       </div>
       <form id="f-vllm" class="carte">
@@ -1184,10 +1205,13 @@ PAGE = """<!doctype html>
         <div class="champs">
           <label>Dépôt Hugging Face<input name="modele" required placeholder="Organisation/Modele"></label>
           <label>Contexte maximal (tokens)<input name="contexte" type="number" min="1024" step="1024" required></label>
-          <label>Options vLLM avancées<input name="options" placeholder="ex. --reasoning-parser qwen3"></label>
+          <label><span id="libelle-options">Options vLLM avancées</span><input name="options" placeholder="ex. --reasoning-parser qwen3"></label>
         </div>
         <h2>Performances</h2>
         <div class="champs">
+          <label>Moteur d'inférence
+            <select name="moteur"><option value="vllm">vLLM</option><option value="sglang">SGLang</option></select>
+            <small>Même API pour vos outils. SGLang est souvent plus rapide pour une personne seule, vLLM est la référence pour beaucoup de requêtes : comparez-les sur votre machine.</small></label>
           <label>Cache KV
             <select name="kv"><option value="auto">Précision d'origine (qualité max)</option>
             <option value="fp8">FP8 : 2× plus de contexte et de requêtes simultanées</option></select></label>
@@ -1208,18 +1232,19 @@ PAGE = """<!doctype html>
           <label>Décodage spéculatif
             <select name="speculatif">
               <option value="non">Aucun</option>
+              <option value="dflash">DFlash (brouillon par blocs, le plus rapide)</option>
               <option value="eagle3">EAGLE-3 (modèle brouillon)</option>
               <option value="ngram">n-gram (textes fournis)</option>
               <option value="mtp">MTP (intégré au modèle)</option></select>
             <small>Résultat identique. EAGLE-3 : ×1,5 à ×2 pour un utilisateur seul ; n-gram : résumés et corrections ; MTP : modèles qui l'intègrent. Le gain diminue sous forte charge.</small></label>
-          <label id="champ-brouillon">Modèle brouillon EAGLE-3<input name="brouillon" placeholder="Organisation/Modèle">
+          <label id="champ-brouillon">Modèle brouillon (EAGLE-3 ou DFlash)<input name="brouillon" placeholder="Organisation/Modèle">
             <small>Prérempli selon le profil. Il doit avoir été entraîné pour le modèle principal.</small></label>
           <label>Tokens proposés par étape<input name="spec_tokens" type="number" min="1" max="8">
             <small>3 est un bon point de départ ; plus haut aide un utilisateur seul, moins quand la charge monte.</small></label>
           <label>Cache KV étendu à la mémoire vive
             <select name="kv_ram" id="kv-ram"></select>
             <small id="aide-kv-ram">Les contextes qui ne tiennent plus dans les cartes sont gardés en mémoire vive au lieu d'être recalculés : les longues conversations et les documents relus répondent bien plus vite.</small></label>
-          <label>Ordonnancement asynchrone
+          <label id="champ-async">Ordonnancement asynchrone
             <select name="async">
               <option value="auto">Actif (défaut)</option>
               <option value="non">Désactivé</option></select>
@@ -1325,6 +1350,8 @@ PAGE = """<!doctype html>
           <button data-action="vllm_retour" data-confirmer="Revenir à la version précédente de vLLM ?">Version précédente</button></div>
         <div class="carte"><h3>Open WebUI</h3><p class="discret">Interface de discussion. Les conversations sont conservées.</p>
           <button data-action="maj_webui">Mettre à jour</button></div>
+        <div class="carte"><h3>SGLang</h3><p class="discret">Second moteur d'inférence (version stable pour les RTX 50xx). Testé avant d'être gardé s'il est en service.</p>
+          <button data-action="maj_sglang">Mettre à jour</button></div>
         <div class="carte"><h3>Statistiques</h3><p class="discret">Grafana et Prometheus. L'historique et les tableaux sont conservés.</p>
           <button data-action="maj_stats">Mettre à jour</button></div>
         <div class="carte"><h3>SDK Anthropic</h3><p class="discret">Utilise par la commande « ia » pour le cloud.</p>
@@ -1564,7 +1591,7 @@ button.petit{padding:4px 10px}button:disabled{opacity:.5;cursor:wait}
 .profil span{font-size:13px;color:var(--discret)}
 .installe{border-top:1px solid var(--bord);padding:14px 0 4px}.installe:first-child{border-top:0;padding-top:0}
 .installe h3{margin:0 0 2px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;word-break:break-all}
-.installe .profils{margin:10px 0 6px}
+.installe .profils{margin:10px 0 6px}button.choix-moteur.actif{background:var(--accent);border-color:var(--accent);color:var(--accent-texte)}
 .ligne-modele{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--bord);flex-wrap:wrap}
 .ligne-modele:last-child{border-bottom:0}.ligne-modele span{word-break:break-all}.ligne-modele small{display:inline;margin-left:6px}
 .progression{padding:10px 12px;border:1px solid var(--bord);border-radius:10px;margin:10px 0}.progression .jauge{margin:8px 0 4px}
@@ -1660,6 +1687,7 @@ async function rafraichir() {
     c.append(h, j, d); return c;
   }));
   const v = e.vllm;
+  $('#titre-moteur').textContent = 'Moteur ' + (v.moteur === 'sglang' ? 'SGLang' : 'vLLM');
   dl($('#vllm'), [
     ['État', v.pret ? 'Prêt' : (v.service === 'active' ? 'Chargement du modèle…' : 'Arrêté (' + v.service + ')'),
       v.pret ? 'etat-ok' : (v.service === 'active' ? 'etat-att' : 'etat-ko')],
@@ -1753,17 +1781,19 @@ async function chargerConfig() {
   fv.speculatif.value = v.VLLM_SPECULATIF === 'oui' ? 'ngram' : (v.VLLM_SPECULATIF || 'non');
   fv.brouillon.value = v.VLLM_SPEC_BROUILLON || ''; fv.spec_tokens.value = v.VLLM_SPEC_TOKENS || 3;
   fv.repartition.value = v.VLLM_REPARTITION || 'tp'; fv.async.value = v.VLLM_ASYNC || 'auto';
+  fv.moteur.value = v.VLLM_MOTEUR || 'vllm'; fv.options.value = (fv.moteur.value === 'sglang' ? v.SGLANG_ARGS_SUP : v.VLLM_ARGS_SUP) || '';
+  majChampMoteur();
   optionsKvRam(v.VLLM_KV_RAM || 'non');
   majChampsAcceleration(); afficherMesures(c.mesures || []);
   $('#profils').replaceChildren(...c.profils.map(p => {
     const b = document.createElement('button'); b.type = 'button'; b.className = 'profil';
     b.classList.toggle('choisi', p.modele === v.VLLM_MODELE);
-    const t = document.createElement('b'); t.textContent = ({rapide: 'Rapide', 'rapide-4bits': 'Rapide 4 bits', equilibre: 'Équilibre',
-      'equilibre-4bits': 'Équilibre 4 bits', 'equilibre-nvfp4': 'Équilibre NVFP4', qualite: 'Qualité'})[p.nom] || p.nom; const d = document.createElement('span'); d.textContent = p.description;
+    const t = document.createElement('b'); t.textContent = ({rapide: 'Rapide', equilibre: 'Équilibre',
+      'equilibre-4bits': 'Équilibre 4 bits', qualite: 'Qualité et images', code: 'Code'})[p.nom] || p.nom; const d = document.createElement('span'); d.textContent = p.description;
     b.append(t, d);
     b.onclick = () => { fv.modele.value = p.modele; fv.contexte.value = p.contexte; fv.kv.value = p.kv; fv.options.value = p.options;
-      fv.brouillon.value = p.brouillon;
-      if (!p.brouillon && fv.speculatif.value === 'eagle3') { fv.speculatif.value = 'non'; message('EAGLE-3 désactivé : pas de modèle brouillon pour ce profil.'); }
+      fv.brouillon.value = p.brouillon; fv.speculatif.value = p.speculatif;
+      fv.spec_tokens.value = p.speculatif === 'dflash' ? 7 : 3; fv.moteur.value = 'vllm'; majChampMoteur();
       if (p.une_carte === 'non' && fv.repartition.value === 'dp') { fv.repartition.value = 'tp'; message('Ce modèle ne tient pas sur une carte : retour au modèle coupé sur les deux cartes.'); }
       majChampsAcceleration(p.une_carte);
       $$('.profil').forEach(x => x.classList.toggle('choisi', x === b)); };
@@ -1797,7 +1827,15 @@ function formulaire(id, chemin, construire) {
 formulaire('#f-vllm', '/api/config/vllm', f => ({modele: val(f, 'modele'), contexte: val(f, 'contexte'), options: val(f, 'options'),
   kv: val(f, 'kv'), gpu_mem: val(f, 'gpu_mem'), max_seqs: val(f, 'max_seqs'), max_batch: val(f, 'max_batch'),
   speculatif: val(f, 'speculatif'), brouillon: val(f, 'brouillon'), spec_tokens: val(f, 'spec_tokens'),
-  repartition: val(f, 'repartition'), async: val(f, 'async'), kv_ram: val(f, 'kv_ram')}));
+  repartition: val(f, 'repartition'), async: val(f, 'async'), kv_ram: val(f, 'kv_ram'), moteur: val(f, 'moteur')}));
+function majChampMoteur() {
+  const f = $('#f-vllm'), sg = f.moteur.value === 'sglang';
+  $('#libelle-options').textContent = sg ? 'Options SGLang avancées' : 'Options vLLM avancées';
+  f.options.placeholder = sg ? 'ex. --reasoning-parser qwen3' : 'ex. --reasoning-parser qwen3';
+  $('#champ-async').hidden = sg;   // propre a vLLM
+}
+$('#f-vllm').moteur.onchange = () => { const f = $('#f-vllm'), v = (CONFIG && CONFIG.vllm) || {};
+  f.options.value = (f.moteur.value === 'sglang' ? v.SGLANG_ARGS_SUP : v.VLLM_ARGS_SUP) || ''; majChampMoteur(); };
 let RAM_GO = 0;
 function optionsKvRam(actuel) {
   const sel = $('#kv-ram'), auto = RAM_GO ? Math.max(0, Math.min(Math.floor(RAM_GO / 2), RAM_GO - 24)) : null;
@@ -1812,7 +1850,7 @@ function optionsKvRam(actuel) {
 }
 function majChampsAcceleration(uneCarte) {
   const f = $('#f-vllm');
-  $('#champ-brouillon').hidden = f.speculatif.value !== 'eagle3';
+  $('#champ-brouillon').hidden = !['eagle3', 'dflash'].includes(f.speculatif.value);
   if (uneCarte === 'serre' && f.repartition.value === 'dp')
     message('Une copie par carte : ce modèle tient de justesse, gardez le cache KV en FP8.');
 }
@@ -1822,16 +1860,16 @@ function afficherMesures(liste) {
   const zone = $('#mesures');
   if (!liste.length) { zone.innerHTML = '<p class="discret">Aucune mesure pour l\'instant.</p>'; return; }
   const t = document.createElement('table'); t.className = 'mesures';
-  const entete = ['Date', 'Modèle', 'Répartition', 'Spéculatif', 'Async', '1 requête', '16 en parallèle'];
+  const entete = ['Date', 'Moteur', 'Modèle', 'Répartition', 'Spéculatif', 'Async', '1 requête', '16 en parallèle'];
   t.innerHTML = '<thead><tr>' + entete.map(h => `<th>${h}</th>`).join('') + '</tr></thead>';
   const corps = document.createElement('tbody');
   const meilleur = Math.max(...liste.map(m => parseFloat(m.un_flux) || 0));
   liste.forEach(m => {
     const tr = document.createElement('tr');
-    [m.date, m.modele.split('/').pop(), m.repartition === 'dp' ? 'une copie par carte' : 'coupé sur 2 cartes',
+    [m.date, m.moteur === 'sglang' ? 'SGLang' : 'vLLM', m.modele.split('/').pop(), m.repartition === 'dp' ? 'une copie par carte' : 'coupé sur 2 cartes',
      m.speculatif, m.async, m.un_flux + ' tok/s', m.paralleles + ' tok/s'].forEach((v, i) => {
       const td = document.createElement('td'); td.textContent = v;
-      if (i === 5 && parseFloat(m.un_flux) === meilleur) td.className = 'etat-ok';
+      if (i === 6 && parseFloat(m.un_flux) === meilleur) td.className = 'etat-ok';
       tr.append(td); });
     corps.append(tr);
   });
@@ -2109,9 +2147,13 @@ $('#envoyer-sauvegarde').onclick = async () => {
   } catch (err) { message(err.message, true); }
 };
 
-const TEXTE_SPEC = {eagle3: 'EAGLE-3', mtp: 'MTP', ngram: 'n-gram', non: 'sans spéculatif'};
+const TEXTE_SPEC = {dflash: 'DFlash', eagle3: 'EAGLE-3', mtp: 'MTP', ngram: 'n-gram', non: 'sans spéculatif'};
+let MOTEUR_PREREGLAGES = null;
 function afficherInstalles(inv) {
   const zone = $('#liste-installes');
+  if (inv && !MOTEUR_PREREGLAGES) MOTEUR_PREREGLAGES = inv.moteur || 'vllm';
+  $$('.choix-moteur').forEach(b => { b.classList.toggle('actif', b.dataset.moteur === MOTEUR_PREREGLAGES);
+    b.onclick = () => { MOTEUR_PREREGLAGES = b.dataset.moteur; afficherInstalles(inv); }; });
   if (!inv) { zone.innerHTML = '<p class="etat-ko">Inventaire indisponible.</p>'; return; }
   if (!inv.modeles.length) { zone.innerHTML = '<p class="discret">Aucun modèle téléchargé pour l\'instant : choisissez un profil ci-dessous, il sera téléchargé au premier lancement.</p>'; return; }
   zone.replaceChildren(...inv.modeles.map(m => {
@@ -2124,10 +2166,12 @@ function afficherInstalles(inv) {
     bloc.append(h, infos);
     if (m.remarque) { const p = document.createElement('p'); p.className = 'etat-att'; p.textContent = m.remarque; bloc.append(p); }
     const grille = document.createElement('div'); grille.className = 'profils';
-    for (const p of m.prereglages) {
+    const liste = (MOTEUR_PREREGLAGES === 'sglang' ? m.prereglages_sglang : m.prereglages) || [];
+    const enPlace = m.actuel && inv.moteur === MOTEUR_PREREGLAGES ? m.prereglage_actuel : null;
+    for (const p of liste) {
       const r = p.reglages, e = p.estimation;
       const b = document.createElement('button'); b.type = 'button'; b.className = 'profil';
-      b.classList.toggle('choisi', m.prereglage_actuel === p.nom);
+      b.classList.toggle('choisi', enPlace === p.nom);
       const t = document.createElement('b'); t.textContent = p.titre;
       const d = document.createElement('span'); d.textContent = p.description;
       const det = document.createElement('span'); det.className = 'details';
@@ -2135,17 +2179,18 @@ function afficherInstalles(inv) {
         `${r.VLLM_REPARTITION === 'dp' ? 'une copie par carte' : 'coupé sur les cartes'} · ${TEXTE_SPEC[r.VLLM_SPECULATIF] || r.VLLM_SPECULATIF} · ` +
         `place pour ~${e.requetes_courantes} requêtes de 4k tokens` + (r.VLLM_KV_RAM && r.VLLM_KV_RAM !== 'non' ? ' (plus le cache en mémoire vive)' : '');
       b.append(t, d, det);
-      if (m.prereglage_actuel === p.nom) { const a = document.createElement('span'); a.className = 'details applique'; a.textContent = 'Appliqué'; b.append(a); }
+      if (enPlace === p.nom) { const a = document.createElement('span'); a.className = 'details applique'; a.textContent = 'Appliqué'; b.append(a); }
+      const nomMoteur = p.moteur === 'sglang' ? 'SGLang' : 'vLLM';
       b.onclick = () => {
-        if (!confirm(`Appliquer « ${p.titre} » à ${m.depot} ? vLLM redémarre (quelques minutes).`)) return;
-        lancerTache(api('/api/config/prereglage', {depot: m.depot, nom: p.nom}));
+        if (!confirm(`Appliquer « ${p.titre} » (${nomMoteur}) à ${m.depot} ? Le moteur redémarre (quelques minutes${p.moteur === 'sglang' ? ' ; 15 Go à télécharger la première fois' : ''}).`)) return;
+        lancerTache(api('/api/config/prereglage', {depot: m.depot, nom: p.nom, moteur: p.moteur}));
       };
       grille.append(b);
     }
-    if (m.prereglages.length) {
+    if (liste.length) {
       const ajuster = document.createElement('button'); ajuster.type = 'button'; ajuster.className = 'lien';
       ajuster.textContent = 'Partir d\'un préréglage et l\'ajuster à la main';
-      ajuster.onclick = () => { const p = m.prereglages.find(x => x.nom === (m.prereglage_actuel || 'equilibre')) || m.prereglages[0];
+      ajuster.onclick = () => { const p = liste.find(x => x.nom === (enPlace || 'equilibre')) || liste[0];
         remplirAvecPrereglage(p.reglages); $('#f-vllm').scrollIntoView({behavior: 'smooth'}); message('Réglages repris dans le formulaire : ajustez puis « Appliquer ».'); };
       bloc.append(grille, ajuster);
     }
@@ -2154,7 +2199,9 @@ function afficherInstalles(inv) {
 }
 function remplirAvecPrereglage(r) {
   const f = $('#f-vllm');
-  f.modele.value = r.VLLM_MODELE; f.contexte.value = r.VLLM_MAX_LEN; f.kv.value = r.VLLM_KV_DTYPE; f.options.value = r.VLLM_ARGS_SUP;
+  f.moteur.value = r.VLLM_MOTEUR || 'vllm';
+  f.modele.value = r.VLLM_MODELE; f.contexte.value = r.VLLM_MAX_LEN; f.kv.value = r.VLLM_KV_DTYPE;
+  f.options.value = (f.moteur.value === 'sglang' ? r.SGLANG_ARGS_SUP : r.VLLM_ARGS_SUP) || ''; majChampMoteur();
   f.max_seqs.value = r.VLLM_MAX_SEQS; f.max_batch.value = r.VLLM_MAX_BATCH_TOKENS; f.repartition.value = r.VLLM_REPARTITION;
   f.speculatif.value = r.VLLM_SPECULATIF; f.brouillon.value = r.VLLM_SPEC_BROUILLON; f.spec_tokens.value = r.VLLM_SPEC_TOKENS;
   f.async.value = r.VLLM_ASYNC; optionsKvRam(r.VLLM_KV_RAM || 'non'); majChampsAcceleration();

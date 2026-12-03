@@ -57,7 +57,7 @@ jobs:
           sha256sum ia-station.iso | sed 's/ia-station.iso/ia-station-24.04.5.iso/' > version/ia-station-24.04.5.iso.sha256
           split -b 1900M -d -a 1 ia-station.iso version/ia-station-24.04.5.iso.part
           rm ia-station.iso "$UBUNTU_ISO"
-          cp "$GITHUB_WORKSPACE/README.md" version/
+          cp "$GITHUB_WORKSPACE/README.md" "$GITHUB_WORKSPACE/outils/recoller-iso.bat" version/
           echo "EMPREINTE=$(cut -d' ' -f1 version/ia-station-24.04.5.iso.sha256)" >> "$GITHUB_ENV"
           ls -la version
 
@@ -74,7 +74,9 @@ jobs:
 
           GitHub limite chaque fichier à 2 Go : l'ISO est en 3 morceaux.
 
-          **Windows** (Invite de commandes \`cmd\`, dans le dossier des fichiers téléchargés) :
+          **Windows, le plus simple** : téléchargez les 3 morceaux (\`.part0\`, \`.part1\`, \`.part2\`), le fichier \`.sha256\` et \`recoller-iso.bat\` dans un même dossier, puis double-cliquez sur \`recoller-iso.bat\` : il produit \`ia-station-24.04.5.iso\` et vérifie son empreinte.
+
+          **Windows, à la main** (Invite de commandes \`cmd\`, dans le dossier des fichiers téléchargés) :
           \`\`\`
           copy /b ia-station-24.04.5.iso.part0 + ia-station-24.04.5.iso.part1 + ia-station-24.04.5.iso.part2 ia-station-24.04.5.iso
           certutil -hashfile ia-station-24.04.5.iso SHA256
@@ -97,4 +99,4 @@ jobs:
           sed -i 's/^          //' notes.md
           gh release create "$v" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "IA-Station ${v#v}" --notes-file notes.md \
-            ia-station-24.04.5.iso.part* ia-station-24.04.5.iso.sha256 README.md
+            ia-station-24.04.5.iso.part* ia-station-24.04.5.iso.sha256 recoller-iso.bat README.md

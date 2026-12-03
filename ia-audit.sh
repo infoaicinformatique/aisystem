@@ -11,7 +11,7 @@
 set -uo pipefail
 
 # Motifs (syntaxe des « case » du shell)
-SOCLE='cron.service|dbus.service|getty@*|serial-getty@*|ssh.service|ssh.socket|systemd-*|polkit.service|user@*|irqbalance.service|unattended-upgrades.service|dm-event.socket|lvm2-*|uuidd.socket|dbus.socket|apt-daily.timer|apt-daily-upgrade.timer|dpkg-db-backup.timer|logrotate.timer|fstrim.timer'
+SOCLE='cron.service|dbus.service|getty@*|serial-getty@*|ssh.service|ssh.socket|systemd-*|polkit.service|user@*|irqbalance.service|unattended-upgrades.service|dm-event.socket|lvm2-*|uuidd.socket|dbus.socket|apt-daily.timer|apt-daily-upgrade.timer|dpkg-db-backup.timer|logrotate.timer|fstrim.timer|bolt.service'   # bolt : ports USB4/Thunderbolt des cartes meres recentes
 IA='docker.service|docker.socket|containerd.service|vllm.service|vllm2.service|wg-quick@wg-ia.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target'
 
 conforme() { # conforme <unite> -> "socle", "ia" ou "" (a verifier)

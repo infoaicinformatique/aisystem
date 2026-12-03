@@ -1,0 +1,100 @@
+# Fabrique l'ISO d'installation d'IA-Station et la publie dans une version GitHub (Releases).
+# Lancement : onglet Actions, « ISO d'installation », « Run workflow » (numero de version propose :
+# la date du jour), ou en poussant un tag v* (ex. v2026.12.03).
+# GitHub limite chaque fichier d'une version a 2 Go : l'ISO (environ 4 Go) est publiee en morceaux,
+# a recoller avant de la graver (commandes dans la description de la version).
+name: ISO d'installation
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (vide : la date du jour, ex. v2026.12.03)"
+        required: false
+        default: ""
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  UBUNTU_ISO: ubuntu-24.04.5-live-server-amd64.iso
+  UBUNTU_URL: https://releases.ubuntu.com/24.04
+
+jobs:
+  iso:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        run: |
+          v="${{ github.event.inputs.version }}"
+          [ "${{ github.event_name }}" = push ] && v="${GITHUB_REF_NAME}"
+          [ -n "$v" ] || v="v$(date +%Y.%m.%d)"
+          [[ "$v" =~ ^v[0-9A-Za-z._-]+$ ]] || { echo "Version invalide : $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Outils
+        run: sudo apt-get install -y -q xorriso >/dev/null
+
+      - name: ISO officielle d'Ubuntu Server (empreinte verifiee)
+        working-directory: /mnt
+        run: |
+          sudo chown "$USER" /mnt
+          curl -fsSL -o "$UBUNTU_ISO" "$UBUNTU_URL/$UBUNTU_ISO"
+          curl -fsSL "$UBUNTU_URL/SHA256SUMS" | grep " \*$UBUNTU_ISO\$" | sed 's/ \*/  /' | sha256sum -c -
+
+      - name: ISO d'IA-Station
+        run: ./fabriquer-iso.sh "/mnt/$UBUNTU_ISO" /mnt/ia-station.iso
+
+      - name: Morceaux de moins de 2 Go et empreinte
+        working-directory: /mnt
+        run: |
+          mkdir version
+          sha256sum ia-station.iso | sed 's/ia-station.iso/ia-station-24.04.5.iso/' > version/ia-station-24.04.5.iso.sha256
+          split -b 1900M -d -a 1 ia-station.iso version/ia-station-24.04.5.iso.part
+          rm ia-station.iso "$UBUNTU_ISO"
+          cp "$GITHUB_WORKSPACE/README.md" version/
+          echo "EMPREINTE=$(cut -d' ' -f1 version/ia-station-24.04.5.iso.sha256)" >> "$GITHUB_ENV"
+          ls -la version
+
+      - name: Publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: /mnt/version
+        run: |
+          v="${{ steps.version.outputs.version }}"
+          cat > notes.md <<EOF
+          ISO d'installation d'IA-Station (Ubuntu Server 24.04.5, 2 × RTX 5090), construite depuis \`${GITHUB_SHA:0:7}\`.
+
+          ## Recoller l'ISO
+
+          GitHub limite chaque fichier à 2 Go : l'ISO est en 3 morceaux.
+
+          **Windows** (Invite de commandes \`cmd\`, dans le dossier des fichiers téléchargés) :
+          \`\`\`
+          copy /b ia-station-24.04.5.iso.part0 + ia-station-24.04.5.iso.part1 + ia-station-24.04.5.iso.part2 ia-station-24.04.5.iso
+          certutil -hashfile ia-station-24.04.5.iso SHA256
+          \`\`\`
+
+          **Linux / macOS** :
+          \`\`\`
+          cat ia-station-24.04.5.iso.part? > ia-station-24.04.5.iso
+          sha256sum -c ia-station-24.04.5.iso.sha256
+          \`\`\`
+
+          Empreinte SHA-256 attendue : \`$EMPREINTE\`
+
+          ## Graver la clé USB
+
+          Rufus : choisir la clé et l'ISO, puis **mode DD** quand Rufus le demande (démarrage UEFI et BIOS). Balena Etcher fonctionne aussi. La clé est entièrement effacée.
+
+          Installation et premiers réglages : voir le README joint.
+          EOF
+          sed -i 's/^          //' notes.md
+          gh release create "$v" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "IA-Station ${v#v}" --notes-file notes.md \
+            ia-station-24.04.5.iso.part* ia-station-24.04.5.iso.sha256 README.md

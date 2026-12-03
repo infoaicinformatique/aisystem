@@ -24,6 +24,7 @@ NOEUD=prom/node-exporter:v1
 UID_GRAFANA=472 UID_PROMETHEUS=65534
 
 [ "$(id -u)" = 0 ] || { echo "Lancez avec sudo." >&2; exit 1; }
+umask 022   # Prometheus et Grafana tournent sous leur propre compte : configuration lisible par tous
 # shellcheck source=/dev/null
 [ -f "$ETC/station.conf" ] && . "$ETC/station.conf"
 IA_STATS=${IA_STATS:-oui}
@@ -35,6 +36,7 @@ configurer() {
            "$DOSSIER/provisioning/alerting" "$DOSSIER/tableaux" "$DOSSIER/tls" \
            "$DONNEES/grafana" "$DONNEES/prometheus"
   chown "$UID_GRAFANA" "$DONNEES/grafana"; chown "$UID_PROMETHEUS" "$DONNEES/prometheus"
+  chmod 755 "$DOSSIER" "$DOSSIER/tls"
   if [ ! -s "$DOSSIER/grafana-admin" ]; then
     (umask 077; head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 20 > "$DOSSIER/grafana-admin")
   fi
@@ -100,6 +102,8 @@ lancer() {
       -v "/:/host:$montage" "$NOEUD" --path.rootfs=/host --web.listen-address=127.0.0.1:9100 \
       --collector.filesystem.mount-points-exclude='^/(dev|proc|run|sys|var/lib/docker/.+|host/.+)($|/)' >/dev/null 2>&1 && break
   done
+  # Lisibles par les comptes de Prometheus et de Grafana (une installation ancienne a pu les creer en 600)
+  chmod 644 "$DOSSIER/prometheus.yml"; chmod -R a+rX "$DOSSIER/provisioning" "$DOSSIER/tableaux"
   docker run -d --name ia-prometheus --network host --restart unless-stopped \
     -v "$DOSSIER/prometheus.yml:/etc/prometheus/prometheus.yml:ro" -v "$DONNEES/prometheus:/prometheus" \
     "$PROMETHEUS" --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus \

@@ -71,7 +71,7 @@ else
   while IFS=, read -r idx nom pilote largeur largeur_max gen temp persistance; do
     nom=$(echo "$nom" | xargs); pilote=$(echo "$pilote" | xargs); largeur=$(echo "$largeur" | xargs)
     largeur_max=$(echo "$largeur_max" | xargs); gen=$(echo "$gen" | xargs); temp=$(echo "$temp" | xargs)
-    persistance=$(echo "$persistance" | xargs)
+    persistance=$(echo "$persistance" | xargs); temp=${temp%%.*}   # les pilotes recents donnent 38.32
     [ "${pilote%%.*}" -ge 570 ] && note OK "GPU $idx pilote" "$nom, pilote $pilote" \
       || note ECHEC "GPU $idx pilote" "$nom, pilote $pilote (570 minimum pour les RTX 50xx)"
     if [ "$largeur" -ge 8 ]; then note OK "GPU $idx liaison PCIe" "Gen $gen x$largeur (max x$largeur_max)"

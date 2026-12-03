@@ -60,6 +60,7 @@ fi
 
 # ------------------------------------------------------------------ cartes graphiques
 section "Cartes graphiques"
+lsmod | grep -q '^nouveau' && note ECHEC "Pilote nouveau" "charge : il prend les cartes au pilote NVIDIA (sudo ia-materiel bloquer-nouveau puis redemarrer)"
 ATTENDUES=${VLLM_TP:-2}
 if ! nvidia-smi >/dev/null 2>&1; then
   note ECHEC "Pilote NVIDIA" "nvidia-smi ne repond pas (pilote absent ou redemarrage necessaire)"

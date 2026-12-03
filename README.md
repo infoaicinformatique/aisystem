@@ -199,7 +199,9 @@ sudo apt install /mnt/pool/main/l/linux-signed-hwe-*/linux-image-*-generic_*.deb
 sudo reboot
 ```
 
-**Mises à jour** (console, onglet « Mises à jour », carte « Matériel et pilotes ») : firmwares et microcode, pilote NVIDIA (nouvelle branche, avec point de retour), et redémarrage direct dans le BIOS. Le BIOS se met à jour depuis le BIOS lui-même : onglet Tool, puis **Instant Flash**, ou **Internet Flash**, qui télécharge la dernière version.
+**À l'installation**, toutes les mises à jour du matériel disponibles sont appliquées : firmwares, microcode, micrologiciels des SSD, pilote NVIDIA le plus récent et noyau HWE.
+
+**Mises à jour ensuite** (console, onglet « Mises à jour », carte « Matériel et pilotes ») : « Tout mettre à jour », ou seulement les éléments cochés. Un point de retour est créé avant chaque mise à jour. La carte permet aussi de redémarrer directement dans le BIOS. Le BIOS se met à jour depuis le BIOS lui-même : onglet Tool, puis **Instant Flash**, ou **Internet Flash**, qui télécharge la dernière version.
 
 ```bash
 sudo ia-materiel etat
@@ -208,7 +210,10 @@ sudo ia-materiel etat
 sudo ia-materiel verifier
 ```
 ```bash
-sudo ia-materiel maj
+sudo ia-materiel maj tout
+```
+```bash
+sudo ia-materiel maj nvidia firmwares
 ```
 
 ## Console web d'administration
@@ -369,6 +374,23 @@ sudo ia-vpn ajouter telephone
 ```bash
 sudo ia-vpn liste
 ```
+
+## Prise en main à distance par Claude
+
+Avec la fonction **Remote Control** de Claude Code, vous ouvrez une session sur la machine depuis claude.ai/code ou depuis l'application Claude (téléphone, ordinateur). Claude lit les journaux, lance les outils d'IA-Station, explique ce qu'il trouve et vous demande confirmation avant chaque action sensible. Ces demandes s'affichent sur votre téléphone.
+
+La machine ouvre elle-même une connexion sortante chiffrée : aucun port n'est ouvert, et le VPN n'est pas nécessaire. Il faut un abonnement claude.ai : Pro, Max, Team ou Enterprise. Pour Team et Enterprise, un propriétaire de l'organisation doit autoriser Remote Control. Une clé d'API ne suffit pas.
+
+Console, onglet « Sécurité & alertes », carte « Prise en main à distance par Claude » :
+1. **Installer Claude Code.** Un compte dédié, `claude-ia`, est créé.
+2. **Une seule fois, dans un terminal** (ssh), lancez la commande ci-dessous. Elle vous connecte à votre compte claude.ai (une adresse à ouvrir sur un autre appareil, puis un code à coller), puis vous fait accepter Remote Control.
+3. **Activer.** « IA-Station <machine> » apparaît dans claude.ai/code et dans l'application Claude, onglet Code.
+
+```bash
+sudo ia-claude-distance connecter
+```
+
+**Droits limités** (par défaut) : Claude peut utiliser les outils d'IA-Station (`sudo ia-…`), les journaux, l'état des cartes, des services et des conteneurs, et redémarrer le moteur. Il ne peut jamais modifier ses propres droits, le mot de passe ni la double authentification de la console. Les **droits administrateur** sont à réserver à un dépannage : revenez ensuite aux droits limités. Un fichier `CLAUDE.md` décrit la machine et ses outils à Claude. « Couper » arrête toute prise en main.
 
 ## Double authentification et journal des actions
 

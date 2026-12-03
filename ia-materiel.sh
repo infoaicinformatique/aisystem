@@ -7,6 +7,7 @@
 #   ia-materiel verifier [--json] mises a jour disponibles (pilote NVIDIA, firmwares, BIOS)
 #   ia-materiel maj               met a jour firmwares Linux, microcode AMD et micrologiciels (fwupd)
 #   ia-materiel maj-nvidia        passe a la branche la plus recente du pilote NVIDIA « open »
+#   ia-materiel bloquer-nouveau   empeche le pilote libre « nouveau » de prendre les cartes NVIDIA
 #   ia-materiel bios-uefi         redemarre directement dans le BIOS (mise a jour par Internet Flash)
 #
 # Sous Linux, il n'y a pas de « pilotes ASRock » a installer comme sous Windows : chipset AMD,
@@ -105,6 +106,8 @@ installer() {
     apt-get install -y -q linux-generic-hwe-24.04 && echo "IA-Station : noyau HWE" >> /var/run/reboot-required.pkgs \
       && touch /var/run/reboot-required
   fi
+  echo "== Pilote libre « nouveau » bloque (les cartes vont au pilote NVIDIA)"
+  bloquer_nouveau
   echo "== Capteurs de la carte mere (puce Nuvoton : temperatures, ventilateurs)"
   echo nct6775 > /etc/modules-load.d/ia-capteurs.conf
   modprobe nct6775 2>/dev/null || true
@@ -119,6 +122,23 @@ installer() {
 }
 
 # ---------------------------------------------------------------- mises a jour
+bloquer_nouveau() { # le pilote libre « nouveau » ne doit jamais prendre les cartes NVIDIA
+  racine
+  printf '%s\n' '# IA-Station : les RTX 50xx utilisent le pilote NVIDIA « open »' 'blacklist nouveau' 'options nouveau modeset=0' \
+    > /etc/modprobe.d/ia-sans-nouveau.conf
+  mkdir -p /etc/default/grub.d
+  echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT modprobe.blacklist=nouveau nouveau.modeset=0"' \
+    > /etc/default/grub.d/ia-sans-nouveau.cfg
+  update-grub >/dev/null 2>&1 || true
+  update-initramfs -u -k all >/dev/null 2>&1 || { echo "update-initramfs a echoue" >&2; return 1; }
+  if lsmod | grep -q '^nouveau'; then
+    echo "nouveau est bloque pour les prochains demarrages : redemarrez pour que le pilote NVIDIA prenne les cartes."
+    echo "IA-Station : pilote NVIDIA (nouveau bloque)" >> /var/run/reboot-required.pkgs; touch /var/run/reboot-required
+  else
+    echo "nouveau est bloque (liste noire, ligne du noyau, initramfs)."
+  fi
+}
+
 fwupd_temporaire() { # fwupd est masque par ia-optimiser (service inutile en temps normal)
   systemctl unmask fwupd.service >/dev/null 2>&1 || true
   "$@"; local c=$?
@@ -177,6 +197,7 @@ case "${1:-}" in
   installer) installer ;;
   verifier) verifier ;;
   maj) maj ;;
+  bloquer-nouveau) bloquer_nouveau ;;
   maj-nvidia) racine; "$BIN/ia-maj-systeme" --pilote ;;
   bios-uefi)
     racine

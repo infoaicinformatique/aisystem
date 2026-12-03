@@ -271,6 +271,14 @@ if ! dpkg -s "${PAQUETS_PILOTE[@]}" >/dev/null 2>&1; then
   run apt-get install -y -q "${PAQUETS_PILOTE[@]}"
   command -v nvidia-smi >/dev/null && nvidia-smi >/dev/null 2>&1 || REDEMARRAGE=1
 fi
+# Le pilote libre « nouveau » ne doit jamais prendre les cartes avant le pilote NVIDIA (sinon :
+# « NVRM: GPU ... is already bound to nouveau » et cartes inutilisables) : liste noire, ligne du noyau
+# et initramfs regeneres pour tous les noyaux installes (dont le noyau HWE)
+if [ "$DRY" = 1 ]; then note "[simulation] liste noire de nouveau"
+else
+  bash /opt/ia-station/ia-materiel.sh bloquer-nouveau || note "ATTENTION : nouveau non bloque (sudo ia-materiel bloquer-nouveau)"
+  lsmod | grep -q '^nouveau' && REDEMARRAGE=1
+fi
 
 # ------------------------------------------------------------------ Docker + NVIDIA Container Toolkit
 etape "Docker et NVIDIA Container Toolkit"

@@ -184,11 +184,14 @@ if voix:
               "audio.tts.openai.api_key": "local", "audio.tts.model": "$TTS", "audio.tts.voice": "$VOIX_FR"})
 else:
     r.update({"audio.stt.engine": "", "audio.tts.engine": ""})
+# Pas d'Ollama sur cette machine : connexion inutile (et message d'erreur a chaque chargement)
+r.update({"ollama.enable": False})
 print(json.dumps(r, sort_keys=True))
 EOF
 )
   [ -f "$memo" ] && [ "$(cat "$memo")" = "$json" ] && return 0
-  if docker exec -i -w /app/backend open-webui python3 - "$json" > /dev/null 2>&1 <<'EOF'
+  local adresses; adresses=$(hostname -I 2>/dev/null; hostname 2>/dev/null)
+  if docker exec -i -w /app/backend open-webui python3 - "$json" "$adresses" > /dev/null 2>&1 <<'EOF'
 import asyncio, json, os, sys
 for f in (os.environ.get("WEBUI_SECRET_KEY_FILE") or ".webui_secret_key", "/app/backend/.webui_secret_key"):
     if not os.environ.get("WEBUI_SECRET_KEY") and os.path.isfile(f):
@@ -196,11 +199,29 @@ for f in (os.environ.get("WEBUI_SECRET_KEY_FILE") or ".webui_secret_key", "/app/
 from open_webui.models.config import Config
 reglages = json.loads(sys.argv[1])
 async def main():
-    # Connexion enregistree vers le moteur (127.0.0.1:8000) : elle passe desormais par le routeur,
-    # qui propose aussi le second modele ; les autres connexions de l'utilisateur ne sont pas touchees.
+    # Le modele local passe toujours par le routeur (127.0.0.1:8100, sans cle). Une connexion vers
+    # cette machine elle-meme (moteur 127.0.0.1:8000, ou passerelle https://<adresse>/v1 qui exige une
+    # cle d'API) est remplacee par le routeur ; les connexions vers d'autres services sont gardees.
+    from urllib.parse import urlsplit
+    routeur = "http://127.0.0.1:8100/v1"
+    locales = {"127.0.0.1", "localhost", "::1", "host.docker.internal"} | set(sys.argv[2].split())
     urls = await Config.get("openai.api_base_urls") or []
-    if isinstance(urls, list) and "http://127.0.0.1:8000/v1" in urls:
-        await Config.upsert({"openai.api_base_urls": ["http://127.0.0.1:8100/v1" if u == "http://127.0.0.1:8000/v1" else u for u in urls]})
+    cles = await Config.get("openai.api_keys") or []
+    urls = urls if isinstance(urls, list) else []
+    cles = (cles if isinstance(cles, list) else []) + [""] * (len(urls) - len(cles if isinstance(cles, list) else []))
+    trouve = False
+    for i, u in enumerate(urls):
+        if (urlsplit(u).hostname or "") in locales:
+            urls[i], cles[i], trouve = routeur, "local", True
+    if not trouve:
+        urls.insert(0, routeur); cles.insert(0, "local")
+        configs = await Config.get("openai.api_configs") or {}
+        if isinstance(configs, dict) and configs:   # indices decales d'un cran
+            await Config.upsert({"openai.api_configs": {str(int(k) + 1): v for k, v in configs.items() if str(k).isdigit()}})
+    # doublons vers cette machine : retires (sinon le meme modele apparait deux fois)
+    garder = [i for i, u in enumerate(urls) if u != routeur or i == urls.index(routeur)]
+    urls, cles = [urls[i] for i in garder], [cles[i] for i in garder][:len(garder)]
+    await Config.upsert({"openai.enable": True, "openai.api_base_urls": urls, "openai.api_keys": cles[:len(urls)]})
     await Config.upsert(reglages)
     lus = await Config.get_many(*reglages)
     sys.exit(0 if all(lus.get(k) == v for k, v in reglages.items()) else 1)

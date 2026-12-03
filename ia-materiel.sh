@@ -85,7 +85,7 @@ EOF
   echo "Noyau           : $noyau$( [ "$hwe" = oui ] && echo " (HWE, recent)" || echo " (d'origine : sudo ia-materiel installer pour le noyau HWE)")"
   echo "Firmwares       : linux-firmware $(paquet linux-firmware), amd64-microcode $(paquet amd64-microcode)"
   echo "Capteurs carte  : $( [ "$capteurs" = oui ] && echo "nct6775 charge (temperatures, ventilateurs)" || echo "module nct6775 non charge")"
-  echo "Pilote NVIDIA   : ${nv:-absent ou inactif} (${nvb:-aucun paquet}) ; plus recent disponible : ${dispo:-?}"
+  echo "Pilote NVIDIA   : ${nv:-absent ou inactif} (${nvb:-aucun paquet}) $( [ -z "$dispo" ] || [ "$dispo" = "$nvb" ] && echo " : branche la plus recente" || echo " ; branche plus recente disponible : $dispo")"
   nvidia-smi --query-gpu=index,name,vbios_version --format=csv,noheader 2>/dev/null | sed 's/^/  GPU /'
   echo "Reseau :"
   reseau | awk -F'\t' '{printf "  %-12s pilote %-10s %s Mb/s  %s\n", $1, $2, $3, $4}'

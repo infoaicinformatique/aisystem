@@ -54,6 +54,8 @@ ecrire() { # ecrire <fichier> [mode] : contenu sur l'entree standard
 }
 
 [ "$DRY" = 1 ] || [ "$(id -u)" = 0 ] || { echo "Lancez avec sudo." >&2; exit 1; }
+# Fichiers et services lisibles par tous (les secrets sont proteges un par un)
+umask 022
 # shellcheck source=/dev/null
 . /etc/os-release
 [ "$ID" = ubuntu ] || { echo "Ubuntu 24.04 requis (systeme detecte : $ID)." >&2; exit 1; }
@@ -697,7 +699,7 @@ elif ! grep -q '^IA_CONSOLE_HASH="scrypt' /etc/ia/console.conf 2>/dev/null; then
   else
     MDP=$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')
     HASH=$(printf '%s\n' "$MDP" | /usr/local/bin/ia-console --hacher)
-    umask 077; echo "$MDP" > /root/ia-console-mot-de-passe.txt
+    (umask 077; echo "$MDP" > /root/ia-console-mot-de-passe.txt)
     note "Mot de passe genere : voir /root/ia-console-mot-de-passe.txt (changez-le : sudo ia-console --definir-mot-de-passe)"
   fi
   ecrire /etc/ia/console.conf 600 <<EOF

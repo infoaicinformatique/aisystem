@@ -279,6 +279,9 @@ ACTIONS = {
     "alertes_tester": ("Envoi d'une alerte d'essai", commande("ia-alertes", "tester")),
     "maj_stats": ("Mise à jour des statistiques (Grafana)", commande("ia-maj-systeme", "--stats")),
     "maj_sglang": ("Mise à jour de SGLang", commande("ia-maj-systeme", "--sglang")),
+    "materiel_verifier": ("Recherche des mises à jour du matériel", commande("ia-materiel", "verifier")),
+    "materiel_maj": ("Mise à jour des firmwares et micrologiciels", commande("ia-materiel", "maj")),
+    "materiel_installer": ("Installation des pilotes du matériel", commande("ia-materiel", "installer")),
     "comparer_moteurs": ("Comparaison de vLLM et SGLang", commande("ia-comparer")),
     "onduleur_detecter": ("Recherche d'un onduleur", commande("ia-onduleur", "detecter")),
     "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
@@ -620,6 +623,7 @@ def configuration():
         "conso_locale": consommation().get("local"),
         "diagnostics": liste_diagnostics(),
         "sauvegarde_auto": config_sauvegarde_auto(),
+        "materiel": json_outil("ia-materiel", "etat", "--json", timeout=30),
         "evaluations": json_outil("ia-evaluer", "--historique", "--json") or [],
         "vpn": json_outil("ia-vpn", "etat", "--json", timeout=20),
         "vpn_appareils": json_outil("ia-vpn", "liste", "--json", timeout=20) or [],
@@ -1401,6 +1405,9 @@ class Console(http.server.BaseHTTPRequestHandler):
         return self.json({"message": f"{titre} : lancé.", "tache": nom})
 
     def action(self, nom):
+        if nom == "redemarrer_bios":
+            threading.Timer(2, lambda: subprocess.Popen(commande("ia-materiel", "bios-uefi"))).start()
+            return self.json({"message": "La machine redémarre dans le BIOS. Reconnectez-vous une fois la mise à jour faite et la machine redémarrée."})
         if nom == "redemarrer_machine":
             threading.Timer(2, lambda: subprocess.Popen(["systemctl", "reboot"])).start()
             return self.json({"message": "La machine redémarre. Reconnectez-vous dans 2 à 3 minutes."})
@@ -1699,6 +1706,19 @@ PAGE = """<!doctype html>
         </form>
         <h3>Restaurer une sauvegarde venant d'ailleurs</h3>
         <div class="barre"><input type="file" id="fichier-sauvegarde" accept=".sauvegarde"><button type="button" id="envoyer-sauvegarde">Envoyer sur la machine</button></div>
+      </div>
+      <div class="carte" id="carte-materiel">
+        <h2>Matériel et pilotes</h2>
+        <p class="discret">Sous Linux, la carte mère (chipset AMD, USB4, NVMe, réseau 5 GbE) est prise en charge par le noyau, ses firmwares et le microcode du processeur : pas de pilotes ASRock à installer. Les cartes graphiques utilisent le pilote NVIDIA « open », obligatoire pour les RTX 50xx.</p>
+        <dl id="etat-materiel"></dl>
+        <div class="boutons">
+          <button type="button" data-action="materiel_verifier">Rechercher les mises à jour</button>
+          <button type="button" data-action="materiel_maj" data-confirmer="Mettre à jour les firmwares Linux, le microcode AMD et les micrologiciels des périphériques (SSD…) ? Un point de retour est créé avant ; un redémarrage sera nécessaire.">Mettre à jour les firmwares</button>
+          <button type="button" data-action="maj_pilote" data-confirmer="Passer à la branche la plus récente du pilote NVIDIA (point de retour créé avant, redémarrage nécessaire) ?">Mettre à jour le pilote NVIDIA</button>
+          <button type="button" data-action="materiel_installer">Réinstaller les pilotes du matériel</button>
+          <button type="button" data-action="redemarrer_bios" data-confirmer="Redémarrer dans le BIOS ? Pour le mettre à jour : onglet Tool, Instant Flash (ou Internet Flash, câble réseau branché). Le moteur d'inférence s'arrête jusqu'au redémarrage.">Redémarrer dans le BIOS</button>
+        </div>
+        <small>BIOS : la mise à jour se fait depuis le BIOS lui-même (Instant Flash, ou Internet Flash qui la télécharge). Après une mise à jour, vérifiez EXPO, Above 4G Decoding et Resizable BAR, qui peuvent revenir aux valeurs d'usine. <a id="lien-asrock" target="_blank" rel="noopener">Page de la carte chez le fabricant</a></small>
       </div>
       <form id="f-sauv-auto" class="carte">
         <h2>Sauvegarde automatique</h2>
@@ -2271,7 +2291,7 @@ async function chargerConfig() {
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
   afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c);
-  afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto);
+  afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs);
   $('#f-onduleur').delai.value = c.station.IA_ONDULEUR_DELAI || 5;
@@ -2712,6 +2732,23 @@ function afficherServices(c) {
 }
 formulaire('#f-services', '/api/config/services', f => ({rag: ouiNon(f.rag.checked), voix: ouiNon(f.voix.checked),
   docling: ouiNon(f.docling.checked), recherche: ouiNon(f.recherche.checked), code: ouiNon(f.code.checked)}));
+
+// ---------------------------------------------------------------- materiel
+function afficherMateriel(m) {
+  if (!m) return;
+  const lignes = [['Carte mère', `${m.carte || '?'} · BIOS ${m.bios || '?'} (${m.bios_date || '?'})`],
+    ['Processeur', `${m.processeur} · microcode ${m.microcode}`],
+    ['Noyau', m.noyau + (m.noyau_hwe ? ' (HWE, récent)' : ' (d\'origine : réinstallez les pilotes pour le noyau HWE)'), m.noyau_hwe ? '' : 'etat-att'],
+    ['Pilote NVIDIA', m.nvidia_version ? `${m.nvidia_version} (${m.nvidia_paquet})` : 'absent ou inactif', m.nvidia_version ? 'etat-ok' : 'etat-ko'],
+    ...(m.cartes_graphiques || []).map(g => [`GPU ${g.index}`, `${g.nom} · vBIOS ${g.vbios} · PCIe Gen ${g.pcie_gen} x${g.pcie_largeur}`]),
+    ...(m.reseau || []).map(r => [`Réseau ${r.interface}`, `${r.puce || ''} · pilote ${r.pilote} · ${r.vitesse} Mb/s`]),
+    ['Capteurs de la carte', m.capteurs_carte ? 'actifs (températures, ventilateurs)' : 'module nct6775 non chargé', m.capteurs_carte ? '' : 'etat-att']];
+  if (m.nvidia_dispo && m.nvidia_paquet && m.nvidia_dispo !== m.nvidia_paquet) lignes.push(['Nouvelle branche NVIDIA', m.nvidia_dispo, 'etat-att']);
+  if ((m.sans_pilote || []).length) lignes.push(['Sans pilote', m.sans_pilote.join(' ; ') + ' (le Wi-Fi n\'est pas utilisé par IA-Station)', 'etat-att']);
+  if ((m.firmwares_manquants || []).length) lignes.push(['Firmwares manquants', m.firmwares_manquants.join(' ; '), 'etat-ko']);
+  dl($('#etat-materiel'), lignes);
+  $('#lien-asrock').href = m.page_asrock;
+}
 
 // ---------------------------------------------------------------- sauvegarde automatique
 function majChampsSauv() {

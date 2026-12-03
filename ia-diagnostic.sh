@@ -125,6 +125,7 @@ cmd "Paquets bloques" apt-mark showhold
 cmd "Dernieres installations" sh -c 'grep -E "^(Start-Date|Commandline|Upgrade|Install)" /var/log/apt/history.log 2>/dev/null | tail -40'
 cmd "Redemarrage necessaire" sh -c 'cat /var/run/reboot-required 2>/dev/null || echo non'
 cmd "Points de retour" "$BIN/ia-instantane" liste
+cmd "Materiel et pilotes" "$BIN/ia-materiel" etat
 cmd "Sauvegarde automatique" "$BIN/ia-sauvegarde-auto" etat
 cmd "VPN" sh -c "$BIN/ia-vpn etat; wg show wg-ia 2>/dev/null | grep -v -i 'private'"
 cmd "Double authentification de la console" sh -c "grep -q '^IA_CONSOLE_TOTP=\"..*\"' $ETC/console.conf && echo active || echo desactivee"

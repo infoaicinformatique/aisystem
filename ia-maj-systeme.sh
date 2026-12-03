@@ -10,6 +10,7 @@
 #   ia-maj-systeme --stats      statistiques : Grafana, Prometheus (historique conserve)
 #   ia-maj-systeme --sglang     derniere version stable de SGLang (testee s'il est en service)
 #   ia-maj-systeme --services   services annexes : documents (embeddings, reranker) et voix
+#   ia-maj-systeme --materiel   firmwares Linux, microcode AMD, micrologiciels des peripheriques (fwupd)
 #   ia-maj-systeme --tout       tout ce qui precede, dans le bon ordre
 #
 # Le pilote et le noyau ne sont actifs qu'apres un redemarrage : dans ce cas, la mise a jour
@@ -103,6 +104,11 @@ maj_webui() {
   echo "Open WebUI a jour (conversations conservees)."
 }
 
+maj_materiel() {
+  etape "Firmwares et micrologiciels du materiel"
+  "$BIN/ia-materiel" maj || echo "Firmwares : voir les messages ci-dessus."
+}
+
 maj_services() {
   etape "Services annexes (documents, voix)"
   "$BIN/ia-services" maj || echo "Services annexes : voir les messages ci-dessus."
@@ -182,13 +188,14 @@ case "${1:-}" in
   --stats) maj_stats ;;
   --sglang) maj_sglang ;;
   --services) maj_services ;;
+  --materiel) maj_materiel ;;
   --tout)
     # D'abord ce qui a son propre retour arriere (et dont les images Docker rempliraient le point
     # de retour), puis le point de retour et le systeme, le noyau et le pilote
-    maj_sdk; maj_webui; maj_stats; maj_services; maj_vllm; maj_sglang; maj_systeme; maj_pilote
+    maj_sdk; maj_webui; maj_stats; maj_services; maj_vllm; maj_sglang; maj_systeme; maj_materiel; maj_pilote
     verifier >/dev/null
     etape "Termine"
     redemarrage_requis && echo "Redemarrez la machine pour activer le nouveau noyau ou pilote." || echo "Tout est a jour."
     ;;
-  *) sed -n '2,15p' "$0"; exit 1 ;;
+  *) sed -n '2,16p' "$0"; exit 1 ;;
 esac

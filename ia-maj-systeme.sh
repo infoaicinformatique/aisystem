@@ -106,7 +106,7 @@ maj_webui() {
 
 maj_materiel() {
   etape "Firmwares et micrologiciels du materiel"
-  "$BIN/ia-materiel" maj || echo "Firmwares : voir les messages ci-dessus."
+  POINT_FAIT=1 "$BIN/ia-materiel" maj firmwares microcode peripheriques || echo "Firmwares : voir les messages ci-dessus."
 }
 
 maj_services() {

@@ -280,8 +280,13 @@ ACTIONS = {
     "maj_stats": ("Mise à jour des statistiques (Grafana)", commande("ia-maj-systeme", "--stats")),
     "maj_sglang": ("Mise à jour de SGLang", commande("ia-maj-systeme", "--sglang")),
     "materiel_verifier": ("Recherche des mises à jour du matériel", commande("ia-materiel", "verifier")),
-    "materiel_maj": ("Mise à jour des firmwares et micrologiciels", commande("ia-materiel", "maj")),
+    "materiel_maj": ("Mise à jour de tout le matériel", commande("ia-materiel", "maj", "tout")),
     "materiel_installer": ("Installation des pilotes du matériel", commande("ia-materiel", "installer")),
+    "claude_installer": ("Installation de Claude Code (prise en main à distance)", commande("ia-claude-distance", "installer")),
+    "claude_activer": ("Prise en main à distance : activation", commande("ia-claude-distance", "activer")),
+    "claude_desactiver": ("Prise en main à distance : arrêt", commande("ia-claude-distance", "desactiver")),
+    "claude_acces_limite": ("Droits de Claude : limités", commande("ia-claude-distance", "acces", "limite")),
+    "claude_acces_complet": ("Droits de Claude : administrateur", commande("ia-claude-distance", "acces", "complet")),
     "comparer_moteurs": ("Comparaison de vLLM et SGLang", commande("ia-comparer")),
     "onduleur_detecter": ("Recherche d'un onduleur", commande("ia-onduleur", "detecter")),
     "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
@@ -624,6 +629,7 @@ def configuration():
         "diagnostics": liste_diagnostics(),
         "sauvegarde_auto": config_sauvegarde_auto(),
         "materiel": json_outil("ia-materiel", "etat", "--json", timeout=30),
+        "claude_distance": json_outil("ia-claude-distance", "etat", "--json", timeout=30),
         "evaluations": json_outil("ia-evaluer", "--historique", "--json") or [],
         "vpn": json_outil("ia-vpn", "etat", "--json", timeout=20),
         "vpn_appareils": json_outil("ia-vpn", "liste", "--json", timeout=20) or [],
@@ -1316,6 +1322,11 @@ class Console(http.server.BaseHTTPRequestHandler):
                     return self.json({"erreur": erreurs or "QR code indisponible (qrencode absent ?)"}, 400)
                 return self.json({"message": f"Appareil « {nom} » prêt : scannez le QR code dans l'application WireGuard." if action == "ajouter" else "",
                                   "qr": base64.b64encode(svg.encode()).decode()})
+            if url.path == "/api/materiel/maj":
+                elements = [e for e in ("firmwares", "microcode", "peripheriques", "nvidia", "noyau") if d.get(e) == "oui"]
+                if not elements:
+                    raise Invalide("Choisissez au moins un élément à mettre à jour.")
+                return self.tache("materiel_maj", "Mise à jour du matériel : " + ", ".join(elements), commande("ia-materiel", "maj", *elements))
             if url.path == "/api/diagnostic/creer":
                 return self.tache("diagnostic", "Rapport de diagnostic", commande("ia-diagnostic"))
             if url.path == "/api/diagnostic/supprimer":
@@ -1713,11 +1724,18 @@ PAGE = """<!doctype html>
         <dl id="etat-materiel"></dl>
         <div class="boutons">
           <button type="button" data-action="materiel_verifier">Rechercher les mises à jour</button>
-          <button type="button" data-action="materiel_maj" data-confirmer="Mettre à jour les firmwares Linux, le microcode AMD et les micrologiciels des périphériques (SSD…) ? Un point de retour est créé avant ; un redémarrage sera nécessaire.">Mettre à jour les firmwares</button>
-          <button type="button" data-action="maj_pilote" data-confirmer="Passer à la branche la plus récente du pilote NVIDIA (point de retour créé avant, redémarrage nécessaire) ?">Mettre à jour le pilote NVIDIA</button>
+          <button type="button" data-action="materiel_maj" class="principal" data-confirmer="Mettre à jour tout le matériel (firmwares, microcode AMD, micrologiciels des SSD, pilote NVIDIA, noyau) ? Un point de retour est créé avant ; un redémarrage sera nécessaire.">Tout mettre à jour</button>
           <button type="button" data-action="materiel_installer">Réinstaller les pilotes du matériel</button>
           <button type="button" data-action="redemarrer_bios" data-confirmer="Redémarrer dans le BIOS ? Pour le mettre à jour : onglet Tool, Instant Flash (ou Internet Flash, câble réseau branché). Le moteur d'inférence s'arrête jusqu'au redémarrage.">Redémarrer dans le BIOS</button>
         </div>
+        <form id="f-materiel-maj" class="barre">
+          <label class="case en-ligne"><input type="checkbox" name="firmwares" checked> Firmwares Linux</label>
+          <label class="case en-ligne"><input type="checkbox" name="microcode" checked> Microcode AMD</label>
+          <label class="case en-ligne"><input type="checkbox" name="peripheriques" checked> SSD et périphériques</label>
+          <label class="case en-ligne"><input type="checkbox" name="nvidia"> Pilote NVIDIA (RTX 5090)</label>
+          <label class="case en-ligne"><input type="checkbox" name="noyau"> Noyau</label>
+          <button>Mettre à jour la sélection</button>
+        </form>
         <small>BIOS : la mise à jour se fait depuis le BIOS lui-même (Instant Flash, ou Internet Flash qui la télécharge). Après une mise à jour, vérifiez EXPO, Above 4G Decoding et Resizable BAR, qui peuvent revenir aux valeurs d'usine. <a id="lien-asrock" target="_blank" rel="noopener">Page de la carte chez le fabricant</a></small>
       </div>
       <form id="f-sauv-auto" class="carte">
@@ -1916,6 +1934,24 @@ PAGE = """<!doctype html>
         </div>
         <form id="f-2fa-off" class="barre" hidden><input name="code" inputmode="numeric" placeholder="code actuel" maxlength="7" required><button class="danger">Désactiver</button></form>
         <small>Chaque action d'administration est journalisée (date, adresse, réglage modifié, sans les secrets) : onglet Journaux, « Actions d'administration ».</small>
+      </div>
+      <div class="carte" id="carte-claude">
+        <h2>Prise en main à distance par Claude</h2>
+        <p class="discret">Claude Code « Remote Control » : depuis claude.ai/code ou l'application Claude (téléphone, ordinateur), vous ouvrez une session sur la machine et Claude diagnostique, explique et agit, en vous demandant confirmation avant chaque action sensible. La machine ouvre elle-même une connexion sortante chiffrée : aucun port n'est ouvert. Compte requis : abonnement claude.ai (Pro, Max, Team ou Enterprise ; une clé d'API ne suffit pas).</p>
+        <dl id="etat-claude"></dl>
+        <ol class="liste">
+          <li>Installer Claude Code (compte dédié « claude-ia »).</li>
+          <li>Une seule fois, dans un terminal (ssh) : <code>sudo ia-claude-distance connecter</code> (connexion à votre compte claude.ai par un code, puis acceptation de Remote Control).</li>
+          <li>Activer : la machine apparaît dans claude.ai/code et l'application Claude, onglet Code.</li>
+        </ol>
+        <div class="boutons">
+          <button type="button" data-action="claude_installer">Installer Claude Code</button>
+          <button type="button" data-action="claude_activer" class="principal">Activer</button>
+          <button type="button" data-action="claude_desactiver">Couper</button>
+          <button type="button" data-action="claude_acces_limite">Droits limités</button>
+          <button type="button" data-action="claude_acces_complet" class="danger" data-confirmer="Donner à Claude les droits d'administrateur complets (sudo sans mot de passe) ? À réserver à un dépannage, puis revenir aux droits limités.">Droits administrateur</button>
+        </div>
+        <small>Droits limités (par défaut) : outils d'IA-Station, journaux, état des cartes, des services et des conteneurs ; jamais ses propres droits, le mot de passe ni la double authentification de la console. Chaque action reste soumise à votre accord depuis l'application.</small>
       </div>
       <div class="carte" id="carte-vpn">
         <h2>Accès à distance (VPN)</h2>
@@ -2293,7 +2329,7 @@ async function chargerConfig() {
   afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
-  afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs);
+  afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance);
   $('#f-onduleur').delai.value = c.station.IA_ONDULEUR_DELAI || 5;
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
@@ -2750,6 +2786,11 @@ function afficherMateriel(m) {
   $('#lien-asrock').href = m.page_asrock;
 }
 
+$('#f-materiel-maj').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  const d = {}; ['firmwares', 'microcode', 'peripheriques', 'nvidia', 'noyau'].forEach(n => d[n] = ouiNon(f[n].checked));
+  if (!confirm('Mettre à jour les éléments cochés ? Un point de retour est créé avant ; un redémarrage sera sans doute nécessaire.')) return;
+  lancerTache(api('/api/materiel/maj', d)); });
+
 // ---------------------------------------------------------------- sauvegarde automatique
 function majChampsSauv() {
   const f = $('#f-sauv-auto'), t = f.type.value;
@@ -2878,6 +2919,17 @@ $('#f-2fa-off').addEventListener('submit', async e => { e.preventDefault();
   if (!confirm('Désactiver la double authentification ?')) return;
   try { message((await api('/api/2fa/desactiver', {code: e.target.code.value})).message); e.target.reset(); chargerConfig(); }
   catch (err) { message(err.message, true); } });
+
+// ---------------------------------------------------------------- prise en main par Claude
+function afficherClaude(x) {
+  if (!x) return;
+  const actif = x.service === 'active';
+  dl($('#etat-claude'), [
+    ['Claude Code', x.installe ? `installé ${x.version ? '(' + x.version + ')' : ''}` : 'non installé', x.installe ? 'etat-ok' : ''],
+    ['Compte claude.ai', x.connexion || (x.installe ? 'pas encore connecté (sudo ia-claude-distance connecter)' : '–'), x.connexion ? '' : 'etat-att'],
+    ['Service', actif ? `actif : « ${x.nom} » dans claude.ai/code` : 'coupé', actif ? 'etat-ok' : ''],
+    ['Droits', x.acces === 'complet' ? 'administrateur (à remettre en limités après le dépannage)' : 'limités', x.acces === 'complet' ? 'etat-ko' : '']]);
+}
 
 // ---------------------------------------------------------------- VPN
 function montrerQrVpn(nom, qr) {

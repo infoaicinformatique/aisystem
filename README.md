@@ -176,6 +176,41 @@ sudo ia-sauvegarde-auto lancer
 sudo ia-sauvegarde-auto liste
 ```
 
+## Matériel et pilotes
+
+Sous Linux, une carte mère comme l'**ASRock X870E Taichi Lite** n'a pas de « pilotes » à installer comme sous Windows. Le noyau, ses firmwares et le microcode du processeur prennent en charge le chipset AMD, l'USB4, le NVMe et le réseau 5 GbE (Realtek RTL8126). IA-Station installe :
+- le noyau HWE, plus récent ;
+- `linux-firmware` et `amd64-microcode` ;
+- les capteurs de la carte (module `nct6775` : températures, ventilateurs) ;
+- `fwupd`, pour les micrologiciels des SSD et périphériques ;
+- le pilote NVIDIA « open », obligatoire pour les RTX 5090.
+
+**Réseau au premier démarrage.** L'ISO démarre et installe directement le noyau HWE, présent sur la clé USB : le RTL8126 n'est reconnu qu'à partir du noyau 6.9, et le noyau d'origine (6.8) laisserait la machine sans réseau.
+
+Si une machine a été installée avec une ancienne ISO et n'a pas de réseau, installez le noyau HWE depuis la clé d'installation, puis redémarrez. L'installation d'IA-Station reprend alors toute seule :
+
+```bash
+sudo mount -o ro /dev/disk/by-label/Ubuntu* /mnt
+```
+```bash
+sudo apt install /mnt/pool/main/l/linux-signed-hwe-*/linux-image-*-generic_*.deb /mnt/pool/main/l/linux-hwe-*/linux-modules-*-generic_*.deb
+```
+```bash
+sudo reboot
+```
+
+**Mises à jour** (console, onglet « Mises à jour », carte « Matériel et pilotes ») : firmwares et microcode, pilote NVIDIA (nouvelle branche, avec point de retour), et redémarrage direct dans le BIOS. Le BIOS se met à jour depuis le BIOS lui-même : onglet Tool, puis **Instant Flash**, ou **Internet Flash**, qui télécharge la dernière version.
+
+```bash
+sudo ia-materiel etat
+```
+```bash
+sudo ia-materiel verifier
+```
+```bash
+sudo ia-materiel maj
+```
+
 ## Console web d'administration
 
 Ouvrez `https://<adresse de la machine>:8443`.

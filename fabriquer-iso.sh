@@ -20,7 +20,7 @@ SOURCE=${1:?usage : $0 <ubuntu-24.04.x-live-server-amd64.iso> [sortie.iso]}
 SORTIE=${2:-ia-station-$(date +%Y%m%d).iso}
 ICI="$(cd "$(dirname "$0")" && pwd)"
 FICHIERS=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
-          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh
+          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh
           fabriquer-iso.sh README.md)
 command -v xorriso >/dev/null || { echo "xorriso requis : sudo apt install xorriso" >&2; exit 1; }
 [ -f "$SOURCE" ] || { echo "ISO introuvable : $SOURCE" >&2; exit 1; }
@@ -72,6 +72,9 @@ autoinstall:
   ssh: {install-server: true, allow-pw: true}
   # Le pilote NVIDIA « open » (obligatoire pour les RTX 50xx) est installe par IA-Station
   drivers: {install: false}
+  # Noyau HWE (present sur l'ISO, installe sans Internet) : celui d'origine (6.8) ne reconnait pas les
+  # cartes reseau recentes des cartes meres AM5 (Realtek RTL8126 5 GbE) : pas de reseau au premier demarrage
+  kernel: {flavor: hwe}
   late-commands:
     - mkdir -p /target/opt/ia-station
     - cp -r /cdrom/ia-station/. /target/opt/ia-station/
@@ -85,6 +88,10 @@ EOF
 echo "== Menu de demarrage"
 sed -i -e 's/^set timeout=.*/set timeout=10/' \
        -e '0,/menuentry "[^"]*"/s//menuentry "Installer IA-Station (Ubuntu Server 24.04)"/' "$TRAVAIL/grub.cfg"
+# L'installeur lui-meme demarre aussi sur le noyau HWE (reseau des cartes recentes des l'installation)
+if grep -q "/casper/hwe-vmlinuz" "$TRAVAIL/grub.cfg"; then
+  sed -i -e '0,\#/casper/vmlinuz#s##/casper/hwe-vmlinuz#' -e '0,\#/casper/initrd#s##/casper/hwe-initrd#' "$TRAVAIL/grub.cfg"
+fi
 grep -m1 '^menuentry' "$TRAVAIL/grub.cfg"
 
 echo "== Sommes de controle"

@@ -128,6 +128,14 @@ def station():
     return FICHIERS.lire(f"{ETC}/station.conf", conf_shell)
 
 
+def loras():
+    """Adaptateurs servis : seulement par vLLM, et pour le modele sur lequel ils ont ete actives."""
+    v = FICHIERS.lire(f"{ETC}/vllm.conf", conf_shell)
+    if v.get("VLLM_MOTEUR", "vllm") != "vllm" or v.get("VLLM_LORA_MODELE", v.get("VLLM_MODELE")) != v.get("VLLM_MODELE"):
+        return set()
+    return set(filter(None, v.get("VLLM_LORA", "").split(",")))
+
+
 def services():
     s = station()
     second = FICHIERS.lire(f"{ETC}/vllm2.conf", conf_shell) if s.get("IA_DEUX_MODELES") == "oui" else {}
@@ -135,7 +143,7 @@ def services():
             "second": second.get("VLLM_NOM_SERVI") or ("second" if second else None),
             "second_depot": second.get("VLLM_MODELE", ""),
             # adaptateurs LoRA servis par le moteur principal, chacun sous son nom
-            "loras": set(filter(None, FICHIERS.lire(f"{ETC}/vllm.conf", conf_shell).get("VLLM_LORA", "").split(","))),
+            "loras": loras(),
             "veille": bool(second) and s.get("IA_DEUX_MODELES_MODE") == "veille"}
 
 
@@ -497,6 +505,7 @@ class Routeur(BaseHTTPRequestHandler):
             return self.envoyer(503, erreur_json(f"{noms.get(cible, 'Le service')} ne répond pas (démarrage en cours ?).",
                                                  "service_unavailable", "server_error"))
         est_flux = "text/event-stream" in (rep.getheader("Content-Type") or "")
+        u, morceaux = (0, 0), 0
         try:
             self.send_response(rep.status)
             for k, v in rep.getheaders():
@@ -512,7 +521,9 @@ class Routeur(BaseHTTPRequestHandler):
                     CONSO.noter(cle, modele, u[0], u[1], rep.status >= 400)
                 return
             self.end_headers()
-            u, sauter_vide = (0, 0), False
+            # morceaux : un token genere par morceau (au moins), pour compter meme si le flux est coupe
+            # avant le morceau final qui porte l'usage exact (quotas non contournables en coupant)
+            u, sauter_vide, morceaux = (0, 0), False, 0
             while True:
                 ligne = rep.readline()
                 if not ligne:
@@ -520,6 +531,8 @@ class Routeur(BaseHTTPRequestHandler):
                 if sauter_vide and ligne in (b"\n", b"\r\n"):
                     sauter_vide = False
                     continue
+                if ligne.startswith(b"data: {") and b'"delta"' in ligne:
+                    morceaux += 1
                 if ligne.startswith(b"data: {") and b'"usage"' in ligne:
                     d = charger(ligne[6:])
                     vu = usage_de(d)
@@ -534,10 +547,13 @@ class Routeur(BaseHTTPRequestHandler):
             self.wfile.flush()
             if comptee:
                 CONSO.noter(cle, modele, u[0], u[1], rep.status >= 400)
-        except OSError:
-            # Le client a coupe : on ferme la connexion amont, ce qui arrete la generation
+        except (OSError, http.client.HTTPException):
+            # Le client a coupe (ou le moteur, en plein flux) : on ferme la connexion amont, ce qui arrete
+            # la generation. Usage exact inconnu : estimation (environ 4 octets par token de la question)
             if comptee:
-                CONSO.noter(cle, modele, 0, 0, True)
+                if est_flux and u == (0, 0):
+                    u = (len(corps_dest or b"") // 4, morceaux)
+                CONSO.noter(cle, modele, u[0], u[1], True)
         finally:
             amont.close()
 

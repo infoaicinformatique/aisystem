@@ -19,7 +19,8 @@
 #
 # Droits du compte claude-ia :
 #   limite  (defaut) : outils d'IA-Station (sudo ia-*), journaux, etat des services, cartes, conteneurs ;
-#                      jamais ses propres droits ni le mot de passe ou la double authentification de la console ;
+#                      jamais ses propres droits, le mot de passe ou la double authentification de la console,
+#                      l'ajout d'une cle SSH (compte membre du groupe docker) ni le partage d'un dossier aux modeles ;
 #   complet : administrateur (sudo sans mot de passe) ; a reserver au depannage, puis revenir a limite.
 set -uo pipefail
 ETC=${IA_ETC:-/etc/ia}
@@ -40,7 +41,7 @@ ecrire_acces() { # ecrire_acces limite|complet
   if [ "$1" = complet ]; then
     regles="$COMPTE ALL=(ALL) NOPASSWD: ALL"
   else
-    regles="$COMPTE ALL=(root) NOPASSWD: /usr/local/bin/ia-*, /usr/bin/journalctl, /usr/bin/systemctl status *, /usr/bin/systemctl restart vllm, /usr/bin/systemctl restart vllm2, /usr/bin/systemctl restart ia-*, /usr/bin/systemctl restart open-webui, /usr/bin/nvidia-smi, /usr/bin/docker ps, /usr/bin/docker ps *, /usr/bin/docker logs *, /usr/bin/docker inspect *, /usr/bin/dmesg, /usr/bin/cat /etc/ia/vllm.conf, /usr/bin/cat /etc/ia/station.conf, !/usr/local/bin/ia-claude-distance, !/usr/local/bin/ia-claude-distance *, !/usr/local/bin/ia-console, !/usr/local/bin/ia-console *"
+    regles="$COMPTE ALL=(root) NOPASSWD: /usr/local/bin/ia-*, /usr/bin/journalctl, /usr/bin/systemctl status *, /usr/bin/systemctl restart vllm, /usr/bin/systemctl restart vllm2, /usr/bin/systemctl restart ia-*, /usr/bin/systemctl restart open-webui, /usr/bin/nvidia-smi, /usr/bin/docker ps, /usr/bin/docker ps *, /usr/bin/docker logs *, /usr/bin/docker inspect *, /usr/bin/dmesg, /usr/bin/cat /etc/ia/vllm.conf, /usr/bin/cat /etc/ia/station.conf, !/usr/local/bin/ia-claude-distance, !/usr/local/bin/ia-claude-distance *, !/usr/local/bin/ia-console, !/usr/local/bin/ia-console *, !/usr/local/bin/ia-ssh cle-ajouter *, !/usr/local/bin/ia-mcp ajouter *"
   fi
   printf '# IA-Station : droits du compte de prise en main a distance (%s)\n%s\n' "$1" "$regles" > "$SUDOERS.tmp"
   chmod 440 "$SUDOERS.tmp"

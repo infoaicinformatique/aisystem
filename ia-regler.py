@@ -132,7 +132,8 @@ def score(mesure, critere):
 
 
 def appliquer(reglages):
-    r = subprocess.run([f"{BIN}/ia-appliquer-vllm", ecrire_proposee(reglages)], capture_output=True, text=True)
+    r = subprocess.run([f"{BIN}/ia-appliquer-vllm", ecrire_proposee(reglages)], capture_output=True, text=True,
+                       env={**os.environ, "IA_VERROU_TENU": "1"})   # verrou du moteur deja tenu ici
     return r.returncode == 0
 
 

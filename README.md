@@ -476,7 +476,7 @@ Console, onglet « Sécurité & alertes », carte « Prise en main à distance p
 sudo ia-claude-distance connecter
 ```
 
-**Droits limités** (par défaut) : Claude peut utiliser les outils d'IA-Station (`sudo ia-…`), les journaux, l'état des cartes, des services et des conteneurs, et redémarrer le moteur. Il ne peut jamais modifier ses propres droits, le mot de passe ni la double authentification de la console. Les **droits administrateur** sont à réserver à un dépannage : revenez ensuite aux droits limités. Un fichier `CLAUDE.md` décrit la machine et ses outils à Claude. « Couper » arrête toute prise en main.
+**Droits limités** (par défaut) : Claude peut utiliser les outils d'IA-Station (`sudo ia-…`), les journaux, l'état des cartes, des services et des conteneurs, et redémarrer le moteur. Il ne peut jamais modifier ses propres droits, le mot de passe ni la double authentification de la console, ni ajouter une clé SSH ou partager un dossier avec les modèles. Ce mode reste une limite pratique, pas une barrière de sécurité : les outils d'IA-Station agissent en administrateur, et Claude vous demande confirmation avant toute action sensible. Les **droits administrateur** sont à réserver à un dépannage : revenez ensuite aux droits limités. Un fichier `CLAUDE.md` décrit la machine et ses outils à Claude. « Couper » arrête toute prise en main.
 
 ## Double authentification et journal des actions
 

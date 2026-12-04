@@ -76,14 +76,18 @@ lancer() {
   while [ $# -gt 0 ] && [ "$1" != -- ]; do opts+=("$1"); shift; done
   [ "${1:-}" = -- ] && shift
   args=("$@")
-  docker image inspect "$image" >/dev/null 2>&1 || { echo "  telechargement de l'image $image..."; docker pull -q "$image" >/dev/null; }
+  # Un echec (reseau, registre) n'arrete pas les autres services : attendre() le signale ensuite
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    echo "  telechargement de l'image $image..."
+    docker pull -q "$image" >/dev/null || { echo "  telechargement impossible : $image" >&2; return 0; }
+  fi
   sig=$(printf '%s ' "$(docker image inspect -f '{{.Id}}' "$image")" "$CPUS" "${opts[@]}" "${args[@]}" | sha256sum | cut -c1-16)
   if [ "$(etat_conteneur "$nom")" = running ] && [ "$(docker inspect -f '{{index .Config.Labels "ia.signature"}}' "$nom")" = "$sig" ]; then
     return 0
   fi
   docker rm -f "$nom" >/dev/null 2>&1 || true
   docker run -d --name "$nom" --restart unless-stopped --cpus "$CPUS" --label "ia.signature=$sig" \
-    -p "127.0.0.1:$port:$interne" "${opts[@]}" "$image" "${args[@]}" >/dev/null
+    -p "127.0.0.1:$port:$interne" "${opts[@]}" "$image" "${args[@]}" >/dev/null || echo "  demarrage impossible : $nom" >&2
 }
 
 arreter() { for n in "$@"; do docker rm -f "$n" >/dev/null 2>&1 || true; done; }
@@ -149,13 +153,22 @@ creer_admin_webui() {
   local courriel="admin@ia-station.local" mdp corps
   mdp=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)
   corps=$(jq -nc --arg e "$courriel" --arg m "$mdp" '{name: "Administrateur", email: $e, password: $m}')
-  if curl -sf -m 30 -H 'Content-Type: application/json' -d "$corps" \
+  # Corps par l'entree standard : le mot de passe n'apparait pas dans la liste des processus
+  if printf '%s' "$corps" | curl -sf -m 30 -H 'Content-Type: application/json' --data-binary @- \
        http://127.0.0.1:3000/api/v1/auths/signup >/dev/null; then
     (umask 077; printf 'IDENTIFIANT="%s"\nMOT_DE_PASSE="%s"\n' "$courriel" "$mdp" > "$ADMIN_WEBUI")
     echo "  Open WebUI : compte administrateur cree ($courriel, mot de passe dans $ADMIN_WEBUI et dans la console)."
   else
     echo "  Open WebUI : compte administrateur non cree ; le premier qui s'inscrit le deviendra."
   fi
+}
+
+# Le compte administrateur est cree des qu'Open WebUI repond, avant tout le reste (telechargements de
+# plusieurs Go) : sinon le premier venu sur le reseau pourrait le devenir pendant ce temps
+securiser_webui() {
+  [ "$IA_WEBUI" = oui ] && [ "$(etat_conteneur open-webui)" = running ] || return 0
+  for _ in $(seq 1 60); do curl -sf -m 3 http://127.0.0.1:3000/health >/dev/null && break; sleep 3; done
+  creer_admin_webui
 }
 
 regler_webui() {
@@ -268,6 +281,7 @@ EOF
 
 appliquer() {
   local ok=0
+  securiser_webui
   if [ "$IA_RAG" = oui ]; then
     echo "Documents : embeddings et reranker (premier demarrage : telechargement d'environ 3,5 Go)"
     mkdir -p "$HUB"
@@ -358,6 +372,7 @@ etat() {
 case "${1:-}" in
   appliquer) appliquer ;;
   webui) regler_webui ;;
+  admin-webui) securiser_webui ;;
   etat) etat "${2:-}" ;;
   pare-feu) [ "$IA_CODE" = oui ] && pare_feu_bac || true ;;
   maj)

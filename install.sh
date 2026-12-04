@@ -335,6 +335,7 @@ fi
 # ni modele ; seuls les services d'IA-Station qui tournent en permanence sont relances (quelques secondes)
 if [ "$OUTILS" = 1 ]; then
   etape "Paquets utiles aux nouveaux outils"
+  run apt-get update -q >/dev/null 2>&1 || note "Liste des paquets non rafraichie (reseau ?)"
   # shellcheck disable=SC2086
   run apt-get install -y -q --no-upgrade $PAQUETS_BASE >/dev/null 2>&1 \
     || note "Certains paquets n'ont pas pu etre installes (sudo apt-get update, puis nouvel essai)"
@@ -349,6 +350,12 @@ if [ "$OUTILS" = 1 ]; then
   done
   if [ -f /etc/ia/mcp.json ] && command -v docker >/dev/null; then
     run /usr/local/bin/ia-mcp appliquer >/dev/null || note "Outils MCP : a verifier (sudo ia-mcp appliquer)"
+  fi
+  # Gabarits des nouveaux outils : passerelle nginx et unites de demarrage (ia-optimiser les reecrit
+  # seulement s'ils ont change)
+  if [ -f /etc/ia/station.conf ]; then
+    run /usr/local/bin/ia-api appliquer >/dev/null || note "API distante : a verifier (sudo ia-api appliquer)"
+    run /usr/local/bin/ia-optimiser >/dev/null || note "Optimisations : a verifier (sudo ia-optimiser)"
   fi
   if systemctl is-enabled -q ia-parefeu 2>/dev/null; then
     run /usr/local/bin/ia-parefeu appliquer --force >/dev/null || note "Pare-feu : regles non rechargees"
@@ -925,6 +932,8 @@ else
   # Installation lancee par SSH depuis une adresse publique : on ne coupe pas l'acces
   sed -i 's/^IA_PAREFEU=.*/IA_PAREFEU="non"/' /etc/ia/station.conf
   run systemctl disable ia-parefeu.service 2>/dev/null || true
+  # Des etapes precedentes (API, MCP, statistiques) ont pu charger les regles : on les retire
+  /usr/local/bin/ia-parefeu desactiver >/dev/null || true
   note "Pare-feu NON active (il bloquerait votre adresse). Reglez les reseaux autorises dans la console."
 fi
 

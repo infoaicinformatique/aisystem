@@ -31,7 +31,19 @@ etape() { printf '\n== %s\n' "$*"; }
 paquets_nvidia() { dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' 'nvidia-*' 'libnvidia-*' 2>/dev/null | grep '^ii' | sort; }
 pilote_installe() { dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'nvidia-driver-*' 2>/dev/null \
   | awk '$1=="ii" && $2 ~ /^nvidia-driver-[0-9]+-open$/ {print $2}' | sort -V | tail -1; }
-pilote_dispo() { apt-cache pkgnames nvidia-driver- 2>/dev/null | grep -E '^nvidia-driver-[0-9]+-open$' | sort -V | tail -1; }
+# Branche proposee : la plus recente qui a des modules signes pour le noyau (Secure Boot, comme a
+# l'installation) ; une branche sans modules signes (DKMS) seulement si Secure Boot est inactif et
+# qu'aucune branche signee n'existe
+saveur_noyau() { if dpkg -s linux-generic-hwe-24.04 >/dev/null 2>&1; then echo generic-hwe-24.04; else echo generic; fi; }
+pilote_dispo() {
+  local b saveur plus=""; saveur=$(saveur_noyau)
+  for b in $(apt-cache pkgnames nvidia-driver- 2>/dev/null | sed -nE 's/^nvidia-driver-([0-9]+)-open$/\1/p' | sort -rn); do
+    if apt-cache show "linux-modules-nvidia-$b-open-$saveur" >/dev/null 2>&1; then echo "nvidia-driver-$b-open"; return; fi
+    [ -z "$plus" ] && plus=$b
+  done
+  [ -n "$plus" ] && ! mokutil --sb-state 2>/dev/null | grep -qi enabled && echo "nvidia-driver-$plus-open"
+  return 0
+}
 branche() { grep -Eo '[0-9]+' <<< "${1:-0}" | head -1; }
 redemarrage_requis() { [ -f /var/run/reboot-required ]; }
 marquer_redemarrage() { touch /var/run/reboot-required; echo "IA-Station : $1" >> /var/run/reboot-required.pkgs; }
@@ -78,8 +90,8 @@ maj_pilote() {
   if [ -n "$dispo" ] && [ "$(branche "$dispo")" -gt "$(branche "$actuel")" ]; then
     point_de_retour
     # Modules signes pour le noyau en place (Secure Boot), sinon DKMS
-    local saveur=generic modules
-    dpkg -s linux-generic-hwe-24.04 >/dev/null 2>&1 && saveur=generic-hwe-24.04
+    local saveur modules
+    saveur=$(saveur_noyau)
     modules="linux-modules-nvidia-$(branche "$dispo")-open-$saveur"
     if apt-cache show "$modules" >/dev/null 2>&1; then apt-get install -y -q "$modules" "$dispo"
     else apt-get install -y -q "$dispo"; fi
@@ -110,6 +122,8 @@ maj_webui() {
     -e PORT=3000 -e ENABLE_OLLAMA_API=false \
     -e OPENAI_API_BASE_URL=http://127.0.0.1:8100/v1 -e OPENAI_API_KEY=local \
     -v open-webui:/app/backend/data ghcr.io/open-webui/open-webui:main >/dev/null
+  # Premier demarrage : compte administrateur cree tout de suite (sinon le premier inscrit le devient)
+  "$BIN/ia-services" admin-webui || true
   echo "Open WebUI a jour (conversations conservees)."
 }
 
@@ -311,14 +325,23 @@ case "${1:-}" in
   --sglang) maj_sglang ;;
   --services) maj_services ;;
   --materiel) maj_materiel ;;
+  --systeme-materiel-pilote) maj_systeme; maj_materiel; maj_pilote ;;
   --outils) maj_outils "${2:-}" ;;
   --outils-retour) retour_outils ;;
   --tout)
     # D'abord ce qui a son propre retour arriere (et dont les images Docker rempliraient le point
     # de retour), puis le point de retour et le systeme, le noyau et le pilote
-    maj_sdk; maj_webui; maj_stats; maj_services; maj_vllm; maj_sglang; maj_systeme; maj_materiel; maj_pilote
-    verifier >/dev/null
+    # Un element en echec (version de vLLM refusee, telechargement impossible) n'empeche pas les suivants,
+    # en particulier les correctifs de securite du systeme
+    # Chaque element dans son propre processus (« f || ... » couperait set -e dans f) ; systeme, materiel
+    # et pilote ensemble : ils partagent le meme point de retour
+    ECHECS=()
+    for m in sdk webui stats services vllm sglang systeme-materiel-pilote; do
+      "$0" "--$m" || ECHECS+=("$m")
+    done
+    verifier >/dev/null || true
     etape "Termine"
+    [ "${#ECHECS[@]}" -eq 0 ] || echo "A revoir (voir les messages ci-dessus) : ${ECHECS[*]}"
     redemarrage_requis && echo "Redemarrez la machine pour activer le nouveau noyau ou pilote." || echo "Tout est a jour."
     ;;
   *) sed -n '2,19p' "$0"; exit 1 ;;

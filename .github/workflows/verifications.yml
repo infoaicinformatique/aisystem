@@ -44,6 +44,30 @@ jobs:
           PY
           node --check /tmp/console.js
 
+      - name: Chaque outil est dans les listes et installé
+        # Une fusion mal résolue peut effacer une ligne d'install.sh ou de fabriquer-iso.sh sans erreur
+        run: |
+          python3 - <<'PY'
+          import glob, re, sys
+          inst = open("install.sh").read()
+          iso = open("fabriquer-iso.sh").read()
+          def liste(texte, nom):
+              m = re.search(rf"^{nom}=\((.*?)\)", texte, re.S | re.M)
+              return set(m.group(1).split())
+          sources, fichiers = liste(inst, "SOURCES"), liste(iso, "FICHIERS")
+          boucle = set(re.search(r"^for outil in (.*?); do", inst, re.M).group(1).split())
+          erreurs = []
+          for f in sorted(glob.glob("ia*.sh") + glob.glob("ia*.py") + ["comfyui.Dockerfile", "ia-grafana-tableau.json"]):
+              if f not in sources: erreurs.append(f"{f} absent de SOURCES (install.sh)")
+              if f not in fichiers: erreurs.append(f"{f} absent de FICHIERS (fabriquer-iso.sh)")
+              base = f.rsplit(".", 1)[0]
+              if f == "install.sh" or f.endswith((".json", ".service")): continue
+              if base not in boucle and f"/opt/ia-station/{f}" not in inst:
+                  erreurs.append(f"{f} n'est installe nulle part dans install.sh")
+          print("\n".join(erreurs) or "Listes coherentes.")
+          sys.exit(1 if erreurs else 0)
+          PY
+
       - name: Fichiers de l'ISO présents
         run: |
           for f in $(sed -n '/^FICHIERS=(/,/)/p' fabriquer-iso.sh | tr -d '()' | sed 's/FICHIERS=//'); do

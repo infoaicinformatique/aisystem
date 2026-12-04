@@ -20,11 +20,21 @@ case "$CRITERE" in un_flux) COL=6 ;; paralleles) COL=7 ;; *) echo "Critere : un_
 [ "$(id -u)" = 0 ] || [ -n "${IA_VLLM_CONF:-}" ] || { echo "Lancez avec sudo." >&2; exit 1; }
 
 verrou_moteur || { echo "Une autre operation sur le moteur est en cours (reglage, comparaison ou mise a jour)." >&2; exit 1; }
+export IA_VERROU_TENU=1   # ia-prereglages / ia-appliquer-vllm, appeles plus bas, ne le reprennent pas
+STATION=${IA_STATION_CONF:-$(dirname "$CONF")/station.conf}
+if grep -q '^IA_DEUX_MODELES="oui"' "$STATION" 2>/dev/null; then
+  echo "Le mode « deux modeles » est actif : desactivez-le avant de comparer (SGLang ne gere ni la bascule ni la seconde carte)." >&2; exit 1
+fi
 # shellcheck source=/dev/null
 . "$CONF"
 A=${VLLM_MOTEUR:-vllm}; B=sglang; [ "$A" = sglang ] && B=vllm
 nom() { [ "$1" = sglang ] && echo SGLang || echo vLLM; }
 DEPOT=$VLLM_MODELE
+if [ "$A" = vllm ] && [ -n "${VLLM_LORA:-}" ]; then
+  echo "Des adaptateurs LoRA sont servis ($VLLM_LORA) : SGLang ne les sert pas. Retirez-les avant de comparer (ia-lora desactiver)." >&2; exit 1
+fi
+# Configuration exacte d'origine (reglages fins compris), remise si le premier moteur gagne
+ORIGINE=$(mktemp); cp "$CONF" "$ORIGINE"; trap 'rm -f "$ORIGINE" "$ORIGINE.proposee"' EXIT
 PREREGLAGE=$("$BIN/ia-prereglages" --json | python3 -c '
 import json, sys
 inv = json.load(sys.stdin)
@@ -54,7 +64,8 @@ printf '\nResultat (%s) :\n  %-8s %8s tokens/s\n  %-8s %8s tokens/s\n' \
   "$( [ "$CRITERE" = un_flux ] && echo "une requete seule" || echo "16 requetes en parallele")" "$(nom "$A")" "$VA" "$(nom "$B")" "$VB"
 if awk -v a="$VA" -v b="$VB" 'BEGIN {exit !(a > b)}'; then
   journal "3/3 : $(nom "$A") est plus rapide : retour a $(nom "$A")"
-  "$BIN/ia-prereglages" appliquer "$DEPOT" "$PREREGLAGE" "$A"
+  cp "$ORIGINE" "$ORIGINE.proposee"
+  "$BIN/ia-appliquer-vllm" "$ORIGINE.proposee" || journal "ATTENTION : la configuration d'origine ne redemarre pas (journalctl -u vllm)."
   journal "Garde : $(nom "$A") ($VA tokens/s contre $VB)."
 else
   journal "3/3 : $(nom "$B") est plus rapide : il est garde ($VB tokens/s contre $VA)."

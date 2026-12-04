@@ -10,6 +10,13 @@ set -euo pipefail
 . "${IA_LIB:-/usr/local/lib/ia}/ia-commun.sh"
 PROPOSEE=${1:?fichier de configuration manquant}
 [ -f "$PROPOSEE" ] || { echo "Fichier introuvable : $PROPOSEE" >&2; exit 1; }
+# Une seule operation sur le moteur a la fois (entrainement LoRA, reglage, mise a jour...) ; les outils
+# qui tiennent deja le verrou et appellent celui-ci le signalent par IA_VERROU_TENU=1
+if [ "${IA_VERROU_TENU:-}" != 1 ] && ! verrou_moteur; then
+  rm -f "$PROPOSEE"
+  echo "Une autre operation sur le moteur est en cours (entrainement, reglage, mise a jour) : reessayez apres." >&2
+  exit 1
+fi
 
 cp "$CONF" "$CONF.precedente"
 modele_de() { sed -n 's/^VLLM_MODELE="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$1" | tail -1; }

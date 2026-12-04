@@ -18,6 +18,7 @@ Exemples :
 """
 import argparse
 import io
+import http.client
 import json
 import os
 import shutil
@@ -110,8 +111,20 @@ class LocalIndisponible(Exception):
     pass
 
 
+def bascule_active():
+    """Mode bascule (deux modeles, un seul eveille a la fois) : seul le routeur sait reveiller « local »."""
+    try:
+        with open(os.environ.get("IA_STATION_CONF", "/etc/ia/station.conf"), encoding="utf-8") as f:
+            return 'IA_DEUX_MODELES_MODE="veille"' in f.read()
+    except OSError:
+        return False
+
+
 def vllm(chemin, donnees=None, timeout=5):
-    url = CONF["IA_VLLM"].rstrip("/") + chemin
+    base = CONF["IA_VLLM"]
+    if chemin.startswith("/v1/chat/") and bascule_active():
+        base = "http://127.0.0.1:8100"
+    url = base.rstrip("/") + chemin
     corps = json.dumps(donnees).encode() if donnees is not None else None
     req = urllib.request.Request(url, data=corps, headers={"Content-Type": "application/json"})
     try:
@@ -160,6 +173,14 @@ def corps_local(messages, systeme=SYSTEME, **options):
     return corps
 
 
+def lignes_flux(r):
+    """Lignes du flux ; une coupure en cours de reponse (moteur redemarre) devient LocalIndisponible."""
+    try:
+        yield from r
+    except (OSError, http.client.HTTPException) as e:
+        raise LocalIndisponible(f"flux de vLLM interrompu ({e})") from e
+
+
 def repondre_local(messages, verbeux=False, sortie=sys.stdout, **options):
     """Diffuse la reponse de vLLM (flux SSE compatible OpenAI). Renvoie (texte, stats)."""
     corps = corps_local(messages, stream=True, stream_options={"include_usage": True}, **options)
@@ -167,7 +188,7 @@ def repondre_local(messages, verbeux=False, sortie=sys.stdout, **options):
     debut = time.time()
     premier = None
     with vllm("/v1/chat/completions", corps, timeout=900) as r:
-        for ligne in r:
+        for ligne in lignes_flux(r):
             ligne = ligne.decode("utf-8", "replace").strip()
             if not ligne.startswith("data:"):
                 continue

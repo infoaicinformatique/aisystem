@@ -25,7 +25,8 @@ UTIL=${IA_UTILISATEUR:-root}
 MAISON=$(getent passwd "$UTIL" | cut -d: -f6)
 CLES=${IA_SSH_CLES:-$MAISON/.ssh/authorized_keys}
 
-nb_cles() { [ -f "$CLES" ] && ssh-keygen -l -f "$CLES" 2>/dev/null | grep -c . || echo 0; }
+# grep -c affiche 0 et rend 1 quand rien ne correspond : pas de second « 0 » (le test suivant echouerait)
+nb_cles() { [ -f "$CLES" ] || { echo 0; return; }; ssh-keygen -l -f "$CLES" 2>/dev/null | grep -c . || true; }
 
 recharger() {
   if [ -n "${IA_SSH_TEST:-}" ]; then return 0; fi   # tests : pas de service a recharger

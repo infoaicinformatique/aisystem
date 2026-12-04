@@ -151,6 +151,9 @@ def verifier_dossier(chemin):
     for x in INTERDITS:
         if chemin == x or chemin.startswith(x + "/"):
             raise Erreur(f"Dossier système refusé ({x}) : choisissez un dossier de données.")
+        # Un dossier qui en contient un interdit (/var, /opt, /home/..) l'exposerait aussi
+        if x.startswith(chemin + "/"):
+            raise Erreur(f"Ce dossier contient un dossier système ({x}) : choisissez un dossier de données plus précis.")
     if not os.path.isdir(chemin) and not TEST:
         raise Erreur(f"Dossier introuvable : {chemin}")
     return chemin

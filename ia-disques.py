@@ -165,8 +165,14 @@ def main(argv):
         print(__doc__.strip())
         return 0 if argv else 1
     if argv[0] == "etat":
-        options = dict(zip(argv[1::2], argv[2::2]))
-        cache = int(options.get("--cache", 0) or 0)
+        cache = 0
+        if "--cache" in argv:
+            i = argv.index("--cache")
+            try:
+                cache = int(argv[i + 1])
+            except (IndexError, ValueError):
+                print("--cache attend un nombre de secondes.", file=sys.stderr)
+                return 1
         e = etat(cache)
         if "--json" in argv:
             print(json.dumps(e, ensure_ascii=False))

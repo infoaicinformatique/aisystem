@@ -229,7 +229,10 @@ then systemctl restart systemd-journald || true; fi
 ecrire_si_change /etc/systemd/system/ia-performance.service <<'EOF' || true
 [Unit]
 Description=IA-Station : processeur en mode performance, reglages GPU
-After=multi-user.target nvidia-persistenced.service
+# Avant le moteur (limite de puissance appliquee avant le chargement). Pas « After=multi-user.target » :
+# vllm.service (After=ia-performance) fait partie de multi-user.target, ce serait un cycle
+After=nvidia-persistenced.service
+Before=vllm.service
 
 [Service]
 Type=oneshot

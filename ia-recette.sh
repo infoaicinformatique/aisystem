@@ -154,6 +154,11 @@ if [ -x "$BIN/ia-services" ]; then
     elif [ "$e" = pret ]; then note OK "${s#*:}" "pret"
     else note ATTENTION "${s#*:}" "$e (sudo ia-services appliquer)"; fi
   done
+  RG=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("rag"), d.get("rag_gpu"), d.get("embeddings_materiel"), d.get("reranker_materiel"))' "$SV" 2>/dev/null)
+  case "$RG" in
+    "oui oui graphique graphique") note OK "Documents sur les cartes graphiques" "embeddings et reranker sur les cartes" ;;
+    "oui oui "*) note ATTENTION "Documents sur les cartes graphiques" "services sur le processeur ($RG ; docker logs ia-embeddings)" ;;
+  esac
   if [ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("code"))' "$SV" 2>/dev/null)" = oui ]; then
     nft list table inet ia_bac_a_sable >/dev/null 2>&1 && note OK "Isolement du bac a sable" "regles nftables en place" \
       || note ECHEC "Isolement du bac a sable" "regles absentes (sudo ia-services pare-feu)"

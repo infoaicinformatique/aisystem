@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Services annexes d'IA-Station, sur le processeur (aucune memoire graphique prise au modele) :
+# (option IA_RAG_GPU=oui : embeddings et reranker sur les cartes graphiques, voir rag-gpu)
 #   documents : embeddings Qwen3-Embedding-0.6B et reranker bge-reranker-v2-m3 (recherche dans les
 #               fichiers et bases de connaissances d'Open WebUI, /v1/embeddings et /v1/rerank de l'API) ;
 #   voix      : dictee (Whisper large-v3-turbo) et lecture a voix haute (Kokoro, voix francaise),
@@ -14,6 +15,9 @@
 #   ia-services webui            regle seulement Open WebUI (compte administrateur, inscriptions...)
 #   ia-services pare-feu         regles d'isolement du bac a sable (au demarrage de la machine)
 #   ia-services etat [--json]    etat des services
+#   ia-services rag-gpu oui|non  embeddings et reranker sur les cartes graphiques (bien plus rapide pour
+#                                indexer) ou sur le processeur ; le moteur laisse 3 Go par carte, il est
+#                                redemarre et verifie, avec retour a l'etat d'avant en cas d'echec
 #   ia-services maj              met a jour les images, puis appliquer
 #
 # Tout passe par le routeur local (127.0.0.1:8100) : Open WebUI et l'API distante utilisent les memes
@@ -24,6 +28,7 @@ ETAT=${IA_ETAT_DIR:-/var/lib/ia}
 # shellcheck source=/dev/null
 [ -f "$ETC/station.conf" ] && . "$ETC/station.conf"
 IA_RAG=${IA_RAG:-oui}
+IA_RAG_GPU=${IA_RAG_GPU:-non}
 IA_VOIX=${IA_VOIX:-non}
 IA_DOCLING=${IA_DOCLING:-oui}
 IA_RECHERCHE_WEB=${IA_RECHERCHE_WEB:-oui}
@@ -32,6 +37,7 @@ IA_WEBUI=${IA_WEBUI:-oui}
 IA_WEBUI_INSCRIPTIONS=${IA_WEBUI_INSCRIPTIONS:-non}
 ADMIN_WEBUI=$ETC/webui-admin
 IMAGE_TEI=${IA_IMAGE_TEI:-ghcr.io/huggingface/text-embeddings-inference:cpu-1.9}
+VERSION_TEI_GPU=1.9
 IMAGE_VOIX=${IA_IMAGE_VOIX:-ghcr.io/speaches-ai/speaches:0.8.3-cpu}
 IMAGE_DOCLING=${IA_IMAGE_DOCLING:-ghcr.io/docling-project/docling-serve-cpu:v1.38.2}
 IMAGE_RECHERCHE=${IA_IMAGE_RECHERCHE:-ghcr.io/searxng/searxng:latest}
@@ -52,6 +58,33 @@ export no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost'
 # La moitie des coeurs au plus : le moteur d'inference garde de quoi ordonnancer les cartes
 CPUS=$(( $(nproc) / 2 )); [ "$CPUS" -lt 2 ] && CPUS=2
 ENV_HF=(); [ -f "$ETC/vllm.env" ] && ENV_HF=(--env-file "$ETC/vllm.env")
+REPLI_RAG=$ETAT/rag-gpu.repli   # present : le demarrage sur les cartes a echoue, services sur le processeur
+
+# Image TEI compilee pour l'architecture des cartes (RTX 5090 = Blackwell grand public, capacite 12.0 :
+# tag 120-) ; IA_IMAGE_TEI_GPU l'impose. Rien si aucune carte n'est reconnue.
+image_tei_gpu() {
+  [ -n "${IA_IMAGE_TEI_GPU:-}" ] && { echo "$IA_IMAGE_TEI_GPU"; return 0; }
+  local cc tag
+  cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+  case "$cc" in
+    7.5) tag=turing-$VERSION_TEI_GPU ;;
+    8.0) tag=$VERSION_TEI_GPU ;;
+    8.6|8.7) tag=86-$VERSION_TEI_GPU ;;
+    8.9) tag=89-$VERSION_TEI_GPU ;;
+    9.0) tag=hopper-$VERSION_TEI_GPU ;;
+    10.*) tag=100-$VERSION_TEI_GPU ;;
+    12.1) tag=121-$VERSION_TEI_GPU ;;
+    12.*) tag=120-$VERSION_TEI_GPU ;;
+    *) return 1 ;;
+  esac
+  echo "ghcr.io/huggingface/text-embeddings-inference:$tag"
+}
+nb_cartes() { nvidia-smi -L 2>/dev/null | grep -c '^GPU' || true; }
+# Ou tourne un service TEI : cartes (graphique) ou processeur
+materiel() {
+  local d; d=$(docker inspect -f '{{.HostConfig.DeviceRequests}}' "$1" 2>/dev/null || true)
+  case "$d" in ''|'[]'|'<no value>') echo processeur ;; *) echo graphique ;; esac
+}
 
 etat_conteneur() { local e; e=$(docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null | head -1); echo "${e:-absent}"; }
 sain() { # sain <port> [chemin] : le service repond (Jupyter refuse sans jeton : 403 suffit)
@@ -279,22 +312,59 @@ EOF
   fi
 }
 
+# Embeddings (et reranker) : memes modeles, memes noms servis et memes ports sur le processeur ou sur
+# les cartes ; un index construit avec l'un reste valable avec l'autre (vecteurs calcules en float16
+# sur les cartes, en float32 sur le processeur : ecarts negligeables pour la recherche).
+#   lancer_tei <nom> <port> <modele> <lots processeur> <carte | vide pour le processeur>
+lancer_tei() {
+  local nom=$1 port=$2 modele=$3 lots=$4 carte=$5 image
+  if [ -n "$carte" ] && image=$(image_tei_gpu); then
+    # Lots plus grands sur la carte : le debit d'indexation compte, la memoire est reservee par le moteur
+    lancer "$nom" "$port" "$image" 80 --gpus "device=$carte" "${ENV_HF[@]}" -v "$HUB:/data" -e HUGGINGFACE_HUB_CACHE=/data -- \
+      --model-id "$modele" --max-batch-tokens 16384 --auto-truncate --served-model-name "$modele"
+    if attendre "$nom" "$port" 1200 && [ "$(materiel "$nom")" = graphique ]; then
+      echo "  $nom : carte graphique $carte ($image)"
+      return 0
+    fi
+    echo "  $nom : demarrage impossible sur la carte $carte, retour au processeur." >&2
+    mkdir -p "$ETAT"; date '+%F %T' > "$REPLI_RAG"
+    docker rm -f "$nom" >/dev/null 2>&1 || true
+  elif [ -n "$carte" ]; then
+    echo "  $nom : aucune carte NVIDIA reconnue (nvidia-smi), processeur." >&2
+    mkdir -p "$ETAT"; date '+%F %T' > "$REPLI_RAG"
+  fi
+  # Lots limites : le prechauffage reserve de la memoire en proportion (la RAM reste pour le cache KV)
+  lancer "$nom" "$port" "$IMAGE_TEI" 80 "${ENV_HF[@]}" -v "$HUB:/data" -e HUGGINGFACE_HUB_CACHE=/data -- \
+    --model-id "$modele" --max-batch-tokens "$lots" --auto-truncate --served-model-name "$modele"
+  attendre "$nom" "$port" 1200
+}
+
+services_documents() {
+  local ok=0 c1="" c2=""
+  if [ "$IA_RAG_GPU" = oui ]; then
+    # Une carte chacun (la memoire laissee par le moteur est la meme sur chaque carte)
+    c1=0; c2=0; [ "$(nb_cartes)" -ge 2 ] && c2=1
+    rm -f "$REPLI_RAG"
+    echo "Documents : embeddings et reranker sur les cartes graphiques"
+  else
+    rm -f "$REPLI_RAG"
+    echo "Documents : embeddings et reranker sur le processeur (premier demarrage : telechargement d'environ 3,5 Go)"
+  fi
+  mkdir -p "$HUB"
+  lancer_tei ia-embeddings 8002 "$EMBEDDINGS" 4096 "$c1" || ok=1
+  # Demarre apres le premier : deux prechauffages simultanes peuvent manquer de memoire
+  lancer_tei ia-reranker 8003 "$RERANKER" 8192 "$c2" || ok=1
+  return "$ok"
+}
+
 appliquer() {
   local ok=0
   securiser_webui
   if [ "$IA_RAG" = oui ]; then
-    echo "Documents : embeddings et reranker (premier demarrage : telechargement d'environ 3,5 Go)"
-    mkdir -p "$HUB"
-    # Lots limites : le prechauffage reserve de la memoire en proportion (la RAM reste pour le cache KV)
-    lancer ia-embeddings 8002 "$IMAGE_TEI" 80 "${ENV_HF[@]}" -v "$HUB:/data" -e HUGGINGFACE_HUB_CACHE=/data -- \
-      --model-id "$EMBEDDINGS" --max-batch-tokens 4096 --auto-truncate --served-model-name "$EMBEDDINGS"
-    attendre ia-embeddings 8002 1200 || ok=1
-    # Demarre apres le premier : deux prechauffages simultanes peuvent manquer de memoire
-    lancer ia-reranker 8003 "$IMAGE_TEI" 80 "${ENV_HF[@]}" -v "$HUB:/data" -e HUGGINGFACE_HUB_CACHE=/data -- \
-      --model-id "$RERANKER" --max-batch-tokens 8192 --auto-truncate --served-model-name "$RERANKER"
-    attendre ia-reranker 8003 1200 || ok=1
+    services_documents || ok=1
   else
     arreter ia-embeddings ia-reranker
+    rm -f "$REPLI_RAG"
     echo "Documents : services arretes (Open WebUI revient a son modele interne)."
   fi
   if [ "$IA_VOIX" = oui ]; then
@@ -354,18 +424,78 @@ appliquer() {
   return "$ok"
 }
 
+# Bascule des embeddings et du reranker entre processeur et cartes graphiques, sans risque pour le modele :
+# vers les cartes, le moteur redemarre d'abord avec 3 Go de moins par carte et doit repondre (sinon
+# retour a l'etat d'avant) ; vers le processeur, les services quittent les cartes avant que le moteur
+# ne reprenne sa memoire. Les adresses, ports et modeles servis ne changent pas.
+rag_gpu() {
+  local voulu=${1:-} avant=$IA_RAG_GPU moteur=0
+  case "$voulu" in oui|non) ;; *) echo "usage : ia-services rag-gpu oui|non" >&2; return 1 ;; esac
+  # shellcheck source=ia-commun.sh
+  . "${IA_LIB:-/usr/local/lib/ia}/ia-commun.sh"
+  if [ "${IA_VERROU_TENU:-}" != 1 ] && ! verrou_moteur; then
+    echo "Une autre operation sur le moteur est en cours (entrainement, reglage, mise a jour) : reessayez apres." >&2
+    return 1
+  fi
+  if [ "$voulu" = oui ] && ! image_tei_gpu >/dev/null; then
+    echo "Aucune carte NVIDIA reconnue (nvidia-smi) : embeddings et reranker restent sur le processeur." >&2
+    return 1
+  fi
+  fixer IA_RAG_GPU "$voulu" "$ETC/station.conf"
+  IA_RAG_GPU=$voulu
+  if [ "$IA_RAG" != oui ]; then
+    echo "Reglage enregistre (cartes graphiques : $voulu) ; il servira quand la recherche dans les documents sera activee."
+    return 0
+  fi
+  systemctl is-active --quiet vllm 2>/dev/null && moteur=1
+  if [ "$voulu" = oui ]; then
+    if [ "$moteur" = 1 ] && [ "$avant" != oui ]; then
+      journal "Le moteur laisse 3 Go par carte aux documents : redemarrage et verification (quelques minutes)..."
+      if ! redemarrer_et_verifier; then
+        journal "ECHEC : le moteur ne fonctionne pas avec moins de memoire. Retour a l'etat d'avant..."
+        fixer IA_RAG_GPU "$avant" "$ETC/station.conf"; IA_RAG_GPU=$avant
+        redemarrer_et_verifier && journal "Etat d'avant retabli, le moteur fonctionne." \
+          || journal "Le moteur ne repond pas non plus : journalctl -u vllm"
+        return 1
+      fi
+    fi
+    services_documents || true
+    if [ -f "$REPLI_RAG" ]; then
+      # Rien ne tourne sur les cartes : le moteur reprend sa memoire
+      journal "Les services n'ont pas demarre sur les cartes : retour au processeur (docker logs ia-embeddings)."
+      fixer IA_RAG_GPU non "$ETC/station.conf"; IA_RAG_GPU=non
+      services_documents || true
+      if [ "$moteur" = 1 ] && [ "$avant" != oui ]; then
+        redemarrer_et_verifier || journal "Le moteur ne repond pas : journalctl -u vllm"
+      fi
+      return 1
+    fi
+    journal "OK : embeddings et reranker sur les cartes graphiques, moteur verifie."
+  else
+    services_documents || true
+    if [ "$moteur" = 1 ] && [ "$avant" = oui ]; then
+      journal "Le moteur reprend sa memoire : redemarrage et verification (quelques minutes)..."
+      redemarrer_et_verifier || { journal "Le moteur ne repond pas : journalctl -u vllm"; return 1; }
+    fi
+    journal "OK : embeddings et reranker sur le processeur."
+  fi
+}
+
 etat() {
-  local e r v d w c
+  local e r v d w c me mr
   e=$(etat_conteneur ia-embeddings); r=$(etat_conteneur ia-reranker); v=$(etat_conteneur ia-voix)
   d=$(etat_conteneur ia-docling); w=$(etat_conteneur ia-recherche); c=$(etat_conteneur ia-code)
   sain 8002 && e=pret; sain 8003 && r=pret; sain 8004 && v=pret
   sain 5001 && d=pret; sain 8888 /healthz && w=pret; sain 8890 /api/status && c=pret
+  me=$(materiel ia-embeddings); mr=$(materiel ia-reranker)
   if [ "${1:-}" = --json ]; then
-    printf '{"rag": "%s", "voix": "%s", "docling": "%s", "recherche_web": "%s", "code": "%s", "embeddings": "%s", "reranker": "%s", "voix_service": "%s", "docling_service": "%s", "recherche_service": "%s", "code_service": "%s", "modeles": {"embeddings": "%s", "reranker": "%s", "dictee": "%s", "lecture": "%s"}}\n' \
-      "$IA_RAG" "$IA_VOIX" "$IA_DOCLING" "$IA_RECHERCHE_WEB" "$IA_CODE" "$e" "$r" "$v" "$d" "$w" "$c" "$EMBEDDINGS" "$RERANKER" "$STT" "$TTS"
+    printf '{"rag": "%s", "rag_gpu": "%s", "rag_repli": %s, "voix": "%s", "docling": "%s", "recherche_web": "%s", "code": "%s", "embeddings": "%s", "reranker": "%s", "embeddings_materiel": "%s", "reranker_materiel": "%s", "voix_service": "%s", "docling_service": "%s", "recherche_service": "%s", "code_service": "%s", "modeles": {"embeddings": "%s", "reranker": "%s", "dictee": "%s", "lecture": "%s"}}\n' \
+      "$IA_RAG" "$IA_RAG_GPU" "$([ -f "$REPLI_RAG" ] && echo true || echo false)" "$IA_VOIX" "$IA_DOCLING" "$IA_RECHERCHE_WEB" "$IA_CODE" \
+      "$e" "$r" "$me" "$mr" "$v" "$d" "$w" "$c" "$EMBEDDINGS" "$RERANKER" "$STT" "$TTS"
   else
-    printf 'Documents (%s) : embeddings %s, reranker %s\nLecture Docling (%s) : %s\nRecherche web (%s) : %s\nCode (%s) : %s\nVoix (%s) : %s\n' \
-      "$IA_RAG" "$e" "$r" "$IA_DOCLING" "$d" "$IA_RECHERCHE_WEB" "$w" "$IA_CODE" "$c" "$IA_VOIX" "$v"
+    printf 'Documents (%s, cartes graphiques : %s) : embeddings %s (%s), reranker %s (%s)\nLecture Docling (%s) : %s\nRecherche web (%s) : %s\nCode (%s) : %s\nVoix (%s) : %s\n' \
+      "$IA_RAG" "$IA_RAG_GPU" "$e" "$me" "$r" "$mr" "$IA_DOCLING" "$d" "$IA_RECHERCHE_WEB" "$w" "$IA_CODE" "$c" "$IA_VOIX" "$v"
+    [ -f "$REPLI_RAG" ] && echo "  Attention : demarrage sur les cartes impossible ($(cat "$REPLI_RAG")), services sur le processeur."
   fi
 }
 
@@ -374,11 +504,17 @@ case "${1:-}" in
   webui) regler_webui ;;
   admin-webui) securiser_webui ;;
   etat) etat "${2:-}" ;;
+  rag-gpu) # --appliquer : puis les autres services (console : tout le formulaire en une tache)
+    code=0; rag_gpu "${2:-}" || code=$?
+    if [ "${3:-}" = --appliquer ]; then appliquer || code=1; fi
+    exit "$code" ;;
   pare-feu) [ "$IA_CODE" = oui ] && pare_feu_bac || true ;;
   maj)
+    ig=$(image_tei_gpu 2>/dev/null) || ig=""
+    [ "$IA_RAG_GPU" = oui ] && [ -n "$ig" ] && { docker pull -q "$ig" >/dev/null || echo "  mise a jour impossible : $ig"; }
     for i in "$IMAGE_TEI:$IA_RAG" "$IMAGE_VOIX:$IA_VOIX" "$IMAGE_DOCLING:$IA_DOCLING" "$IMAGE_RECHERCHE:$IA_RECHERCHE_WEB" "$IMAGE_CODE:$IA_CODE"; do
       [ "${i##*:}" = oui ] && { docker pull -q "${i%:*}" >/dev/null || echo "  mise a jour impossible : ${i%:*}"; }
     done
     appliquer ;;
-  *) sed -n '2,23p' "$0"; exit 1 ;;
+  *) sed -n '2,27p' "$0"; exit 1 ;;
 esac

@@ -9,7 +9,7 @@
 #   ia-maj-systeme --sdk        SDK Python d'Anthropic (commande « ia »)
 #   ia-maj-systeme --stats      statistiques : Grafana, Prometheus (historique conserve)
 #   ia-maj-systeme --sglang     derniere version stable de SGLang (testee s'il est en service)
-#   ia-maj-systeme --services   services annexes : documents (embeddings, reranker) et voix
+#   ia-maj-systeme --services   services annexes : documents (embeddings, reranker), voix, images
 #   ia-maj-systeme --materiel   firmwares Linux, microcode AMD, micrologiciels des peripheriques (fwupd)
 #   ia-maj-systeme --outils [VERSION]  outils et console d'IA-Station (derniere version publiee),
 #                               sans reinstaller : ni le modele, ni vLLM, ni le pilote ne sont touches
@@ -121,6 +121,11 @@ maj_materiel() {
 maj_services() {
   etape "Services annexes (documents, voix)"
   "$BIN/ia-services" maj || echo "Services annexes : voir les messages ci-dessus."
+  # Images : ComfyUI a la version fixee par les outils d'IA-Station (reconstruit si elle a change)
+  if grep -q '^IA_IMAGES="oui"' /etc/ia/station.conf 2>/dev/null && [ -x "$BIN/ia-images" ]; then
+    etape "Images (ComfyUI)"
+    "$BIN/ia-images" appliquer || echo "Images : voir les messages ci-dessus."
+  fi
 }
 
 maj_sglang() {

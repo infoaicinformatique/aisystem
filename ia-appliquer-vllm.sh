@@ -12,11 +12,17 @@ PROPOSEE=${1:?fichier de configuration manquant}
 [ -f "$PROPOSEE" ] || { echo "Fichier introuvable : $PROPOSEE" >&2; exit 1; }
 
 cp "$CONF" "$CONF.precedente"
+modele_de() { sed -n 's/^VLLM_MODELE="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$1" | tail -1; }
+AVANT=$(modele_de "$CONF")
 cat "$PROPOSEE" > "$CONF"
 rm -f "$PROPOSEE"
 journal "Nouvelle configuration vLLM appliquee, redemarrage et verification (quelques minutes)..."
 if redemarrer_et_verifier; then
   journal "OK : vLLM fonctionne avec la nouvelle configuration."
+  APRES=$(modele_de "$CONF")
+  if [ "$APRES" != "$AVANT" ]; then
+    webhook modele.change "Nouveau modèle en service" "$APRES remplace $AVANT (même adresse et même nom « local » pour l'API)." info
+  fi
   exit 0
 fi
 journal "ECHEC : vLLM ne fonctionne pas avec cette configuration. Retour a la precedente..."

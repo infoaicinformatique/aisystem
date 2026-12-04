@@ -31,6 +31,7 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Sécurité de la console | Double authentification (code à 6 chiffres) et journal des actions d'administration. |
 | Qualité et consommation | Évaluation automatique des réponses en français ; réglage de la limite de puissance des cartes. |
 | Deux modèles (option) | Un modèle par carte, par exemple discussion et code, servis en même temps. |
+| Adaptation à vos données (LoRA) | Entraîne le modèle sur vos exemples (questions et bonnes réponses, ou vos textes) ; le résultat est servi à côté, sous son propre nom. |
 | Diagnostic et réglage automatique | Un rapport complet à envoyer en cas de problème ; un réglage qui essaie les options et garde la plus rapide. |
 
 ## Installation
@@ -701,6 +702,47 @@ sudo ia-regler --critere un_flux
 ```bash
 ia-regler --etat
 ```
+
+## Adapter le modèle à vos données (LoRA)
+
+Pour que le modèle réponde **à votre façon** : ton, vocabulaire du métier, formats de réponse (fiches, courriers,
+JSON), consignes maison. Quelques centaines d'exemples suffisent ; le résultat est un petit « adaptateur »
+(quelques centaines de Mo) servi par vLLM **à côté** du modèle, sous son propre nom : pas de second modèle en
+mémoire, et « local » reste disponible tel quel. Pour des **connaissances** qui changent (tarifs, procédures,
+documents), les documents d'Open WebUI (recherche dans vos fichiers) restent la bonne méthode.
+
+Dans la console, onglet **Modèle & inférence**, carte « Adapter le modèle à vos données » :
+
+1. **Exemples** : envoyez un fichier ou indiquez un chemin sur la machine.
+   - `.jsonl` / `.json` : `{"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}`
+     (un message `system` est accepté), ou plus simplement `{"question": "...", "reponse": "..."}` ;
+   - `.csv` : colonnes `question` et `reponse` (séparateur virgule, point-virgule ou tabulation) ;
+   - `.txt`, `.md`, `.docx`, `.pdf` ou un dossier de ces fichiers : vos textes, découpés en morceaux (style,
+     vocabulaire).
+2. **Entraînement** : nom de l'adaptateur, jeu de données, époques (2 ou 3), rang (16 recommandé). Le **moteur
+   d'inférence est arrêté** pendant l'entraînement (les deux cartes servent à l'entraînement) puis relancé à la fin,
+   réussie ou non ; Open WebUI et l'API sont indisponibles pendant ce temps (webhook `maintenance.prevue`, puis
+   `lora.termine` ou `lora.echec`). Avancement, perte et temps restant s'affichent dans la carte.
+3. **Servir** l'adaptateur : le moteur redémarre avec l'adaptateur (configuration précédente remise s'il ne démarre
+   pas). Il apparaît dans Open WebUI sous son nom et l'API l'accepte : `"model": "support"`.
+
+L'entraînement se fait sur la **version d'origine** (BF16) du modèle en service, retrouvée sur Hugging Face
+(`Qwen/Qwen3-32B` pour `Qwen/Qwen3-32B-FP8`) et téléchargée la première fois ; au-delà de 16 milliards de paramètres,
+elle est chargée en 4 bits (QLoRA) pour tenir sur les deux cartes. Seules les couches de l'attention et des MLP sont
+adaptées : c'est ce que vLLM sait appliquer, y compris sur le modèle servi en FP8 ou en 4 bits. Un adaptateur est lié à
+son modèle : après un changement de modèle, entraînez-en un nouveau. Durée indicative : de quelques minutes
+(quelques centaines d'exemples, modèle de 8 milliards) à quelques heures (milliers d'exemples, 32 milliards).
+
+```bash
+sudo ia-lora donnees support /srv/ia/documents/faq.csv     # importe et vérifie les exemples
+sudo ia-lora base                                          # modèle d'origine qui sera entraîné
+sudo ia-lora entrainer support --donnees support --detache # entraînement en arrière-plan
+sudo ia-lora etat                                          # avancement, adaptateurs
+sudo ia-lora activer support                               # servi sous le nom « support »
+```
+
+Fichiers : `/opt/ia/lora/donnees` (jeux d'exemples), `/opt/ia/lora/adaptateurs` (adaptateurs, inclus dans
+`ia-diagnostic`), journal `/var/log/ia/lora.log`.
 
 ## Documents (recherche dans vos fichiers)
 

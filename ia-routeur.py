@@ -130,7 +130,9 @@ def services():
     second = FICHIERS.lire(f"{ETC}/vllm2.conf", conf_shell) if s.get("IA_DEUX_MODELES") == "oui" else {}
     return {"rag": s.get("IA_RAG", "oui") == "oui", "voix": s.get("IA_VOIX", "non") == "oui",
             "second": second.get("VLLM_NOM_SERVI") or ("second" if second else None),
-            "second_depot": second.get("VLLM_MODELE", "")}
+            "second_depot": second.get("VLLM_MODELE", ""),
+            # adaptateurs LoRA servis par le moteur principal, chacun sous son nom
+            "loras": set(filter(None, FICHIERS.lire(f"{ETC}/vllm.conf", conf_shell).get("VLLM_LORA", "").split(",")))}
 
 
 def court(depot):
@@ -334,6 +336,8 @@ class Routeur(BaseHTTPRequestHandler):
         cible, servi = "principal", "local"
         if sv["second"] and modele and modele in (sv["second"], sv["second_depot"], court(sv["second_depot"])):
             cible, servi = "second", sv["second"]
+        elif modele in sv["loras"]:
+            servi = modele
         if "model" in d or chemin in COMPTEES:
             d["model"] = servi
         flux = bool(d.get("stream"))

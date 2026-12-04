@@ -31,6 +31,7 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Sécurité de la console | Double authentification (code à 6 chiffres) et journal des actions d'administration. |
 | Qualité et consommation | Évaluation automatique des réponses en français ; réglage de la limite de puissance des cartes. |
 | Deux modèles (option) | Un modèle par carte, par exemple discussion et code, servis en même temps. |
+| Santé des disques | Lecture SMART toutes les 30 minutes : usure des SSD, réserve, erreurs, température ; alerte dès qu'un disque se dégrade. |
 | Diagnostic et réglage automatique | Un rapport complet à envoyer en cas de problème ; un réglage qui essaie les options et garde la plus rapide. |
 
 ## Installation
@@ -220,6 +221,25 @@ sudo ia-materiel maj tout
 sudo ia-materiel maj nvidia firmwares
 ```
 
+### Santé des disques
+
+Les alertes lisent l'état SMART de chaque disque toutes les 30 minutes. La console l'affiche dans l'onglet « Tableau de bord », carte « Disques ».
+
+| Gravité | Cas |
+|---|---|
+| Critique | SMART en échec, avertissement critique du SSD, réserve de cellules épuisée, erreurs de lecture ou secteurs réalloués **en hausse** |
+| Alerte | Usure du SSD à 90 % ou plus, température au-dessus du seuil |
+| Info | Usure à 80 % ou plus, anciennes erreurs stables (une hausse sera signalée) |
+
+Une hausse d'erreurs annonce souvent une panne proche : sauvegardez sans attendre et prévoyez le remplacement du disque.
+
+```bash
+sudo ia-disques etat
+```
+```bash
+sudo ia-disques test court
+```
+
 ## Console web d'administration
 
 Ouvrez `https://<adresse de la machine>:8443`.
@@ -231,7 +251,7 @@ sudo ia-console --definir-mot-de-passe
 
 | Onglet | Contenu |
 |---|---|
-| Tableau de bord | Les 2 cartes (mémoire, utilisation, température, consommation), état de vLLM (version, modèle, requêtes, cache KV), système, mises à jour. |
+| Tableau de bord | Les 2 cartes (mémoire, utilisation, température, consommation), état de vLLM (version, modèle, requêtes, cache KV), système, mises à jour, santé des disques. |
 | Modèle & inférence | Profils prêts à l'emploi ou n'importe quel modèle Hugging Face, contexte, cache KV FP8, mémoire réservée, requêtes simultanées, taille des lots, décodage spéculatif. |
 | Optimisation | Limite de consommation des cartes, options du noyau, swap, arrêt des services inutiles. |
 | Mises à jour | Système Ubuntu, pilote NVIDIA, vLLM, Open WebUI, SDK : une par une ou toutes d'un coup. Réglage de la mise à jour automatique de vLLM. |

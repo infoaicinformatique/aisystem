@@ -126,6 +126,7 @@ cmd "Dernieres installations" sh -c 'grep -E "^(Start-Date|Commandline|Upgrade|I
 cmd "Redemarrage necessaire" sh -c 'cat /var/run/reboot-required 2>/dev/null || echo non'
 cmd "Points de retour" "$BIN/ia-instantane" liste
 cmd "Materiel et pilotes" "$BIN/ia-materiel" etat
+cmd "Sante des disques (SMART)" "$BIN/ia-disques" etat
 cmd "Prise en main a distance (Claude)" "$BIN/ia-claude-distance" etat
 cmd "Reseau (adresse, mode, nom .local)" "$BIN/ia-reseau" etat
 cmd "Services actifs (ia-audit)" "$BIN/ia-audit"

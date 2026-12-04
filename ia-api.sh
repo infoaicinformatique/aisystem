@@ -87,56 +87,9 @@ limites_nginx() { # une table et une zone de limitation par niveau ; une variabl
   done
 }
 
-# Outils MCP (ia-mcp) ouverts a distance : https://<machine>/mcp avec une cle d'API ; nginx presente au
-# service local son propre jeton (le fichier de configuration est alors lisible par root seulement)
-location_mcp() {
-  local jeton
-  [ -s "$ETC/mcp.jeton" ] || return 0
-  python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get("actif", True) and c.get("distant") else 1)' \
-    "$ETC/mcp.json" 2>/dev/null || return 0
-  jeton=$(tr -dc 'A-Za-z0-9_-' < "$ETC/mcp.jeton")
-  cat <<FIN
-    location = /mcp {
-        if (\$ia_cle_nom = "") {
-            return 401 '{"error":{"message":"Cle API absente ou invalide (en-tete Authorization: Bearer <cle>)","type":"invalid_request_error","code":"invalid_api_key"}}';
-        }
-        proxy_pass http://127.0.0.1:8300/mcp;
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-        proxy_set_header Authorization "Bearer $jeton";
-        proxy_set_header X-Forwarded-For \$remote_addr;
-        proxy_buffering off;
-        proxy_read_timeout 600s;
-    }
-FIN
-}
-
-appliquer() {
-  ecrire_carte
-  if [ "$IA_API" != oui ]; then
-    rm -f "$SITE"; recharger_nginx; parefeu; echo "API distante desactivee."; return
-  fi
-  local http=""
-  [ "$IA_API_HTTP" = oui ] && http="    listen 8080;"
-  umask 022
-  cat > "$SITE" <<EOF
-# IA-Station : passerelle API (genere par ia-api, ne pas modifier a la main)
-# Les cles (« Bearer sk-ia-... », 53 caracteres) depassent la taille par defaut de la table
-map_hash_bucket_size 128;
-map \$http_authorization \$ia_cle_nom {
-    default "";
-    include $CARTE;
-}
-log_format ia_api '\$time_iso8601 \$remote_addr cle=\$ia_cle_nom "\$request" \$status \$body_bytes_sent \$request_time';
-$(limites_nginx)
-limit_req_status 429;
-
-server {
-    listen $IA_API_PORT ssl http2;
-$http
-    server_name _;
-    ssl_certificate     $ETC/console.crt;
-    ssl_certificate_key $ETC/console.key;
+# Corps commun aux blocs server (certificat auto-signe, et certificat reconnu s'il y en a un)
+corps_serveur() {
+  cat <<EOF
     ssl_protocols TLSv1.2 TLSv1.3;
     access_log /var/log/nginx/ia-api.log ia_api;
     client_max_body_size 64m;
@@ -170,7 +123,49 @@ $(for n in $NIVEAUX; do printf '        limit_req zone=ia_%s burst=%s nodelay;\n
 
 $(location_mcp)
     location / { return 404 '{"error":{"message":"Seules les routes /v1/ sont disponibles"}}'; }
+EOF
 }
+
+# Certificat reconnu (ia-certificat : Tailscale ou Let's Encrypt) : servi pour son nom (SNI)
+bloc_public() {
+  local domaine
+  domaine=$(sed -n 's/^IA_CERT_DOMAINE="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ETC/certificat.conf" 2>/dev/null | tail -1)
+  [ -n "$domaine" ] && [ -s "$ETC/public.crt" ] && [ -s "$ETC/public.key" ] || return 0
+  printf 'server {\n    listen %s ssl http2;\n    server_name %s;\n    ssl_certificate     %s/public.crt;\n    ssl_certificate_key %s/public.key;\n' \
+    "$IA_API_PORT" "$domaine" "$ETC" "$ETC"
+  corps_serveur
+  printf '}\n'
+}
+
+appliquer() {
+  ecrire_carte
+  if [ "$IA_API" != oui ]; then
+    rm -f "$SITE"; recharger_nginx; parefeu; echo "API distante desactivee."; return
+  fi
+  local http=""
+  [ "$IA_API_HTTP" = oui ] && http="    listen 8080;"
+  umask 022
+  cat > "$SITE" <<EOF
+# IA-Station : passerelle API (genere par ia-api, ne pas modifier a la main)
+# Les cles (« Bearer sk-ia-... », 53 caracteres) depassent la taille par defaut de la table
+map_hash_bucket_size 128;
+map \$http_authorization \$ia_cle_nom {
+    default "";
+    include $CARTE;
+}
+log_format ia_api '\$time_iso8601 \$remote_addr cle=\$ia_cle_nom "\$request" \$status \$body_bytes_sent \$request_time';
+$(limites_nginx)
+limit_req_status 429;
+
+server {
+    listen $IA_API_PORT ssl http2 default_server;
+$http
+    server_name _;
+    ssl_certificate     $ETC/console.crt;
+    ssl_certificate_key $ETC/console.key;
+$(corps_serveur)
+}
+$(bloc_public)
 EOF
   if grep -q 'location = /mcp' "$SITE"; then chmod 600 "$SITE"; else chmod 644 "$SITE"; fi
   recharger_nginx

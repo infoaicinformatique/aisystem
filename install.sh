@@ -212,7 +212,7 @@ etape "Outils d'IA-Station et console web (suivi de l'installation : https://<ma
 CONSOLE_CHANGEE=0
 cmp -s /opt/ia-station/ia-console.py /usr/local/bin/ia-console 2>/dev/null || CONSOLE_CHANGEE=1
 run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer ia-diagnostic ia-services ia-deux-modeles ia-vpn ia-materiel ia-claude-distance; do
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer ia-diagnostic ia-services ia-deux-modeles ia-vpn ia-materiel ia-claude-distance ia-certificat; do
   run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
 done
 run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
@@ -297,9 +297,32 @@ RandomizedDelaySec=5min
 [Install]
 WantedBy=timers.target
 EOF
+# Renouvellement du certificat reconnu (Tailscale ; Let's Encrypt a son propre minuteur, certbot.timer)
+ecrire /etc/systemd/system/ia-certificat.service <<'EOF'
+[Unit]
+Description=IA-Station : renouvellement du certificat HTTPS reconnu
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-certificat renouveler
+EOF
+ecrire /etc/systemd/system/ia-certificat.timer <<'EOF'
+[Unit]
+Description=IA-Station : renouvellement du certificat HTTPS reconnu (chaque jour)
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
 run systemctl daemon-reload
 run systemctl enable ia-console
 run systemctl enable --now ia-rapport.timer
+run systemctl enable --now ia-certificat.timer
 # Redemarree seulement si elle a change (sinon les personnes connectees seraient deconnectees)
 if [ "${IA_CONSOLE_RELANCE:-oui}" = oui ] && { [ "$CONSOLE_CHANGEE" = 1 ] || ! systemctl is-active -q ia-console; }; then
   run systemctl restart ia-console

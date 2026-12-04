@@ -143,6 +143,16 @@ for s in "${MASQUES[@]}"; do
   fi
 done
 [ "$IA_ALLEGER" = oui ] && echo "   ${#INUTILES[@]} services, timers et sockets arretes ; ${#MASQUES[@]} services masques"
+# PackageKit masque : son crochet apt (appele apres chaque « apt-get update ») afficherait
+# « packagekit.service is masked ». Il est mis de cote par dpkg-divert, qui tient aux mises a jour du paquet.
+CROCHET_PK=/etc/apt/apt.conf.d/20packagekit
+if [ "$IA_ALLEGER" = oui ]; then
+  if [ -e "$CROCHET_PK" ] && ! dpkg-divert --list "$CROCHET_PK" 2>/dev/null | grep -q .; then
+    dpkg-divert --quiet --local --rename --divert "$CROCHET_PK.ia-desactive" --add "$CROCHET_PK" || true
+  fi
+elif dpkg-divert --list "$CROCHET_PK" 2>/dev/null | grep -q .; then
+  dpkg-divert --quiet --local --rename --remove "$CROCHET_PK" || true
+fi
 # cloud-init n'est utile qu'au premier demarrage (installation par cle USB)
 if [ "$IA_ALLEGER" = oui ] && [ -f /var/lib/cloud/instance/boot-finished ]; then
   touch /etc/cloud/cloud-init.disabled 2>/dev/null || true

@@ -145,10 +145,14 @@ done
 [ "$IA_ALLEGER" = oui ] && echo "   ${#INUTILES[@]} services, timers et sockets arretes ; ${#MASQUES[@]} services masques"
 # PackageKit masque : son crochet apt (appele apres chaque « apt-get update ») afficherait
 # « packagekit.service is masked ». Il est mis de cote par dpkg-divert, qui tient aux mises a jour du paquet.
+# Extension « .disabled » : apt l'ignore sans le signaler (« .ia-desactive » donnait une note a chaque update).
 CROCHET_PK=/etc/apt/apt.conf.d/20packagekit
 if [ "$IA_ALLEGER" = oui ]; then
+  if dpkg-divert --list "$CROCHET_PK" 2>/dev/null | grep -q '\.ia-desactive'; then
+    dpkg-divert --quiet --local --rename --remove "$CROCHET_PK" || true   # ancien nom : refait ci-dessous
+  fi
   if [ -e "$CROCHET_PK" ] && ! dpkg-divert --list "$CROCHET_PK" 2>/dev/null | grep -q .; then
-    dpkg-divert --quiet --local --rename --divert "$CROCHET_PK.ia-desactive" --add "$CROCHET_PK" || true
+    dpkg-divert --quiet --local --rename --divert "$CROCHET_PK.disabled" --add "$CROCHET_PK" || true
   fi
 elif dpkg-divert --list "$CROCHET_PK" 2>/dev/null | grep -q .; then
   dpkg-divert --quiet --local --rename --remove "$CROCHET_PK" || true

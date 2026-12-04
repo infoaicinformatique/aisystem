@@ -51,10 +51,16 @@ point_de_retour() {
 }
 
 maj_systeme() {
-  point_de_retour
   etape "Paquets Ubuntu"
-  local avant; avant=$(paquets_nvidia)
   apt-get update -q
+  local avant nombre; avant=$(paquets_nvidia)
+  nombre=$(apt-get -s -o Dpkg::Options::=--force-confold full-upgrade 2>/dev/null | grep -c '^Inst ' || true)
+  if [ "${nombre:-0}" = 0 ]; then
+    echo "Aucun paquet a mettre a jour."
+    return 0
+  fi
+  echo "$nombre paquet(s) a mettre a jour."
+  point_de_retour
   apt-get -y -q -o Dpkg::Options::=--force-confold full-upgrade
   apt-get -y -q autoremove --purge
   if [ "$avant" != "$(paquets_nvidia)" ]; then
@@ -109,7 +115,7 @@ maj_webui() {
 
 maj_materiel() {
   etape "Firmwares et micrologiciels du materiel"
-  POINT_FAIT=1 "$BIN/ia-materiel" maj firmwares microcode peripheriques || echo "Firmwares : voir les messages ci-dessus."
+  POINT_FAIT=${POINT_FAIT:-0} "$BIN/ia-materiel" maj firmwares microcode peripheriques || echo "Firmwares : voir les messages ci-dessus."
 }
 
 maj_services() {

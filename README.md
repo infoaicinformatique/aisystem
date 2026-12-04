@@ -224,7 +224,7 @@ sudo ia-materiel maj nvidia firmwares
 
 Ouvrez `https://<adresse de la machine>:8443`.
 
-Le certificat est auto-signé : le navigateur affiche un avertissement la première fois. Pour changer le mot de passe :
+Le certificat est auto-signé : le navigateur affiche un avertissement la première fois. Pour changer le mot de passe : onglet « Sécurité & alertes », carte « Mot de passe de la console » (mot de passe actuel demandé ; les autres sessions ouvertes sont fermées). Sur la machine, ou en cas d'oubli :
 ```bash
 sudo ia-console --definir-mot-de-passe
 ```

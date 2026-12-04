@@ -46,7 +46,23 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
          ia-webhooks.py ia-reseau.py)
-etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+# Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
+ETAPE_NUM=0 ETAPE_NOM=""
+ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
+[ "${ETAPES_TOTAL:-0}" -gt 0 ] 2>/dev/null || ETAPES_TOTAL=20
+avancement() { # avancement <statut> : en_cours | redemarrage | termine | echec
+  [ "$DRY" = 1 ] && return 0
+  mkdir -p /var/lib/ia
+  local nom=${ETAPE_NOM//\\/\\\\}; nom=${nom//\"/\\\"}
+  printf '{"statut": "%s", "etape": "%s", "numero": %d, "total": %d, "maj": %d}\n' \
+    "$1" "$nom" "$ETAPE_NUM" "$ETAPES_TOTAL" "$(date +%s)" > /var/lib/ia/installation.json.tmp \
+    && mv /var/lib/ia/installation.json.tmp /var/lib/ia/installation.json
+}
+etape() {
+  printf '\n\033[1;36m==> %s\033[0m\n' "$*"
+  ETAPE_NUM=$((ETAPE_NUM + 1)); [ "$ETAPE_NUM" -le "$ETAPES_TOTAL" ] || ETAPES_TOTAL=$ETAPE_NUM
+  ETAPE_NOM=$*; avancement en_cours || true
+}
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
 ecrire() { # ecrire <fichier> [mode] : contenu sur l'entree standard
@@ -77,6 +93,7 @@ banniere() { # message affiche sur l'ecran de connexion de la machine (\4 = son 
 }
 banniere "installation en cours (suivi : sudo tail -f /var/log/ia-station.log)"
 echec_installation() {
+  avancement echec || true
   banniere "ECHEC de l installation (voir /var/log/ia-station.log). Nouvel essai au prochain demarrage, ou : sudo /opt/ia-station/install.sh"
   [ -x /usr/local/bin/ia-webhooks ] && /usr/local/bin/ia-webhooks emettre installation.terminee "Installation en échec" \
     "L'installation d'IA-Station s'est arrêtée (journal : /var/log/ia-station.log)." --gravite critique >/dev/null 2>&1 || true
@@ -163,6 +180,75 @@ IA_ALERTES_NTFY_SUJET=""
 IA_ALERTES_TEMP_MAX="85"
 IA_ALERTES_DISQUE_MIN="10"
 EOF
+fi
+
+# ------------------------------------------------------------------ outils et console (tot)
+# Installes avant tout le reste : la console web suit l'installation (avancement, journal) des les
+# premieres minutes, y compris pendant le redemarrage pour le pilote NVIDIA.
+etape "Outils d'IA-Station et console web (suivi de l'installation : https://<machine>:8443)"
+CONSOLE_CHANGEE=0
+cmp -s /opt/ia-station/ia-console.py /usr/local/bin/ia-console 2>/dev/null || CONSOLE_CHANGEE=1
+run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer ia-diagnostic ia-services ia-deux-modeles ia-vpn ia-materiel ia-claude-distance; do
+  run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
+done
+run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
+run install -m 755 /opt/ia-station/ia-alertes.py /usr/local/bin/ia-alertes
+run install -m 755 /opt/ia-station/ia-metriques.py /usr/local/bin/ia-metriques
+run install -m 755 /opt/ia-station/ia-prereglages.py /usr/local/bin/ia-prereglages
+run install -m 755 /opt/ia-station/ia-modeles.py /usr/local/bin/ia-modeles
+run install -m 755 /opt/ia-station/ia-sauvegarde.py /usr/local/bin/ia-sauvegarde
+run install -m 755 /opt/ia-station/ia-regler.py /usr/local/bin/ia-regler
+run install -m 755 /opt/ia-station/ia-routeur.py /usr/local/bin/ia-routeur
+run install -m 755 /opt/ia-station/ia-sauvegarde-auto.py /usr/local/bin/ia-sauvegarde-auto
+run install -m 755 /opt/ia-station/ia-evaluer.py /usr/local/bin/ia-evaluer
+run install -m 755 /opt/ia-station/ia-webhooks.py /usr/local/bin/ia-webhooks
+run install -m 755 /opt/ia-station/ia-reseau.py /usr/local/bin/ia-reseau
+if [ ! -f /etc/ia/console.crt ]; then
+  # Certificat auto-signe (nom et adresses IP de la machine), partage par la console et l'API
+  run /usr/local/bin/ia-api certificat
+fi
+if [ "$DRY" = 1 ]; then
+  note "[simulation] definition du mot de passe de la console"
+elif ! grep -q '^IA_CONSOLE_HASH="scrypt' /etc/ia/console.conf 2>/dev/null; then
+  if [ -n "${IA_CONSOLE_HASH:-}" ]; then
+    HASH=$IA_CONSOLE_HASH
+  elif [ -t 0 ]; then
+    until HASH=$(/usr/local/bin/ia-console --definir-mot-de-passe-sortie); do :; done
+  else
+    MDP=$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')
+    HASH=$(printf '%s\n' "$MDP" | /usr/local/bin/ia-console --hacher)
+    (umask 077; echo "$MDP" > /root/ia-console-mot-de-passe.txt)
+    note "Mot de passe genere : voir /root/ia-console-mot-de-passe.txt (changez-le : sudo ia-console --definir-mot-de-passe)"
+  fi
+  ecrire /etc/ia/console.conf 600 <<EOF
+# Console web d'IA-Station
+IA_CONSOLE_PORT="8443"
+IA_CONSOLE_ECOUTE="0.0.0.0"
+IA_CONSOLE_TLS="oui"
+IA_CONSOLE_HASH="$HASH"
+EOF
+  rm -f /etc/ia/console.hash
+fi
+ecrire /etc/systemd/system/ia-console.service <<'EOF'
+[Unit]
+Description=IA-Station : console web d'administration
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/ia-console
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl daemon-reload
+run systemctl enable ia-console
+# Redemarree seulement si elle a change (sinon les personnes connectees seraient deconnectees)
+if [ "$CONSOLE_CHANGEE" = 1 ] || ! systemctl is-active -q ia-console; then run systemctl restart ia-console; fi
+if [ -f /root/ia-console-mot-de-passe.txt ]; then
+  banniere "installation en cours. Suivi dans la console ; mot de passe initial : sudo cat /root/ia-console-mot-de-passe.txt"
 fi
 
 # ------------------------------------------------------------------ espace disque
@@ -358,22 +444,6 @@ EOF
 # HF_TOKEN=hf_...
 EOF
 fi
-run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer ia-diagnostic ia-services ia-deux-modeles ia-vpn ia-materiel ia-claude-distance; do
-  run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
-done
-run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
-run install -m 755 /opt/ia-station/ia-alertes.py /usr/local/bin/ia-alertes
-run install -m 755 /opt/ia-station/ia-metriques.py /usr/local/bin/ia-metriques
-run install -m 755 /opt/ia-station/ia-prereglages.py /usr/local/bin/ia-prereglages
-run install -m 755 /opt/ia-station/ia-modeles.py /usr/local/bin/ia-modeles
-run install -m 755 /opt/ia-station/ia-sauvegarde.py /usr/local/bin/ia-sauvegarde
-run install -m 755 /opt/ia-station/ia-regler.py /usr/local/bin/ia-regler
-run install -m 755 /opt/ia-station/ia-routeur.py /usr/local/bin/ia-routeur
-run install -m 755 /opt/ia-station/ia-sauvegarde-auto.py /usr/local/bin/ia-sauvegarde-auto
-run install -m 755 /opt/ia-station/ia-evaluer.py /usr/local/bin/ia-evaluer
-run install -m 755 /opt/ia-station/ia-webhooks.py /usr/local/bin/ia-webhooks
-run install -m 755 /opt/ia-station/ia-reseau.py /usr/local/bin/ia-reseau
 run mkdir -p /opt/ia/huggingface/hub /opt/ia/voix /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
 # Mise a niveau d'une installation anterieure : reglages du second moteur
 if [ "$DRY" = 0 ] && [ -f /etc/ia/vllm.conf ] && ! grep -q '^VLLM_MOTEUR=' /etc/ia/vllm.conf; then
@@ -699,49 +769,9 @@ etape "Optimisations systeme (la machine ne sert qu'a l'inference)"
 run /usr/local/bin/ia-optimiser
 
 # ------------------------------------------------------------------ console web
-etape "Console web d'administration"
-if [ ! -f /etc/ia/console.crt ]; then
-  # Certificat auto-signe (nom et adresses IP de la machine), partage par la console et l'API
-  run /usr/local/bin/ia-api certificat
-fi
-if [ "$DRY" = 1 ]; then
-  note "[simulation] definition du mot de passe de la console"
-elif ! grep -q '^IA_CONSOLE_HASH="scrypt' /etc/ia/console.conf 2>/dev/null; then
-  if [ -n "${IA_CONSOLE_HASH:-}" ]; then
-    HASH=$IA_CONSOLE_HASH
-  elif [ -t 0 ]; then
-    until HASH=$(/usr/local/bin/ia-console --definir-mot-de-passe-sortie); do :; done
-  else
-    MDP=$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')
-    HASH=$(printf '%s\n' "$MDP" | /usr/local/bin/ia-console --hacher)
-    (umask 077; echo "$MDP" > /root/ia-console-mot-de-passe.txt)
-    note "Mot de passe genere : voir /root/ia-console-mot-de-passe.txt (changez-le : sudo ia-console --definir-mot-de-passe)"
-  fi
-  ecrire /etc/ia/console.conf 600 <<EOF
-# Console web d'IA-Station
-IA_CONSOLE_PORT="8443"
-IA_CONSOLE_ECOUTE="0.0.0.0"
-IA_CONSOLE_TLS="oui"
-IA_CONSOLE_HASH="$HASH"
-EOF
-  rm -f /etc/ia/console.hash
-fi
-ecrire /etc/systemd/system/ia-console.service <<'EOF'
-[Unit]
-Description=IA-Station : console web d'administration
-After=network-online.target
-
-[Service]
-ExecStart=/usr/bin/python3 /usr/local/bin/ia-console
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-run systemctl daemon-reload
+# Installee des le debut (« Outils et console ») ; mise a jour seulement si elle a change
 run systemctl enable ia-console
-run systemctl restart ia-console
+systemctl is-active -q ia-console || run systemctl restart ia-console
 
 # ------------------------------------------------------------------ API distante
 etape "API distante (HTTPS, cles creees dans la console)"
@@ -805,6 +835,7 @@ if [ "$REDEMARRAGE" = 1 ]; then
   run systemctl enable ia-station-reprise.service
   banniere "installation en cours, redemarrage pour activer le pilote NVIDIA (suivi : sudo tail -f /var/log/ia-station.log)"
   etape "Redemarrage necessaire pour activer le pilote NVIDIA"
+  avancement redemarrage
   note "L'installation se terminera toute seule au prochain demarrage (journal : /var/log/ia-station.log)."
   if [ "$AUTO_REBOOT" = 1 ]; then run shutdown -r +1 "IA-Station : redemarrage pour activer le pilote NVIDIA"
   else note "Redemarrez maintenant : sudo reboot"; fi
@@ -826,6 +857,7 @@ else
   banniere "prete."
 fi
 etape "Termine"
+ETAPE_NUM=$ETAPES_TOTAL; avancement termine
 [ "$DRY" = 1 ] || /usr/local/bin/ia-webhooks emettre installation.terminee "Installation terminée" \
   "IA-Station est installée ; le modèle se charge (console : https://${IP:-<adresse>}:8443)." --gravite retour >/dev/null 2>&1 || true
 note "Console d'administration : https://${IP:-<adresse-de-la-machine>}:8443"

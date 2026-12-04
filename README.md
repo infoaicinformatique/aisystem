@@ -61,6 +61,10 @@ Un seul fichier est nécessaire : **`ia-station-24.04.5.iso`**. Il contient Ubun
    sudo ia-console --definir-mot-de-passe
    ```
 
+### Suivre l'installation
+
+La console web démarre dès les premières minutes de l'installation : `https://<adresse>:8443` (adresse et mot de passe initial affichés sur l'écran de la machine). Le tableau de bord montre l'étape en cours, la fin du journal, le redémarrage pour le pilote NVIDIA puis la reprise. Ensuite, la carte « Moteur » suit le démarrage du modèle phase par phase : chargement en mémoire graphique (avec pourcentage), compilation, cache KV, réglage fin, graphes CUDA ; une erreur (mémoire insuffisante...) y est affichée.
+
 ### Modifier IA-Station
 Les fichiers sources sont dans l'ISO (dossier `/ia-station`) et, sur la machine installée, dans `/opt/ia-station`. Pour reconstruire l'ISO après une modification, sous Linux ou WSL avec `xorriso`, et à partir de l'ISO officielle d'Ubuntu Server 24.04 (releases.ubuntu.com/24.04) :
 ```bash

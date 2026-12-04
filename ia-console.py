@@ -374,6 +374,9 @@ def etat_vllm():
     moteur = lire_conf(F_VLLM).get("VLLM_MOTEUR") or "vllm"
     e = {"service": actif, "pret": pret, "moteur": moteur}
     if not pret:
+        if actif in ("active", "activating"):
+            e["demarrage"] = phase_demarrage(executer(
+                ["journalctl", "-u", "vllm", "-b", "-n", "600", "-o", "cat", "--no-pager"], timeout=10))
         return e
     try:
         e["version"] = json.loads(http_local("/get_server_info" if moteur == "sglang" else "/version") or "{}").get("version")
@@ -400,6 +403,66 @@ def etat_vllm():
     # Taux d'occupation : moyenne des copies du modele (une par carte en « une copie par carte »)
     kv = next((n for n in ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "sglang:token_usage") if n in valeurs), None)
     e["cache_kv"] = valeurs[kv] / comptes[kv] if kv else None
+    return e
+
+
+# Phases du demarrage du moteur, reconnues dans son journal (vLLM puis SGLang) : (motif, phase, libelle)
+PHASES_MOTEUR = [
+    (r"Started vllm|Starting vLLM|vLLM API server version|server_args=|Initializing a V1 LLM engine", 1, "Démarrage du moteur"),
+    (r"Starting to load model|Loading model from|Loading safetensors checkpoint shards|Load weight begin|Loading weights", 2, "Chargement du modèle en mémoire graphique"),
+    (r"Loading weights took|Model loading took|Load weight end", 3, "Modèle chargé"),
+    (r"torch\.compile|Dynamo bytecode transform|Compiling a graph|Compiling model", 4, "Compilation pour les cartes (la première fois : plusieurs minutes)"),
+    (r"Available KV cache memory|GPU KV cache size|KV Cache is allocated|Memory pool end", 5, "Réservation du cache KV"),
+    (r"[Aa]utotun|warm ?up|Warming up", 6, "Réglage fin des calculs (autotune)"),
+    (r"Capturing CUDA graph|Capture cuda graph|CUDA graph", 7, "Préparation des graphes CUDA"),
+    (r"Application startup complete|The server is fired up|Uvicorn running", 8, "Prêt dans un instant"),
+]
+ERREURS_MOTEUR = r"CUDA out of memory|OutOfMemoryError|RuntimeError|ValueError: |Engine core initialization failed|Traceback \(most recent"
+
+
+def phase_demarrage(journal):
+    """Ou en est le demarrage du moteur : phase (1 a 8), libelle, pourcentage, derniere ligne, erreur."""
+    lignes = [l for l in journal.replace("\r", "\n").splitlines() if l.strip()]
+    debut = max((i for i, l in enumerate(lignes) if re.search(r"^Started |Starting vLLM|Started vllm", l)), default=0)
+    lignes = lignes[debut:]
+    phase, libelle, pct, erreur = 0, "En attente du moteur", None, ""
+    for l in lignes:
+        for motif_, n, texte in PHASES_MOTEUR:
+            if n >= phase and re.search(motif_, l):
+                phase, libelle = n, texte
+        if re.search(ERREURS_MOTEUR, l):
+            erreur = l.strip()[-300:]
+    # Pourcentage de la derniere barre de progression (chargement des poids, graphes CUDA)
+    for l in reversed(lignes[-40:]):
+        m = re.search(r"(\d{1,3})%\|", l) or re.search(r"\b(\d{1,3})%", l)
+        if m and phase in (2, 7):
+            pct = min(100, int(m.group(1)))
+            break
+    derniere = re.sub(r"\x1b\[[0-9;]*m", "", lignes[-1]).strip()[-200:] if lignes else ""
+    return {"phase": phase, "phases": 8, "libelle": libelle, "pourcentage": pct, "ligne": derniere,
+            "erreur": erreur if phase < 8 else ""}
+
+
+F_INSTALLATION = f"{ETAT}/installation.json"
+JOURNAL_INSTALLATION = os.environ.get("IA_JOURNAL_INSTALLATION", "/var/log/ia-station.log")
+
+
+def etat_installation():
+    """Avancement de l'installation (ecrit par install.sh) ; rien une fois terminee depuis une heure."""
+    try:
+        with open(F_INSTALLATION, encoding="utf-8") as f:
+            e = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if e.get("statut") == "termine" and time.time() - e.get("maj", 0) > 3600:
+        return None
+    try:
+        with open(JOURNAL_INSTALLATION, "rb") as f:
+            f.seek(max(0, os.path.getsize(JOURNAL_INSTALLATION) - 6000))
+            texte = f.read().decode("utf-8", "replace")
+        e["journal"] = [re.sub(r"\x1b\[[0-9;]*m", "", l)[-200:] for l in texte.replace("\r", "\n").splitlines() if l.strip()][-12:]
+    except OSError:
+        e["journal"] = []
     return e
 
 
@@ -1007,6 +1070,7 @@ class Console(http.server.BaseHTTPRequestHandler):
         if url.path == "/api/etat":
             return self.json({"gpus": etat_gpus(), "vllm": etat_vllm(), "systeme": etat_systeme(),
                               "maj": etat_maj(), "recette": etat_recette(), "instantane": etat_instantane(),
+                              "installation": etat_installation(),
                               "alertes": etat_alertes(), "telechargements": etat_telechargements(),
                               "onduleur": json_outil("ia-onduleur", "etat", "--json", timeout=15),
                               **TACHES.etat(10 ** 9)})
@@ -1612,9 +1676,19 @@ PAGE = """<!doctype html>
   </div>
   <main>
     <section id="tableau" class="onglet">
+      <div class="carte" id="carte-installation" hidden>
+        <h2 id="titre-installation">Installation en cours</h2>
+        <p id="texte-installation" class="discret"></p>
+        <div class="jauge"><i id="jauge-installation"></i></div>
+        <pre id="journal-installation" class="journal-court"></pre>
+      </div>
       <div class="grille" id="cartes-gpu"></div>
       <div class="grille">
         <div class="carte"><h2 id="titre-moteur">Moteur d'inférence</h2><dl id="vllm"></dl>
+          <div id="demarrage-moteur" hidden>
+            <div class="jauge"><i id="jauge-moteur"></i></div>
+            <small id="ligne-moteur" class="discret"></small>
+          </div>
           <div class="boutons">
             <button data-action="redemarrer_vllm">Redémarrer vLLM</button>
             <button data-action="bench">Mesurer les performances</button>
@@ -2329,6 +2403,9 @@ label.en-ligne{display:flex;align-items:center;gap:8px;margin:0;font-weight:400;
 .profil .applique{color:var(--ok);font-weight:600}.installe .lien{padding:0;font-size:13px;text-decoration:underline;cursor:pointer}
 .jauge{height:8px;border-radius:4px;background:var(--fond);overflow:hidden;margin:4px 0 10px}.jauge i{display:block;height:100%;background:var(--accent)}
 .gpu dl{margin-top:6px}.etat-ok{color:var(--ok);font-weight:600}.etat-ko{color:var(--danger);font-weight:600}.etat-att{color:var(--attention);font-weight:600}
+.journal-court{background:#0f172a;color:#cbd5e1;font-size:12px;padding:10px;border-radius:8px;overflow-x:auto;white-space:pre-wrap;max-height:220px;margin:10px 0 0}
+#demarrage-moteur{margin-top:10px}
+#demarrage-moteur small{display:block;margin-top:6px;overflow-wrap:anywhere}
 .note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
 .liste{margin:0 0 16px;padding-left:20px;color:var(--discret)}
 a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}
@@ -2424,11 +2501,19 @@ async function rafraichir() {
            ['Pilote', x.pilote]]);
     c.append(h, j, d); return c;
   }));
-  const v = e.vllm;
+  const v = e.vllm, dm = v.demarrage;
   $('#titre-moteur').textContent = 'Moteur ' + (v.moteur === 'sglang' ? 'SGLang' : 'vLLM');
+  afficherInstallation(e.installation);
+  $('#demarrage-moteur').hidden = !dm;
+  if (dm) {
+    $('#jauge-moteur').style.width = Math.round(100 * ((dm.phase - 1) + (dm.pourcentage || 0) / 100) / dm.phases) + '%';
+    $('#ligne-moteur').textContent = dm.erreur ? 'Erreur : ' + dm.erreur : dm.ligne;
+    $('#ligne-moteur').className = dm.erreur ? 'etat-ko' : 'discret';
+  }
   dl($('#vllm'), [
-    ['État', v.pret ? 'Prêt' : (v.service === 'active' ? 'Chargement du modèle…' : 'Arrêté (' + v.service + ')'),
-      v.pret ? 'etat-ok' : (v.service === 'active' ? 'etat-att' : 'etat-ko')],
+    ['État', v.pret ? 'Prêt' : (dm ? `Démarrage ${Math.max(dm.phase, 1)}/${dm.phases} : ${dm.libelle}` + (dm.pourcentage != null ? ` (${dm.pourcentage} %)` : '')
+      : (v.service === 'active' ? 'Chargement du modèle…' : 'Arrêté (' + v.service + ')')),
+      v.pret ? 'etat-ok' : (dm && dm.erreur ? 'etat-ko' : (v.service === 'active' || dm ? 'etat-att' : 'etat-ko'))],
     ['Version', v.version], ['Modèle', v.modele], ['Contexte', v.contexte ? v.contexte + ' tokens' : null],
     ['Requêtes', v.en_cours != null ? `${v.en_cours} en cours, ${v.en_attente} en attente` : null],
     ['Cache KV', v.cache_kv != null ? Math.round(v.cache_kv * 100) + ' %' : null]]);
@@ -2453,6 +2538,22 @@ async function rafraichir() {
   $('#bandeau').hidden = !s.redemarrage;
   $('#bandeau-texte').textContent = 'Redémarrage nécessaire' + (s.raisons.length ? ' : ' + s.raisons.join(', ') : '') + '.';
   if (e.tache && e.tache.code === null && !suiviTache) suivreTache(e.tache.nom);
+}
+
+function afficherInstallation(i) {
+  const c = $('#carte-installation'); c.hidden = !i; if (!i) return;
+  const titres = {en_cours: 'Installation en cours', redemarrage: 'Installation : redémarrage de la machine',
+    termine: 'Installation terminée', echec: "L'installation s'est arrêtée"};
+  $('#titre-installation').textContent = `${titres[i.statut] || 'Installation'} (étape ${i.numero}/${i.total})`;
+  $('#titre-installation').className = i.statut === 'echec' ? 'etat-ko' : (i.statut === 'termine' ? 'etat-ok' : '');
+  $('#texte-installation').textContent = {
+    en_cours: `${i.etape}. La console reste utilisable ; certaines fonctions n'apparaîtront qu'à la fin.`,
+    redemarrage: "La machine redémarre pour activer le pilote NVIDIA ; l'installation reprendra toute seule. Rechargez cette page dans 2 à 3 minutes.",
+    termine: 'Le modèle se charge : suivez son démarrage dans la carte « Moteur » ci-dessous.',
+    echec: `Arrêt à l'étape « ${i.etape} ». Nouvel essai au prochain démarrage, ou : sudo /opt/ia-station/install.sh. Envoyez le rapport de diagnostic si cela se reproduit.`}[i.statut] || i.etape;
+  $('#jauge-installation').style.width = Math.round(100 * (i.statut === 'termine' ? 1 : (i.numero - 1) / i.total)) + '%';
+  $('#journal-installation').textContent = (i.journal || []).join('\n');
+  $('#journal-installation').hidden = i.statut === 'termine';
 }
 
 function afficherRecette(r) {

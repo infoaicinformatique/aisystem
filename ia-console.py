@@ -151,7 +151,7 @@ def secret_2fa():
 CHAMPS_JOURNAL = ("nom", "action", "depot", "moteur", "critere", "type", "active", "limite", "expire", "quota_jour", "quota_mois",
                   "rag", "voix", "docling", "recherche", "code", "heure", "modele", "contexte", "port", "http", "adresse",
                   "repartition", "speculatif", "kv", "mode", "reflexion", "perte", "conversations", "cles_seulement", "delai",
-                  "domaine", "dns")
+                  "donnees", "epoques", "rang", "chemin", "ecriture", "distant")
 
 
 def journaliser(ip, route, donnees, code):
@@ -2968,7 +2968,7 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
-  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes, c.sante); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficherCertificat(c.certificat); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);

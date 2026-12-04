@@ -135,7 +135,8 @@ def services():
             "second": second.get("VLLM_NOM_SERVI") or ("second" if second else None),
             "second_depot": second.get("VLLM_MODELE", ""),
             # adaptateurs LoRA servis par le moteur principal, chacun sous son nom
-            "loras": set(filter(None, FICHIERS.lire(f"{ETC}/vllm.conf", conf_shell).get("VLLM_LORA", "").split(",")))}
+            "loras": set(filter(None, FICHIERS.lire(f"{ETC}/vllm.conf", conf_shell).get("VLLM_LORA", "").split(","))),
+            "veille": bool(second) and s.get("IA_DEUX_MODELES_MODE") == "veille"}
 
 
 def court(depot):

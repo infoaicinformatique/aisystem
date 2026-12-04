@@ -187,7 +187,7 @@ EOF
 ELEMENTS="firmwares microcode peripheriques nvidia noyau"
 maj() { # maj [tout | firmwares microcode peripheriques nvidia noyau...] [--installation]
   racine
-  local choix=() installation=0 e redemarrer=0 avant apres
+  local choix=() installation=0 e redemarrer=0 avant apres sortie
   for e in "$@"; do
     case "$e" in
       --installation) installation=1 ;;
@@ -198,36 +198,56 @@ maj() { # maj [tout | firmwares microcode peripheriques nvidia noyau...] [--inst
   done
   [ ${#choix[@]} -gt 0 ] || read -r -a choix <<< "$ELEMENTS"
   echo "Mise a jour : ${choix[*]}"
-  # Point de retour (sauf pendant l'installation : il n'y a encore rien a proteger)
-  [ "$installation" = 1 ] || "$BIN/ia-instantane" creer "avant la mise a jour du materiel du $(date '+%F %H:%M')" >/dev/null 2>&1 || true
+  # Point de retour juste avant le premier paquet vraiment change ; aucun pendant l'installation
+  # (rien a proteger) ni quand ia-maj-systeme en a deja fait un (il remplacerait celui d'avant
+  # la mise a jour). Inutile pour fwupd : un instantane du disque ne protege pas un micrologiciel.
+  local point=0 rr_avant
+  [ "$installation" = 1 ] && point=1
+  [ "${POINT_FAIT:-0}" = 1 ] && point=1
+  point_si() { # point_si ARGUMENTS-APT... : point de retour si apt-get install changerait quelque chose
+    [ "$point" = 1 ] && return 0
+    apt-get -s install "$@" 2>/dev/null | grep -q '^Inst ' || return 0
+    echo "Point de retour avant la mise a jour du materiel."
+    "$BIN/ia-instantane" creer "avant la mise a jour du materiel du $(date '+%F %H:%M')" >/dev/null 2>&1 || true
+    point=1
+  }
   apt-get update -q >/dev/null
   for e in "${choix[@]}"; do
     case "$e" in
       firmwares)
         echo "== Firmwares Linux (reseau, Wi-Fi, USB4, cartes graphiques...)"
-        avant=$(paquet linux-firmware); apt-get install -y -q --only-upgrade linux-firmware >/dev/null; apres=$(paquet linux-firmware)
+        avant=$(paquet linux-firmware); point_si --only-upgrade linux-firmware; apt-get install -y -q --only-upgrade linux-firmware >/dev/null; apres=$(paquet linux-firmware)
         [ "$avant" != "$apres" ] && { echo "linux-firmware : $avant -> $apres"; redemarrer=1; } || echo "linux-firmware a jour ($apres)" ;;
       microcode)
         echo "== Microcode du processeur AMD"
-        avant=$(paquet amd64-microcode); apt-get install -y -q amd64-microcode >/dev/null; apres=$(paquet amd64-microcode)
+        avant=$(paquet amd64-microcode); point_si amd64-microcode; apt-get install -y -q amd64-microcode >/dev/null; apres=$(paquet amd64-microcode)
         [ "$avant" != "$apres" ] && { echo "amd64-microcode : ${avant:-absent} -> $apres"; redemarrer=1; } || echo "amd64-microcode a jour ($apres)" ;;
       peripheriques)
         echo "== Micrologiciels des peripheriques (fwupd / LVFS : SSD NVMe, peripheriques USB...)"
         if command -v fwupdmgr >/dev/null; then
-          fwupd_temporaire sh -c 'fwupdmgr refresh --force >/dev/null 2>&1; fwupdmgr update -y --no-reboot-check 2>&1 | grep -vE "^(Downloading|Decompressing|Authenticating|Waiting)" | tail -15' || true
-          redemarrer=1
+          # Sans le bruit de progression (« Idle?: 0% »...) ni l'avertissement ESP du greffon UEFI
+          # (les mises a jour du BIOS passent par Instant Flash, pas par fwupd)
+          sortie=$(fwupd_temporaire sh -c 'fwupdmgr refresh --force >/dev/null 2>&1; fwupdmgr update -y --no-reboot-check 2>&1' \
+            | grep -vE "^(Downloading|Decompressing|Authenticating|Waiting|Idle|Loading|Writing|Verifying|Restarting|Scheduling)|ESP partition|esp-not-found|^[[:space:]]*$" | tail -15) || true
+          echo "${sortie:-Aucune mise a jour de micrologiciel.}"
+          # Redemarrage seulement si un micrologiciel a vraiment ete installe
+          if grep -qiE "successfully installed|installed successfully|requires a reboot|restart" <<< "$sortie"; then redemarrer=1; fi
         else echo "fwupd absent (sudo ia-materiel installer)"; fi ;;
       nvidia)
         echo "== Pilote NVIDIA « open » (RTX 50xx) : correctifs de la branche, puis branche la plus recente"
         avant=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
+        rr_avant=$(stat -c %Y /var/run/reboot-required 2>/dev/null || echo 0)
+        point_si --only-upgrade 'nvidia-*' 'libnvidia-*'
         apt-get install -y -q --only-upgrade 'nvidia-*' 'libnvidia-*' >/dev/null 2>&1 || true
-        # Point de retour deja pris (ou installation en cours) : ia-maj-systeme n'en refait pas
-        POINT_FAIT=1 IA_SANS_POINT=1 "$BIN/ia-maj-systeme" --pilote
-        [ -f /var/run/reboot-required ] && redemarrer=1
+        # Changement de branche : ia-maj-systeme fait le point de retour s'il n'y en a pas encore
+        POINT_FAIT=$point IA_SANS_POINT=1 "$BIN/ia-maj-systeme" --pilote
+        # Redemarrage seulement si cette mise a jour l'a demande (pas un ancien avis)
+        [ "$(stat -c %Y /var/run/reboot-required 2>/dev/null || echo 0)" != "$rr_avant" ] && redemarrer=1
         echo "Pilote en service : ${avant:-aucun} (le nouveau s'active au redemarrage)" ;;
       noyau)
         echo "== Noyau HWE (prise en charge des cartes meres, processeurs et reseaux recents)"
         avant=$(paquet linux-generic-hwe-24.04)
+        point_si linux-generic-hwe-24.04
         apt-get install -y -q linux-generic-hwe-24.04 >/dev/null; apres=$(paquet linux-generic-hwe-24.04)
         [ "$avant" != "$apres" ] && { echo "Noyau HWE : ${avant:-absent} -> $apres"; redemarrer=1; } || echo "Noyau HWE a jour ($apres)" ;;
     esac

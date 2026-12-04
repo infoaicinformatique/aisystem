@@ -594,6 +594,7 @@ def etat_telechargements():
 
 
 DOSSIER_SAUVEGARDES = f"{ETAT}/sauvegardes"
+DOSSIER_LORA_ENVOIS = "/opt/ia/lora/envois"
 DOSSIER_DIAGNOSTICS = f"{ETAT}/diagnostics"
 NOM_DIAGNOSTIC = r"ia-diagnostic-[A-Za-z0-9._-]{1,100}\.tar\.gz"
 ROUTEUR = os.environ.get("IA_ROUTEUR", "http://127.0.0.1:8100")
@@ -729,6 +730,7 @@ def configuration():
         "disques": json_outil("ia-disques", "etat", "--json", "--cache", "600", timeout=60),
         "claude_distance": json_outil("ia-claude-distance", "etat", "--json", timeout=30),
         "evaluations": json_outil("ia-evaluer", "--historique", "--json") or [],
+        "lora": json_outil("ia-lora", "etat", "--json", timeout=20),
         "vpn": json_outil("ia-vpn", "etat", "--json", timeout=20),
         "vpn_appareils": json_outil("ia-vpn", "liste", "--json", timeout=20) or [],
         "deux_facteurs": bool(secret_2fa()),
@@ -1105,6 +1107,8 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.json({**configuration(), "client": self.client_address[0]})
         if url.path == "/api/tache":
             return self.json(TACHES.etat(int((q.get("depuis") or ["0"])[0] or 0)))
+        if url.path == "/api/lora":
+            return self.json(json_outil("ia-lora", "etat", "--json", timeout=20) or {})
         if url.path == "/api/sauvegarde/fichier":
             nom = (q.get("nom") or [""])[0]
             chemin = os.path.join(DOSSIER_SAUVEGARDES, nom)
@@ -1174,6 +1178,8 @@ class Console(http.server.BaseHTTPRequestHandler):
         ip = self.client_address[0]
         if url.path == "/api/sauvegarde/envoyer":
             return self.recevoir_sauvegarde()
+        if url.path == "/api/lora/envoyer":
+            return self.recevoir_exemples()
         try:
             d = self.corps()
             self.a_journaliser = d
@@ -1507,6 +1513,8 @@ class Console(http.server.BaseHTTPRequestHandler):
                     raise Invalide("Code incorrect.")
                 ecrire_conf(F_CONSOLE, {"IA_CONSOLE_TOTP": ""}, mode=0o600)
                 return self.json({"message": "Double authentification désactivée."})
+            if url.path.startswith("/api/lora/"):
+                return self.lora(url.path[len("/api/lora/"):], d)
             if url.path == "/api/evaluer":
                 return self.tache("evaluer", "Évaluation de la qualité",
                                   commande("ia-evaluer", *(["--reflexion"] if d.get("reflexion") == "oui" else [])))
@@ -1645,6 +1653,73 @@ class Console(http.server.BaseHTTPRequestHandler):
         except Invalide as e:
             return self.json({"erreur": str(e)}, 400)
         self.json({"erreur": "introuvable"}, 404)
+
+    def recevoir_exemples(self):
+        """Fichier d'exemples envoye depuis le navigateur, importe aussitot par ia-lora."""
+        if not session_valide(self.jeton()):
+            return self.json({"erreur": "non connecte"}, 401)
+        nom = self.headers.get("X-Jeu", "")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", nom):
+            return self.json({"erreur": "Nom du jeu de données : minuscules, chiffres, - et _ (32 au plus)."}, 400)
+        ext = os.path.splitext(self.headers.get("X-Nom", ""))[1].lower()
+        if ext not in (".jsonl", ".json", ".csv", ".txt", ".md", ".docx", ".pdf"):
+            return self.json({"erreur": "Format accepté : .jsonl, .json, .csv, .txt, .md, .docx ou .pdf."}, 400)
+        n = int(self.headers.get("Content-Length") or 0)
+        if not 1 <= n <= 512 * 1024 ** 2:
+            return self.json({"erreur": "Fichier vide ou trop gros (512 Mo au plus)."}, 400)
+        self.a_journaliser = {"nom": nom, "type": ext}
+        os.makedirs(DOSSIER_LORA_ENVOIS, mode=0o700, exist_ok=True)
+        fd, chemin = tempfile.mkstemp(dir=DOSSIER_LORA_ENVOIS, suffix=ext)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                reste = n
+                while reste > 0:
+                    bloc = self.rfile.read(min(reste, 1024 * 1024))
+                    if not bloc:
+                        raise OSError("envoi interrompu")
+                    f.write(bloc)
+                    reste -= len(bloc)
+            code, sortie, erreurs = lancer_outil("ia-lora", "donnees", nom, chemin, timeout=600)
+        except OSError as e:
+            return self.json({"erreur": f"Réception impossible : {e}"}, 500)
+        finally:
+            try:
+                os.remove(chemin)
+            except OSError:
+                pass
+        return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+
+    def lora(self, action, d):
+        nom = lambda quoi="Nom": motif(d.get("nom"), r"[a-z0-9][a-z0-9_-]{0,31}", quoi)
+        if action == "donnees":
+            chemin = str(d.get("chemin", "")).strip()
+            if not chemin.startswith("/") or "\n" in chemin or len(chemin) > 400:
+                raise Invalide("Chemin sur la machine : chemin complet, par exemple /srv/ia/documents/exemples.jsonl")
+            code, sortie, erreurs = lancer_outil("ia-lora", "donnees", nom("Nom du jeu de données"), chemin, timeout=900)
+        elif action == "base":
+            code, sortie, erreurs = lancer_outil("ia-lora", "base", timeout=60)
+        elif action == "entrainer":
+            args = ["entrainer", nom("Nom de l'adaptateur"), "--donnees", motif(d.get("donnees"), r"[a-z0-9][a-z0-9_-]{0,31}", "Jeu de données"),
+                    "--epoques", str(entier(d.get("epoques", 2), 1, 10, "Époques")),
+                    "--rang", str(choix(str(d.get("rang", "16")), ("8", "16", "32", "64"), "Rang")),
+                    "--contexte", str(entier(d.get("contexte", 2048), 512, 16384, "Longueur des exemples")), "--detache"]
+            code, sortie, erreurs = lancer_outil("ia-lora", *args, timeout=60)
+        elif action == "arreter":
+            code, sortie, erreurs = lancer_outil("ia-lora", "arreter", timeout=30)
+        elif action in ("activer", "desactiver"):
+            n = nom()
+            webhook("maintenance.prevue", "Redémarrage du moteur d'inférence",
+                    f"{'Activation' if action == 'activer' else 'Retrait'} de l'adaptateur « {n} » : le modèle est indisponible quelques minutes.",
+                    "alerte", {"action": f"lora_{action}"})
+            return self.tache("lora", f"{'Activation' if action == 'activer' else 'Retrait'} de l'adaptateur « {n} »",
+                              commande("ia-lora", action, n))
+        elif action == "supprimer":
+            code, sortie, erreurs = lancer_outil("ia-lora", "supprimer", nom(), timeout=60)
+        elif action == "donnees-supprimer":
+            code, sortie, erreurs = lancer_outil("ia-lora", "donnees-supprimer", nom(), timeout=30)
+        else:
+            return self.json({"erreur": "introuvable"}, 404)
+        return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
 
     def recevoir_sauvegarde(self):
         """Reception d'une sauvegarde envoyee depuis le navigateur (pour la restaurer sur cette machine)."""
@@ -1970,6 +2045,33 @@ PAGE = """<!doctype html>
           <a id="images-lien" class="bouton" target="_blank" rel="noopener" hidden>Ouvrir ComfyUI</a></div>
         <small>Premier lancement : construction de ComfyUI (environ 10 Go) et téléchargement des modèles (20 à 30 Go chacun) : comptez 15 à 45 minutes selon la connexion. Le modèle de texte redémarre s'il change de place ; la configuration d'avant revient en cas d'échec.</small>
       </form>
+      <div class="carte" id="carte-lora">
+        <h2>Adapter le modèle à vos données (LoRA)</h2>
+        <p class="discret">Apprend au modèle votre façon de répondre, votre vocabulaire, vos formats : quelques centaines d'exemples de questions et de bonnes réponses (ou vos textes). Le résultat, un « adaptateur » de quelques centaines de Mo, est servi à côté du modèle sous son propre nom, sans mémoire graphique en plus. Pour des connaissances qui changent souvent, préférez les documents (RAG) d'Open WebUI.</p>
+        <div id="lora-suivi"></div>
+        <h3>1. Exemples</h3>
+        <p class="discret">.jsonl ou .json (<code>{"messages": [...]}</code> ou <code>{"question": ..., "reponse": ...}</code>), .csv (colonnes question et reponse), ou vos textes (.txt, .md, .docx, .pdf ; un dossier de la machine est aussi accepté).</p>
+        <div class="barre"><input id="lora-jeu" placeholder="nom du jeu, ex. support" pattern="[a-z0-9][a-z0-9_\\-]{0,31}" style="max-width:16em">
+          <input type="file" id="lora-fichier" accept=".jsonl,.json,.csv,.txt,.md,.docx,.pdf">
+          <button type="button" id="lora-envoyer">Envoyer</button></div>
+        <div class="barre"><input id="lora-chemin" placeholder="ou chemin sur la machine, ex. /srv/ia/documents/faq.csv">
+          <button type="button" id="lora-importer">Importer</button></div>
+        <div id="lora-jeux"></div>
+        <h3>2. Entraînement</h3>
+        <p class="discret" id="lora-base"></p>
+        <form id="f-lora" class="champs">
+          <label>Nom de l'adaptateur (= nom du modèle dans les outils)<input name="nom" required placeholder="ex. support" pattern="[a-z0-9][a-z0-9_\\-]{0,31}"></label>
+          <label>Jeu de données<select name="donnees" required></select></label>
+          <label>Passages sur les exemples (époques)<input name="epoques" type="number" min="1" max="10" value="2">
+            <small>2 ou 3 en général ; plus, le modèle récite au lieu de généraliser.</small></label>
+          <label>Capacité (rang)<select name="rang"><option value="8">8 : style, ton</option><option value="16" selected>16 : recommandé</option>
+            <option value="32">32 : formats, tâches précises</option><option value="64">64 : beaucoup d'exemples variés</option></select></label>
+          <label>Longueur maximale d'un exemple (tokens)<input name="contexte" type="number" min="512" max="16384" step="512" value="2048"></label>
+          <div class="boutons"><button class="principal">Entraîner</button></div>
+        </form>
+        <h3>3. Adaptateurs</h3>
+        <div id="lora-adaptateurs"></div>
+      </div>
     </section>
 
     <section id="optim" class="onglet" hidden>
@@ -2033,6 +2135,33 @@ PAGE = """<!doctype html>
           <small>Chaque nouveau compte reste en attente jusqu'à ce que l'administrateur le valide (Administration, Utilisateurs). Décoché : seul l'administrateur crée les comptes.</small></label>
         <div class="boutons"><button class="principal">Appliquer</button></div>
       </form>
+      <div class="carte" id="carte-mcp">
+        <h2>Outils pour les modèles (MCP)</h2>
+        <p class="discret">Le modèle peut consulter vos fichiers, vos agendas et vos bases de données pour répondre, en lecture seule (sauf dossier ouvert en écriture). Dans Open WebUI : bouton « + » sous la zone de saisie, Outils, « IA-Station ». Les modèles récents (Qwen 3.x, Gemma 4, gpt-oss) savent s'en servir.</p>
+        <dl id="etat-mcp"></dl>
+        <form id="f-mcp">
+          <label class="case"><input type="checkbox" name="actif"> Activer les outils</label>
+          <label class="case"><input type="checkbox" name="distant"> Les proposer aussi par l'API distante
+            <small>Clients MCP (Claude Desktop, Cursor, VS Code, n8n…) : adresse https://&lt;machine&gt;/mcp, avec une clé d'API (onglet API distante) en en-tête « Authorization: Bearer ».</small></label>
+          <div class="boutons"><button class="principal">Appliquer</button><button type="button" id="mcp-tester">Tester</button></div>
+        </form>
+        <h3>Sources</h3>
+        <div id="liste-mcp"></div>
+        <form id="f-mcp-ajout">
+          <div class="grille">
+            <label>Type<select name="type">
+              <option value="dossier">Dossier de la machine</option><option value="agenda">Agenda (adresse iCal)</option>
+              <option value="base">Base de données</option><option value="externe">Autre serveur MCP</option></select></label>
+            <label>Nom<input name="nom" placeholder="ex. factures" pattern="[a-z0-9][a-z0-9_\\-]{0,31}" required></label>
+            <label id="mcp-libelle-valeur">Chemin<input name="valeur" required autocomplete="off"></label>
+          </div>
+          <label class="case" data-mcp="dossier"><input type="checkbox" name="ecriture"> Autoriser l'écriture
+            <small>Le modèle pourra créer et modifier des fichiers dans ce dossier (jamais en supprimer).</small></label>
+          <label data-mcp="externe" hidden>Jeton (facultatif)<input name="jeton" autocomplete="off"></label>
+          <small id="mcp-aide"></small>
+          <div class="boutons"><button class="principal">Ajouter</button></div>
+        </form>
+      </div>
     </section>
 
     <section id="maj" class="onglet" hidden>
@@ -2839,7 +2968,7 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
-  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes, c.sante); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficherCertificat(c.certificat); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
@@ -3317,6 +3446,90 @@ $('#f-images').addEventListener('submit', e => { e.preventDefault(); const f = e
 $('#images-desactiver').onclick = () => {
   if (!confirm('Désactiver les images ? Le modèle de texte reprend toute la place (redémarrage de quelques minutes).')) return;
   lancerTache(api('/api/images', {action: 'desactiver'})); };
+// ---------------------------------------------------------------- adaptateurs LoRA
+const LORA_ETATS = {preparation: 'préparation', telechargement: 'téléchargement du modèle d\'origine', image: 'préparation de l\'image',
+  entrainement: 'entraînement', termine: 'terminé', echec: 'échec', arrete: 'arrêté', chargement: 'chargement du modèle'};
+const virgule = x => x == null ? '?' : Number(x).toFixed(2).replace('.', ',');
+function afficherLora(l) {
+  l = l || {};
+  const t = l.entrainement, suivi = $('#lora-suivi'), enCours = t && !['termine', 'echec', 'arrete'].includes(t.etat);
+  suivi.replaceChildren();
+  if (t) {
+    const p = t.progression || {}, d = document.createElement('dl'), lignes = [];
+    lignes.push(['Entraînement « ' + t.nom + ' »', LORA_ETATS[(enCours && p.etat) || t.etat] || t.etat,
+      t.etat === 'termine' ? 'etat-ok' : (t.etat === 'echec' ? 'etat-ko' : 'etat-att')]);
+    if (p.etapes) lignes.push(['Avancement', `étape ${p.etape || 0} sur ${p.etapes}` + (p.reste_s ? ` · reste environ ${Math.ceil(p.reste_s / 60)} min` : '')]);
+    if (p.perte != null) lignes.push(['Perte (plus bas = mieux appris)', `${virgule(p.perte_depart)} → ${virgule(p.perte)}`]);
+    if (t.message) lignes.push(['', t.message]);
+    d.className = 'gpu'; dl(d, lignes); suivi.append(d);
+    if (enCours && p.etapes) { const b = document.createElement('progress'); b.max = p.etapes; b.value = p.etape || 0; b.style.width = '100%'; suivi.append(b); }
+    if (enCours) { const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Arrêter l\'entraînement';
+      b.onclick = () => { if (confirm('Arrêter l\'entraînement ? Le moteur d\'inférence repart.')) lancerTache(api('/api/lora/arreter', {})).then(suivreLora); };
+      suivi.append(b); }
+  }
+  $('#f-lora').querySelector('button').disabled = !!enCours;
+  const jeux = l.jeux || [], sel = $('#f-lora').donnees, avant = sel.value;
+  sel.replaceChildren(...jeux.map(j => { const o = document.createElement('option'); o.value = j.nom;
+    o.textContent = `${j.nom} (${j.exemples} ${j.type})`; return o; }));
+  if (avant) sel.value = avant;
+  const tableau = (zone, entetes, lignes, vide) => {
+    if (!lignes.length) { zone.innerHTML = '<p class="discret">' + vide + '</p>'; return; }
+    const tb = document.createElement('table'); tb.className = 'mesures';
+    tb.innerHTML = '<thead><tr>' + entetes.map(e => '<th>' + e + '</th>').join('') + '</tr></thead>';
+    const corps = document.createElement('tbody');
+    lignes.forEach(cellules => { const tr = document.createElement('tr');
+      cellules.forEach(c => { const td = document.createElement('td'); if (c instanceof Node) td.append(c); else td.textContent = c; tr.append(td); });
+      corps.append(tr); });
+    tb.append(corps); zone.replaceChildren(tb);
+  };
+  const bouton = (texte, fn) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = texte; b.onclick = fn; return b; };
+  const groupe = (...b) => { const s = document.createElement('span'); s.append(...b); return s; };
+  tableau($('#lora-jeux'), ['Jeu', 'Exemples', 'Taille', ''], jeux.map(j => [j.nom, `${j.exemples} ${j.type}`,
+    `~${Number(j.tokens_estimes).toLocaleString('fr-FR')} tokens`,
+    bouton('Supprimer', () => { if (confirm(`Supprimer le jeu « ${j.nom} » ?`)) lancerTache(api('/api/lora/donnees-supprimer', {nom: j.nom})).then(suivreLora); })]),
+    'Aucun jeu de données pour l\'instant.');
+  tableau($('#lora-adaptateurs'), ['Nom', 'Appris sur', 'Perte', 'État', ''], (l.adaptateurs || []).map(a => [a.nom,
+    `${a.jeu} (${a.exemples} exemples, ${a.epoques} époque${a.epoques > 1 ? 's' : ''}, rang ${a.rang})`,
+    `${virgule(a.perte_depart)} → ${virgule(a.perte)}`, a.actif ? 'servi' : 'non servi',
+    a.actif ? bouton('Ne plus servir', () => { if (confirm(`Ne plus servir « ${a.nom} » ? Le moteur redémarre (quelques minutes).`)) lancerTache(api('/api/lora/desactiver', {nom: a.nom})); })
+            : groupe(bouton('Servir', () => { if (confirm(`Servir « ${a.nom} » à côté du modèle ? Le moteur redémarre (quelques minutes) ; l'ancienne configuration revient s'il ne démarre pas.`)) lancerTache(api('/api/lora/activer', {nom: a.nom})); }),
+                     bouton('Supprimer', () => { if (confirm(`Supprimer l'adaptateur « ${a.nom} » ?`)) lancerTache(api('/api/lora/supprimer', {nom: a.nom})).then(suivreLora); }))]),
+    'Aucun adaptateur. Une fois servi, il apparaît dans Open WebUI sous son nom et l\'API l\'accepte (model: "nom").');
+  const b = l.base, zb = $('#lora-base');
+  if (l.moteur && l.moteur !== 'vllm') zb.textContent = 'Les adaptateurs sont servis par vLLM : choisissez ce moteur pour les utiliser (l\'entraînement reste possible).';
+  else if (b) zb.textContent = `Le modèle en service vient de ${b.base}` + (b.parametres ? ` (${Math.round(b.parametres / 1e9)} milliards de paramètres)` : '')
+    + ' : c\'est cette version d\'origine qui est entraînée' + (b.installee ? ' (déjà téléchargée)' : ` (téléchargée au premier entraînement, environ ${b.taille_go || '?'} Go)`)
+    + (b.qlora ? ', chargée en 4 bits (QLoRA) pour tenir sur les deux cartes.' : '.') + ' Le moteur d\'inférence est arrêté pendant l\'entraînement (de quelques minutes à quelques heures).';
+  else { zb.textContent = 'Le moteur d\'inférence est arrêté pendant l\'entraînement. '; zb.append(bouton('Vérifier le modèle de base', () => lancerTache(api('/api/lora/base', {})).then(suivreLora))); }
+  clearTimeout(afficherLora.t);
+  if (enCours) afficherLora.t = setTimeout(suivreLora, 10000);
+}
+async function suivreLora() { try { afficherLora(await api('/api/lora')); } catch { /* console deconnectee */ } }
+async function envoyerExemples(corps, entetes) {
+  const r = await fetch('/api/lora/envoyer', {method: 'POST', credentials: 'same-origin', body: corps,
+    headers: {'X-IA-Console': '1', 'Content-Type': 'application/octet-stream', ...entetes}});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.erreur || ('Erreur ' + r.status));
+  return d;
+}
+$('#lora-envoyer').onclick = async () => {
+  const fichier = $('#lora-fichier').files[0], jeu = $('#lora-jeu').value.trim();
+  if (!jeu || !fichier) { message('Donnez un nom au jeu et choisissez un fichier.', true); return; }
+  try { message('Envoi et lecture des exemples...');
+    const d = await envoyerExemples(fichier, {'X-Jeu': jeu, 'X-Nom': fichier.name.replace(/[^A-Za-z0-9._-]/g, '-')});
+    message(d.message); $('#lora-fichier').value = ''; $('#f-lora').donnees.value = jeu; suivreLora();
+  } catch (err) { message(err.message, true); }
+};
+$('#lora-importer').onclick = () => {
+  const jeu = $('#lora-jeu').value.trim();
+  if (!jeu) { message('Donnez d\'abord un nom au jeu de données.', true); return; }
+  lancerTache(api('/api/lora/donnees', {nom: jeu, chemin: $('#lora-chemin').value.trim()})).then(suivreLora);
+};
+$('#f-lora').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  if (!confirm('Lancer l\'entraînement ? Le modèle est indisponible pendant ce temps (Open WebUI, API) ; il repart automatiquement à la fin.')) return;
+  lancerTache(api('/api/lora/entrainer', {nom: f.nom.value, donnees: f.donnees.value, epoques: f.epoques.value, rang: f.rang.value, contexte: f.contexte.value}))
+    .then(() => setTimeout(suivreLora, 1500));
+});
 
 // ---------------------------------------------------------------- documents et voix
 function afficherServices(c) {
@@ -3369,6 +3582,46 @@ $('#f-reseau').addEventListener('submit', e => { e.preventDefault(); const f = e
 $('#btn-reseau-dhcp').onclick = () => actionReseau('dhcp', {}, "Revenir à une adresse donnée par la box ? Elle peut changer : rouvrez ensuite la console par son nom .local et confirmez dans les 5 minutes.");
 $('#btn-reseau-confirmer').onclick = () => actionReseau('confirmer');
 $('#btn-reseau-retour').onclick = () => actionReseau('retour', {}, "Revenir au réglage réseau d'avant ?");
+
+const MCP_AIDE = {
+  dossier: ['Chemin', '/srv/partage', 'Dossier de la machine, par exemple /srv/partage ou /home/marie/Documents. Par défaut, « documents » (/srv/ia/documents) est partagé en lecture seule.'],
+  agenda: ['Adresse iCal secrète', 'https://calendar.google.com/calendar/ical/…/basic.ics', 'Google Agenda : Paramètres de l\'agenda, « Adresse secrète au format iCal ». Outlook : Calendrier, Partager, Publier, lien ICS. Nextcloud : Lien d\'abonnement.'],
+  base: ['Adresse de la base', 'postgresql://lecteur:mdp@serveur/base', 'sqlite:////chemin/base.db, postgresql://utilisateur:mdp@serveur/base ou mysql://utilisateur:mdp@serveur/base. Ouverte en lecture seule ; un compte en lecture seule est conseillé. « localhost » désigne cette machine.'],
+  externe: ['Adresse du serveur MCP', 'https://exemple.fr/mcp', 'Serveur MCP en HTTP (« Streamable HTTP ») : proposé tel quel dans Open WebUI, à côté des outils d\'IA-Station.']};
+function majMcpType() {
+  const f = $('#f-mcp-ajout'), t = f.type.value, [libelle, exemple, aide] = MCP_AIDE[t];
+  $('#mcp-libelle-valeur').firstChild.textContent = libelle; f.valeur.placeholder = exemple; $('#mcp-aide').textContent = aide;
+  f.querySelectorAll('[data-mcp]').forEach(e => e.hidden = e.dataset.mcp !== t);
+}
+$('#f-mcp-ajout').type.onchange = majMcpType; majMcpType();
+function afficherMcp(m) {
+  const carte = $('#carte-mcp'); carte.hidden = !m; if (!m) return;
+  const f = $('#f-mcp');
+  if (!(document.activeElement && f.contains(document.activeElement))) { f.actif.checked = m.actif; f.distant.checked = m.distant; }
+  const service = !m.actif ? ['désactivés', ''] : m.pret ? ['en service', 'etat-ok'] : m.service === 'absent' ? ['arrêté (aucune source ?)', 'etat-att'] : [m.service, 'etat-att'];
+  const lignes = [['Outils', service[0], service[1]]];
+  if (m.outils && m.outils.length) lignes.push(['Proposés au modèle', m.outils.join(', ')]);
+  if (m.actif && m.distant) lignes.push(['Accès distant', `https://${location.hostname}${CONFIG && CONFIG.station.IA_API_PORT && CONFIG.station.IA_API_PORT !== '443' ? ':' + CONFIG.station.IA_API_PORT : ''}/mcp (clé d'API)`]);
+  dl($('#etat-mcp'), lignes);
+  const sources = [...m.dossiers.map(x => ['dossier', x.nom, `${x.chemin} · ${x.ecriture ? 'lecture et écriture' : 'lecture seule'}`]),
+    ...m.agendas.map(x => ['agenda', x.nom, x.url]), ...m.bases.map(x => ['base', x.nom, `${x.type} · ${x.url}`]),
+    ...m.externes.map(x => ['externe', x.nom, x.url + (x.jeton ? ' · jeton' : '')])];
+  const noms = {dossier: 'Dossier', agenda: 'Agenda', base: 'Base', externe: 'Serveur MCP'};
+  const liste = $('#liste-mcp');
+  if (!sources.length) { liste.innerHTML = '<p class="discret">Aucune source : ajoutez un dossier, un agenda ou une base.</p>'; return; }
+  liste.replaceChildren(...sources.map(([type, nom, detail]) => {
+    const ligne = document.createElement('div'); ligne.className = 'cle';
+    const info = document.createElement('span'); info.textContent = `${noms[type]} « ${nom} »`;
+    const det = document.createElement('small'); det.style.display = 'block'; det.textContent = detail; info.append(det);
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'danger petit'; b.textContent = 'Retirer';
+    b.onclick = () => { if (confirm(`Retirer ${noms[type].toLowerCase()} « ${nom} » des outils ?`)) lancerTache(api('/api/mcp', {action: 'retirer', type, nom})); };
+    ligne.append(info, b); return ligne; }));
+}
+formulaire('#f-mcp', '/api/mcp', f => ({action: 'reglages', actif: f.actif.checked, distant: f.distant.checked}));
+$('#mcp-tester').onclick = async () => { try { message((await api('/api/mcp', {action: 'tester'})).message); } catch (e) { message(e.message, true); } };
+$('#f-mcp-ajout').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  lancerTache(api('/api/mcp', {action: 'ajouter', type: f.type.value, nom: f.nom.value.trim(), valeur: f.valeur.value.trim(),
+    ecriture: f.ecriture.checked, jeton: f.jeton.value}).then(r => { f.reset(); majMcpType(); return r; })); });
 
 function afficherWebui(c) {
   const a = c.webui_admin || {}, f = $('#f-webui'), adresse = `http://${location.hostname}:3000`;

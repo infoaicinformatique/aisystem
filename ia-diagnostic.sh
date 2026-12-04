@@ -138,6 +138,7 @@ cmd "Sauvegarde automatique" "$BIN/ia-sauvegarde-auto" etat
 cmd "VPN" sh -c "$BIN/ia-vpn etat; wg show wg-ia 2>/dev/null | grep -v -i 'private'"
 cmd "Double authentification de la console" sh -c "grep -q '^IA_CONSOLE_TOTP=\"..*\"' $ETC/console.conf && echo active || echo desactivee"
 cmd "Dernieres actions d'administration" tail -n 40 /var/log/ia/console-actions.log
+fichier "journaux/lora.log" tail -n 400 /var/log/ia/lora.log
 cmd "Evaluations de la qualite" "$BIN/ia-evaluer" --historique
 cmd "Isolement du bac a sable" sh -c 'nft list table inet ia_bac_a_sable 2>&1 | grep -E "drop|table"'
 
@@ -151,7 +152,7 @@ journal maj-vllm -u ia-maj-vllm -n 1000
 journal alertes -u ia-alertes -n 500
 journal avertissements -b -p warning -n 3000
 journal demarrage-precedent -b -1 -p err -n 1000
-for c in ia-embeddings ia-reranker ia-voix ia-docling ia-recherche ia-code ia-images open-webui; do fichier "journaux/$c.log" sh -c "docker logs --tail 1000 $c"; done
+for c in ia-embeddings ia-reranker ia-voix ia-docling ia-recherche ia-code ia-images ia-lora open-webui; do fichier "journaux/$c.log" sh -c "docker logs --tail 1000 $c"; done
 fichier journaux/installation.log tail -n 3000 /var/log/ia-station.log
 fichier journaux/nginx-erreurs.log tail -n 1000 /var/log/nginx/error.log
 fichier journaux/kern-dmesg.log dmesg -T

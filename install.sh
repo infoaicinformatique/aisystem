@@ -60,7 +60,7 @@ avancement() { # avancement <statut> : en_cours | redemarrage | termine | echec
     && mv /var/lib/ia/installation.json.tmp /var/lib/ia/installation.json
 }
 PAQUETS_BASE="curl ca-certificates gnupg git jq pciutils htop btop nvtop python3 python3-venv ubuntu-drivers-common
-  mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode avahi-daemon libnss-mdns python3-yaml"
+  mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode avahi-daemon libnss-mdns python3-yaml poppler-utils"
 etape() {
   printf '\n\033[1;36m==> %s\033[0m\n' "$*"
   ETAPE_NUM=$((ETAPE_NUM + 1)); [ "$ETAPE_NUM" -le "$ETAPES_TOTAL" ] || ETAPES_TOTAL=$ETAPE_NUM
@@ -230,7 +230,8 @@ run install -m 755 /opt/ia-station/ia-reseau.py /usr/local/bin/ia-reseau
 run install -m 755 /opt/ia-station/ia-rapport.py /usr/local/bin/ia-rapport
 run install -m 755 /opt/ia-station/ia-images.py /usr/local/bin/ia-images
 run install -D -m 644 /opt/ia-station/comfyui.Dockerfile /usr/local/lib/ia/comfyui.Dockerfile
-run install -m 755 /opt/ia-station/ia-disques.py /usr/local/bin/ia-disques
+run install -m 755 /opt/ia-station/ia-lora.py /usr/local/bin/ia-lora
+run install -D -m 644 /opt/ia-station/ia-lora-entrainer.py /usr/local/lib/ia/ia-lora-entrainer.py
 if [ ! -f /etc/ia/console.crt ]; then
   # Certificat auto-signe (nom et adresses IP de la machine), partage par la console et l'API
   run /usr/local/bin/ia-api certificat
@@ -343,6 +344,9 @@ if [ "$OUTILS" = 1 ]; then
   for s in ia-routeur ia-metriques; do
     if systemctl is-active -q "$s"; then run systemctl restart "$s"; fi
   done
+  if [ -f /etc/ia/mcp.json ] && command -v docker >/dev/null; then
+    run /usr/local/bin/ia-mcp appliquer >/dev/null || note "Outils MCP : a verifier (sudo ia-mcp appliquer)"
+  fi
   if systemctl is-enabled -q ia-parefeu 2>/dev/null; then
     run /usr/local/bin/ia-parefeu appliquer --force >/dev/null || note "Pare-feu : regles non rechargees"
   fi
@@ -548,7 +552,7 @@ EOF
 # HF_TOKEN=hf_...
 EOF
 fi
-run mkdir -p /opt/ia/huggingface/hub /opt/ia/voix /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
+run mkdir -p /opt/ia/huggingface/hub /opt/ia/voix /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /opt/ia/lora/donnees /opt/ia/lora/adaptateurs /var/lib/ia /var/log/ia
 # Mise a niveau d'une installation anterieure : reglages du second moteur
 if [ "$DRY" = 0 ] && [ -f /etc/ia/vllm.conf ] && ! grep -q '^VLLM_MOTEUR=' /etc/ia/vllm.conf; then
   printf '%s\n' 'VLLM_MOTEUR="vllm"' 'SGLANG_IMAGE="lmsysorg/sglang:v0.5.23-cu130"' 'SGLANG_IMAGE_PRECEDENTE=""' 'SGLANG_ARGS_SUP=""' >> /etc/ia/vllm.conf
@@ -857,6 +861,13 @@ if [ "$DRY" = 1 ]; then
 else
   # Un echec (reseau, Hugging Face) ne bloque pas l'installation : la console permet de reessayer
   /usr/local/bin/ia-services appliquer || note "Services annexes incomplets : console, onglet Optimisation, ou sudo ia-services appliquer"
+fi
+
+etape "Outils MCP pour les modeles : dossier partage /srv/ia/documents (lecture seule), branche sur Open WebUI"
+if [ "$DRY" = 1 ]; then
+  note "[simulation] ia-mcp appliquer"
+else
+  /usr/local/bin/ia-mcp appliquer || note "Outils MCP incomplets : console, onglet Modele, ou sudo ia-mcp appliquer"
 fi
 
 # ------------------------------------------------------------------ materiel

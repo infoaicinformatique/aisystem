@@ -26,6 +26,7 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Images (option) | ComfyUI sur la seconde carte : génération (Z-Image Turbo, Qwen-Image) et retouche (Qwen-Image-Edit) dans Open WebUI. |
 | Lecture des documents | Docling : tableaux, colonnes et PDF scannés (OCR en français) lus fidèlement par Open WebUI. |
 | Recherche web | SearXNG, moteur local sans pistage : le modèle cite des pages à jour. |
+| Outils MCP | Le modèle consulte vos fichiers, agendas et bases de données (lecture seule par défaut), dans Open WebUI et, en option, par l'API. |
 | Exécution du code | Bac à sable Jupyter (Python, pandas, graphiques, Excel), sans accès au réseau ni à la machine. |
 | Sauvegarde automatique | Chaque nuit, chiffrée, vers un disque USB, un NAS (SMB), un serveur SFTP ou un stockage S3, avec rotation et alerte. |
 | Accès à distance | VPN WireGuard : téléphone et portable rejoignent la machine depuis l'extérieur (QR code par appareil). |
@@ -33,7 +34,7 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Sécurité de la console | Double authentification (code à 6 chiffres) et journal des actions d'administration. |
 | Qualité et consommation | Évaluation automatique des réponses en français ; réglage de la limite de puissance des cartes. |
 | Deux modèles (option) | Un modèle par carte, par exemple discussion et code, servis en même temps. |
-| Santé des disques | Lecture SMART toutes les 30 minutes : usure des SSD, réserve, erreurs, température ; alerte dès qu'un disque se dégrade. |
+| Adaptation à vos données (LoRA) | Entraîne le modèle sur vos exemples (questions et bonnes réponses, ou vos textes) ; le résultat est servi à côté, sous son propre nom. |
 | Diagnostic et réglage automatique | Un rapport complet à envoyer en cas de problème ; un réglage qui essaie les options et garde la plus rapide. |
 
 ## Installation
@@ -807,6 +808,47 @@ sudo ia-regler --critere un_flux
 ia-regler --etat
 ```
 
+## Adapter le modèle à vos données (LoRA)
+
+Pour que le modèle réponde **à votre façon** : ton, vocabulaire du métier, formats de réponse (fiches, courriers,
+JSON), consignes maison. Quelques centaines d'exemples suffisent ; le résultat est un petit « adaptateur »
+(quelques centaines de Mo) servi par vLLM **à côté** du modèle, sous son propre nom : pas de second modèle en
+mémoire, et « local » reste disponible tel quel. Pour des **connaissances** qui changent (tarifs, procédures,
+documents), les documents d'Open WebUI (recherche dans vos fichiers) restent la bonne méthode.
+
+Dans la console, onglet **Modèle & inférence**, carte « Adapter le modèle à vos données » :
+
+1. **Exemples** : envoyez un fichier ou indiquez un chemin sur la machine.
+   - `.jsonl` / `.json` : `{"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}`
+     (un message `system` est accepté), ou plus simplement `{"question": "...", "reponse": "..."}` ;
+   - `.csv` : colonnes `question` et `reponse` (séparateur virgule, point-virgule ou tabulation) ;
+   - `.txt`, `.md`, `.docx`, `.pdf` ou un dossier de ces fichiers : vos textes, découpés en morceaux (style,
+     vocabulaire).
+2. **Entraînement** : nom de l'adaptateur, jeu de données, époques (2 ou 3), rang (16 recommandé). Le **moteur
+   d'inférence est arrêté** pendant l'entraînement (les deux cartes servent à l'entraînement) puis relancé à la fin,
+   réussie ou non ; Open WebUI et l'API sont indisponibles pendant ce temps (webhook `maintenance.prevue`, puis
+   `lora.termine` ou `lora.echec`). Avancement, perte et temps restant s'affichent dans la carte.
+3. **Servir** l'adaptateur : le moteur redémarre avec l'adaptateur (configuration précédente remise s'il ne démarre
+   pas). Il apparaît dans Open WebUI sous son nom et l'API l'accepte : `"model": "support"`.
+
+L'entraînement se fait sur la **version d'origine** (BF16) du modèle en service, retrouvée sur Hugging Face
+(`Qwen/Qwen3-32B` pour `Qwen/Qwen3-32B-FP8`) et téléchargée la première fois ; au-delà de 16 milliards de paramètres,
+elle est chargée en 4 bits (QLoRA) pour tenir sur les deux cartes. Seules les couches de l'attention et des MLP sont
+adaptées : c'est ce que vLLM sait appliquer, y compris sur le modèle servi en FP8 ou en 4 bits. Un adaptateur est lié à
+son modèle : après un changement de modèle, entraînez-en un nouveau. Durée indicative : de quelques minutes
+(quelques centaines d'exemples, modèle de 8 milliards) à quelques heures (milliers d'exemples, 32 milliards).
+
+```bash
+sudo ia-lora donnees support /srv/ia/documents/faq.csv     # importe et vérifie les exemples
+sudo ia-lora base                                          # modèle d'origine qui sera entraîné
+sudo ia-lora entrainer support --donnees support --detache # entraînement en arrière-plan
+sudo ia-lora etat                                          # avancement, adaptateurs
+sudo ia-lora activer support                               # servi sous le nom « support »
+```
+
+Fichiers : `/opt/ia/lora/donnees` (jeux d'exemples), `/opt/ia/lora/adaptateurs` (adaptateurs, inclus dans
+`ia-diagnostic`), journal `/var/log/ia/lora.log`.
+
 ## Documents (recherche dans vos fichiers)
 
 Activé par défaut. Deux services tournent sur le processeur, sans prendre de mémoire graphique au modèle, pour environ 5 Go de mémoire vive :
@@ -861,6 +903,44 @@ Activés par défaut. Ils se règlent dans la console, onglet « Optimisation »
 
 ```bash
 sudo ia-services etat
+```
+
+## Outils pour les modèles (MCP)
+
+Le modèle peut consulter vos fichiers, vos agendas et vos bases de données pour répondre, grâce au protocole MCP. Activé par défaut avec un seul dossier partagé, en lecture seule : `/srv/ia/documents`. Les sources se règlent dans la console, onglet « Optimisation », carte « Outils pour les modèles (MCP) ».
+
+Dans Open WebUI, ouvrez le bouton « + » sous la zone de saisie, puis « Outils », et cochez « IA-Station ». Le modèle choisit lui-même l'outil à appeler, par exemple « cherche le devis Dupont dans les factures » ou « qu'ai-je mardi ? ». Les modèles récents (Qwen 3.x, Gemma 4, gpt-oss) s'en servent bien.
+
+| Source | Outils proposés au modèle | Accès |
+|---|---|---|
+| Dossier de la machine | lister, lire (texte, PDF, Word, Excel), chercher par nom ou par contenu | lecture seule, ou lecture et écriture si vous le cochez (jamais de suppression) |
+| Agenda (adresse iCal secrète : Google, Outlook, Nextcloud…) | événements entre deux dates, récurrences comprises | lecture seule |
+| Base de données (SQLite, PostgreSQL, MySQL/MariaDB) | tables et colonnes, requêtes SQL (200 lignes au plus) | lecture seule, garantie par la base elle-même |
+| Autre serveur MCP (HTTP) | ses propres outils | proposé tel quel dans Open WebUI |
+
+Les protections :
+- Le service tourne dans un conteneur `ia-mcp` (127.0.0.1:8300) et n'a accès qu'aux dossiers déclarés. Ceux-ci sont montés en lecture seule, sauf si vous cochez l'écriture.
+- Le conteneur a un système de fichiers en lecture seule, aucun privilège superflu et un jeton exigé à chaque appel.
+- Un lien symbolique ne permet pas de sortir d'un dossier partagé.
+- Les bases sont ouvertes en session de lecture seule (SQLite en mode lecture). Une seule requête est acceptée par appel. Un compte de base en lecture seule reste conseillé.
+- Les adresses d'agenda, les mots de passe des bases et les jetons restent dans `/etc/ia/mcp.json` (lisible par root seulement). La console, le diagnostic et le journal des actions ne les affichent jamais.
+
+**Depuis l'API distante (option)** : cochez « Les proposer aussi par l'API distante ». Les clients MCP comme Claude Desktop, Cursor, VS Code ou n8n se branchent alors sur `https://<machine>/mcp`, avec une clé d'API dans l'en-tête `Authorization: Bearer <clé>`. La clé est la même que pour `/v1`, et la révoquer coupe aussi l'accès aux outils.
+
+```bash
+sudo ia-mcp etat
+```
+```bash
+sudo ia-mcp ajouter dossier factures /srv/partage/factures
+```
+```bash
+sudo ia-mcp ajouter base ventes postgresql://lecteur:motdepasse@localhost/ventes
+```
+```bash
+sudo ia-mcp appliquer
+```
+```bash
+sudo ia-mcp tester
 ```
 
 ## Voix

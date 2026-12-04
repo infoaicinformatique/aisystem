@@ -121,6 +121,7 @@ $(for n in $NIVEAUX; do printf '        limit_req zone=ia_%s burst=%s nodelay;\n
         proxy_send_timeout 3600s;
     }
 
+$(location_mcp)
     location / { return 404 '{"error":{"message":"Seules les routes /v1/ sont disponibles"}}'; }
 EOF
 }
@@ -166,6 +167,7 @@ $(corps_serveur)
 }
 $(bloc_public)
 EOF
+  if grep -q 'location = /mcp' "$SITE"; then chmod 600 "$SITE"; else chmod 644 "$SITE"; fi
   recharger_nginx
   parefeu
   echo "API distante active : https://<adresse>:$IA_API_PORT/v1$( [ "$IA_API_HTTP" = oui ] && echo " (et http://<adresse>:8080/v1)")"

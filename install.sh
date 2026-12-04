@@ -22,7 +22,7 @@ set -Eeuo pipefail
 # Pas de point de retour automatique (crochet apt d'ia-instantane) pendant l'installation
 export IA_SANS_POINT=1
 
-DRY=0 WEBUI=1 STATS=1 PROFIL=equilibre LIMITE_W="" AUTO_REBOOT=0 REPRISE=0 HWE=oui
+DRY=0 OUTILS=0 WEBUI=1 STATS=1 PROFIL=equilibre LIMITE_W="" AUTO_REBOOT=0 REPRISE=0 HWE=oui
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
@@ -33,6 +33,7 @@ while [ $# -gt 0 ]; do
     --limite-puissance) LIMITE_W="${2:?nombre de watts manquant}"; shift ;;
     --redemarrer-auto) AUTO_REBOOT=1 ;;
     --reprise) REPRISE=1 ;;
+    --outils) OUTILS=1 ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "Option inconnue : $1" >&2; exit 1 ;;
   esac
@@ -51,13 +52,15 @@ ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
 [ "${ETAPES_TOTAL:-0}" -gt 0 ] 2>/dev/null || ETAPES_TOTAL=20
 avancement() { # avancement <statut> : en_cours | redemarrage | termine | echec
-  [ "$DRY" = 1 ] && return 0
+  [ "$DRY" = 1 ] || [ "$OUTILS" = 1 ] && return 0
   mkdir -p /var/lib/ia
   local nom=${ETAPE_NOM//\\/\\\\}; nom=${nom//\"/\\\"}
   printf '{"statut": "%s", "etape": "%s", "numero": %d, "total": %d, "maj": %d}\n' \
     "$1" "$nom" "$ETAPE_NUM" "$ETAPES_TOTAL" "$(date +%s)" > /var/lib/ia/installation.json.tmp \
     && mv /var/lib/ia/installation.json.tmp /var/lib/ia/installation.json
 }
+PAQUETS_BASE="curl ca-certificates gnupg git jq pciutils htop btop nvtop python3 python3-venv ubuntu-drivers-common
+  mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode avahi-daemon libnss-mdns python3-yaml"
 etape() {
   printf '\n\033[1;36m==> %s\033[0m\n' "$*"
   ETAPE_NUM=$((ETAPE_NUM + 1)); [ "$ETAPE_NUM" -le "$ETAPES_TOTAL" ] || ETAPES_TOTAL=$ETAPE_NUM
@@ -87,12 +90,13 @@ LIMITE_W="${LIMITE_W:-${IA_LIMITE_W:-}}"
 [ "$REPRISE" = 1 ] && note "Reprise de l'installation apres redemarrage"
 
 banniere() { # message affiche sur l'ecran de connexion de la machine (\4 = son adresse IP)
-  [ "$DRY" = 1 ] && return 0
+  [ "$DRY" = 1 ] || [ "$OUTILS" = 1 ] && return 0
   mkdir -p /etc/issue.d
   printf '%s\n' "IA-Station : $1" "Console d'administration : https://\\4:8443" "" > /etc/issue.d/ia-station.issue
 }
 banniere "installation en cours (suivi : sudo tail -f /var/log/ia-station.log)"
 echec_installation() {
+  [ "$OUTILS" = 1 ] && return 0   # mise a jour des outils : ia-maj-systeme gere l'echec (retour)
   avancement echec || true
   banniere "ECHEC de l installation (voir /var/log/ia-station.log). Nouvel essai au prochain demarrage, ou : sudo /opt/ia-station/install.sh"
   [ -x /usr/local/bin/ia-webhooks ] && /usr/local/bin/ia-webhooks emettre installation.terminee "Installation en échec" \
@@ -105,6 +109,8 @@ etape "Copie d'IA-Station dans /opt/ia-station"
 if [ "$ICI" != /opt/ia-station ]; then
   run mkdir -p /opt/ia-station
   for f in "${SOURCES[@]}"; do run install -m 755 "$ICI/$f" "/opt/ia-station/$f"; done
+  # Version publiee (ISO ou mise a jour des outils)
+  if [ -f "$ICI/VERSION" ]; then run install -m 644 "$ICI/VERSION" /opt/ia-station/VERSION; fi
 fi
 if [ ! -f /etc/ia/station.conf ]; then
   ecrire /etc/ia/station.conf <<EOF
@@ -246,9 +252,32 @@ EOF
 run systemctl daemon-reload
 run systemctl enable ia-console
 # Redemarree seulement si elle a change (sinon les personnes connectees seraient deconnectees)
-if [ "$CONSOLE_CHANGEE" = 1 ] || ! systemctl is-active -q ia-console; then run systemctl restart ia-console; fi
+if [ "${IA_CONSOLE_RELANCE:-oui}" = oui ] && { [ "$CONSOLE_CHANGEE" = 1 ] || ! systemctl is-active -q ia-console; }; then
+  run systemctl restart ia-console
+fi
 if [ -f /root/ia-console-mot-de-passe.txt ]; then
   banniere "installation en cours. Suivi dans la console ; mot de passe initial : sudo cat /root/ia-console-mot-de-passe.txt"
+fi
+
+# Mise a jour des outils seule (ia-maj-systeme --outils) : ni disque, ni noyau, ni pilote, ni Docker,
+# ni modele ; seuls les services d'IA-Station qui tournent en permanence sont relances (quelques secondes)
+if [ "$OUTILS" = 1 ]; then
+  etape "Paquets utiles aux nouveaux outils"
+  # shellcheck disable=SC2086
+  run apt-get install -y -q --no-upgrade $PAQUETS_BASE >/dev/null 2>&1 \
+    || note "Certains paquets n'ont pas pu etre installes (sudo apt-get update, puis nouvel essai)"
+  systemctl is-enabled -q avahi-daemon 2>/dev/null || run systemctl enable --now avahi-daemon 2>/dev/null || true
+  if [ -d /opt/ia/venv ]; then run install -m 755 /opt/ia-station/ia.py /opt/ia/ia.py; fi
+  run systemctl daemon-reload
+  for s in ia-routeur ia-metriques; do
+    if systemctl is-active -q "$s"; then run systemctl restart "$s"; fi
+  done
+  if systemctl is-enabled -q ia-parefeu 2>/dev/null; then
+    run /usr/local/bin/ia-parefeu appliquer --force >/dev/null || note "Pare-feu : regles non rechargees"
+  fi
+  etape "Termine"
+  note "Outils d'IA-Station a jour ($(cat /opt/ia-station/VERSION 2>/dev/null || echo version inconnue))."
+  exit 0
 fi
 
 # ------------------------------------------------------------------ espace disque
@@ -285,9 +314,8 @@ fi
 # ------------------------------------------------------------------ paquets de base
 etape "Paquets de base"
 run apt-get update -q
-run apt-get install -y -q curl ca-certificates gnupg git jq pciutils htop btop nvtop \
-  python3 python3-venv ubuntu-drivers-common mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode \
-  avahi-daemon libnss-mdns python3-yaml
+# shellcheck disable=SC2086
+run apt-get install -y -q $PAQUETS_BASE
 # avahi : la machine repond au nom <machine>.local sur le reseau local (sans toucher a la box)
 run systemctl enable --now avahi-daemon || note "avahi-daemon : nom .local indisponible"
 # tuned : profils d'optimisation systeme maintenus (accelerator-performance pour les GPU)

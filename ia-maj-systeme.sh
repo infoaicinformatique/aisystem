@@ -11,7 +11,10 @@
 #   ia-maj-systeme --sglang     derniere version stable de SGLang (testee s'il est en service)
 #   ia-maj-systeme --services   services annexes : documents (embeddings, reranker) et voix
 #   ia-maj-systeme --materiel   firmwares Linux, microcode AMD, micrologiciels des peripheriques (fwupd)
-#   ia-maj-systeme --tout       tout ce qui precede, dans le bon ordre
+#   ia-maj-systeme --outils [VERSION]  outils et console d'IA-Station (derniere version publiee),
+#                               sans reinstaller : ni le modele, ni vLLM, ni le pilote ne sont touches
+#   ia-maj-systeme --outils-retour     revient aux outils d'avant la derniere mise a jour
+#   ia-maj-systeme --tout       tout ce qui precede, dans le bon ordre (sauf les outils)
 #
 # Le pilote et le noyau ne sont actifs qu'apres un redemarrage : dans ce cas, la mise a jour
 # de vLLM est repoussee (vLLM ne peut pas redemarrer tant que l'ancien pilote est charge).
@@ -155,6 +158,83 @@ maj_sdk() {
   /opt/ia/venv/bin/pip show anthropic | grep -i '^version'
 }
 
+DEPOT=${IA_DEPOT:-infoaicinformatique/aisystem}
+OUTILS=${IA_OUTILS_DIR:-/opt/ia-station}
+PRECEDENT=$DOSSIER/outils-precedent
+
+derniere_version_outils() {
+  curl -sf -m 30 "https://api.github.com/repos/$DEPOT/releases/latest" | jq -r '.tag_name // empty' 2>/dev/null || true
+}
+
+# Relance de la console APRES la fin de cette tache (elle tourne dans le groupe de la console :
+# la relancer tout de suite couperait cette mise a jour en plein milieu)
+relancer_console_plus_tard() {
+  systemctl reset-failed ia-console-relance.service >/dev/null 2>&1 || true
+  systemd-run --quiet --unit=ia-console-relance --on-active=5 /bin/systemctl restart ia-console \
+    || systemctl restart --no-block ia-console
+  echo "La console redemarre dans quelques secondes : rechargez la page et reconnectez-vous."
+}
+
+# installer_outils <dossier> : installe les outils d'un dossier source (install.sh --outils)
+installer_outils() {
+  local avant apres
+  avant=$(sha256sum "$BIN/ia-console" 2>/dev/null | cut -d' ' -f1)
+  IA_CONSOLE_RELANCE=non bash "$1/install.sh" --outils || return 1
+  apres=$(sha256sum "$BIN/ia-console" 2>/dev/null | cut -d' ' -f1)
+  [ "$avant" = "$apres" ] || relancer_console_plus_tard
+}
+
+maj_outils() {
+  etape "Outils d'IA-Station"
+  local version=${1:-} actuelle tmp src f
+  actuelle=$(cat "$OUTILS/VERSION" 2>/dev/null || echo inconnue)
+  [ -n "$version" ] || version=$(derniere_version_outils)
+  [ -n "$version" ] || { echo "Derniere version introuvable sur GitHub ($DEPOT)." >&2; return 1; }
+  [[ "$version" =~ ^[A-Za-z0-9._/-]{1,80}$ ]] || { echo "Version invalide : $version" >&2; return 1; }
+  if [ "$version" = "$actuelle" ] && [ "${IA_FORCER:-non}" != oui ]; then
+    echo "Outils deja a jour ($actuelle)."; return 0
+  fi
+  echo "Version installee : $actuelle ; nouvelle version : $version"
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" RETURN
+  curl -sfL -m 600 -o "$tmp/src.tar.gz" "https://codeload.github.com/$DEPOT/tar.gz/$version" \
+    || { echo "Telechargement impossible : $version" >&2; return 1; }
+  mkdir "$tmp/src"; tar -xzf "$tmp/src.tar.gz" -C "$tmp/src"
+  src=$(dirname "$(find "$tmp/src" -maxdepth 2 -name install.sh | head -1)")
+  [ -f "$src/install.sh" ] || { echo "Archive sans install.sh : refusee." >&2; return 1; }
+  grep -q -- '--outils)' "$src/install.sh" || { echo "La version $version ne sait pas se mettre a jour ainsi : reinstallez." >&2; return 1; }
+  # Rien n'est installe si un seul fichier est casse
+  for f in "$src"/*.sh; do bash -n "$f" || { echo "Fichier invalide : $(basename "$f")" >&2; return 1; }; done
+  PYTHONPYCACHEPREFIX="$tmp/pyc" python3 -m py_compile "$src"/*.py || { echo "Fichier Python invalide." >&2; return 1; }
+  echo "$version" > "$src/VERSION"
+  rm -rf "$PRECEDENT"; cp -a "$OUTILS" "$PRECEDENT"
+  if installer_outils "$src"; then
+    echo "Outils d'IA-Station : $actuelle -> $version (retour possible : ia-maj-systeme --outils-retour)."
+  else
+    echo "Echec de la mise a jour des outils : retour a la version $actuelle." >&2
+    retour_outils >/dev/null 2>&1 || true
+    return 1
+  fi
+}
+
+retour_outils() {
+  etape "Retour aux outils precedents"
+  [ -f "$PRECEDENT/install.sh" ] || { echo "Aucune version precedente des outils." >&2; return 1; }
+  local version tmp
+  version=$(cat "$PRECEDENT/VERSION" 2>/dev/null || echo inconnue)
+  tmp=$(mktemp -d); cp -a "$PRECEDENT/." "$tmp/"
+  if grep -q -- '--outils)' "$tmp/install.sh"; then
+    installer_outils "$tmp" || { rm -rf "$tmp"; return 1; }
+  else
+    # Version d'avant cette fonction : on remet seulement les fichiers d'origine
+    cp -a "$tmp/." "$OUTILS/"
+    echo "Fichiers remis dans $OUTILS ; pour les reinstaller : sudo $OUTILS/install.sh"
+  fi
+  rm -rf "$tmp"
+  echo "Outils revenus a la version $version."
+}
+
 verifier() {
   etape "Recherche des mises a jour"
   apt-get update -q >/dev/null
@@ -166,16 +246,21 @@ verifier() {
   actuel=$(pilote_installe); dispo=$(pilote_dispo)
   [ -n "$dispo" ] && [ "$(branche "$dispo")" -gt "$(branche "$actuel")" ] && pilote_maj=true
   vllm=$("$BIN/ia-maj-vllm" --verifier 2>&1 | tail -1 || true)
+  local outils outils_dispo
+  outils=$(cat "$OUTILS/VERSION" 2>/dev/null || echo inconnue); outils_dispo=$(derniere_version_outils)
   jq -n --arg date "$(date '+%F %H:%M')" --argjson nb "${nb:-0}" --arg paquets "$paquets" \
      --arg sensibles "$sensibles" --arg pilote "${actuel:-aucun}" --arg pilote_dispo "${dispo:-aucun}" --argjson pilote_maj "$pilote_maj" \
-     --arg vllm "$vllm" --argjson redemarrage "$(redemarrage_requis && echo true || echo false)" \
+     --arg vllm "$vllm" --arg outils "$outils" --arg outils_dispo "${outils_dispo:-inconnue}" \
+     --argjson precedent "$([ -f "$PRECEDENT/install.sh" ] && echo true || echo false)" --argjson redemarrage "$(redemarrage_requis && echo true || echo false)" \
      '{date:$date, paquets:{nombre:$nb, liste:($paquets|split("\n")|map(select(length>0))),
                 sensibles:($sensibles|split("\n")|map(select(length>0)))},
        pilote:{installe:$pilote, disponible:$pilote_dispo, nouvelle_branche:$pilote_maj},
-       vllm:$vllm, redemarrage:$redemarrage}' > "$DOSSIER/maj-disponibles.json"
+       vllm:$vllm, redemarrage:$redemarrage,
+       outils:{installe:$outils, disponible:$outils_dispo, precedent:$precedent}}' > "$DOSSIER/maj-disponibles.json"
   echo "Paquets Ubuntu a mettre a jour : ${nb:-0}"
   echo "Pilote NVIDIA : ${actuel:-aucun} (plus recent : ${dispo:-aucun})"
   echo "vLLM : $vllm"
+  echo "Outils d'IA-Station : $outils (derniere publiee : ${outils_dispo:-inconnue})"
 }
 
 case "${1:-}" in
@@ -189,6 +274,8 @@ case "${1:-}" in
   --sglang) maj_sglang ;;
   --services) maj_services ;;
   --materiel) maj_materiel ;;
+  --outils) maj_outils "${2:-}" ;;
+  --outils-retour) retour_outils ;;
   --tout)
     # D'abord ce qui a son propre retour arriere (et dont les images Docker rempliraient le point
     # de retour), puis le point de retour et le systeme, le noyau et le pilote
@@ -197,5 +284,5 @@ case "${1:-}" in
     etape "Termine"
     redemarrage_requis && echo "Redemarrez la machine pour activer le nouveau noyau ou pilote." || echo "Tout est a jour."
     ;;
-  *) sed -n '2,16p' "$0"; exit 1 ;;
+  *) sed -n '2,19p' "$0"; exit 1 ;;
 esac

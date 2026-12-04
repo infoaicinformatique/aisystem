@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py comfyui.Dockerfile ia-mcp.py ia-mcp-serveur.py)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py comfyui.Dockerfile ia-lora.py ia-lora-entrainer.py)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -60,7 +60,7 @@ avancement() { # avancement <statut> : en_cours | redemarrage | termine | echec
     && mv /var/lib/ia/installation.json.tmp /var/lib/ia/installation.json
 }
 PAQUETS_BASE="curl ca-certificates gnupg git jq pciutils htop btop nvtop python3 python3-venv ubuntu-drivers-common
-  mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode avahi-daemon libnss-mdns python3-yaml"
+  mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode avahi-daemon libnss-mdns python3-yaml poppler-utils"
 etape() {
   printf '\n\033[1;36m==> %s\033[0m\n' "$*"
   ETAPE_NUM=$((ETAPE_NUM + 1)); [ "$ETAPE_NUM" -le "$ETAPES_TOTAL" ] || ETAPES_TOTAL=$ETAPE_NUM
@@ -230,8 +230,8 @@ run install -m 755 /opt/ia-station/ia-reseau.py /usr/local/bin/ia-reseau
 run install -m 755 /opt/ia-station/ia-rapport.py /usr/local/bin/ia-rapport
 run install -m 755 /opt/ia-station/ia-images.py /usr/local/bin/ia-images
 run install -D -m 644 /opt/ia-station/comfyui.Dockerfile /usr/local/lib/ia/comfyui.Dockerfile
-run install -m 755 /opt/ia-station/ia-mcp.py /usr/local/bin/ia-mcp
-run install -D -m 644 /opt/ia-station/ia-mcp-serveur.py /usr/local/lib/ia/ia-mcp-serveur.py
+run install -m 755 /opt/ia-station/ia-lora.py /usr/local/bin/ia-lora
+run install -D -m 644 /opt/ia-station/ia-lora-entrainer.py /usr/local/lib/ia/ia-lora-entrainer.py
 if [ ! -f /etc/ia/console.crt ]; then
   # Certificat auto-signe (nom et adresses IP de la machine), partage par la console et l'API
   run /usr/local/bin/ia-api certificat
@@ -529,7 +529,7 @@ EOF
 # HF_TOKEN=hf_...
 EOF
 fi
-run mkdir -p /opt/ia/huggingface/hub /opt/ia/voix /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
+run mkdir -p /opt/ia/huggingface/hub /opt/ia/voix /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /opt/ia/lora/donnees /opt/ia/lora/adaptateurs /var/lib/ia /var/log/ia
 # Mise a niveau d'une installation anterieure : reglages du second moteur
 if [ "$DRY" = 0 ] && [ -f /etc/ia/vllm.conf ] && ! grep -q '^VLLM_MOTEUR=' /etc/ia/vllm.conf; then
   printf '%s\n' 'VLLM_MOTEUR="vllm"' 'SGLANG_IMAGE="lmsysorg/sglang:v0.5.23-cu130"' 'SGLANG_IMAGE_PRECEDENTE=""' 'SGLANG_ARGS_SUP=""' >> /etc/ia/vllm.conf

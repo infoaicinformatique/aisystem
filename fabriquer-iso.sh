@@ -20,7 +20,7 @@ SOURCE=${1:?usage : $0 <ubuntu-24.04.x-live-server-amd64.iso> [sortie.iso]}
 SORTIE=${2:-ia-station-$(date +%Y%m%d).iso}
 ICI="$(cd "$(dirname "$0")" && pwd)"
 FICHIERS=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer.sh ia-maj-vllm.sh
-          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py comfyui.Dockerfile ia-mcp.py ia-mcp-serveur.py
+          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py comfyui.Dockerfile ia-lora.py ia-lora-entrainer.py
           fabriquer-iso.sh README.md)
 command -v xorriso >/dev/null || { echo "xorriso requis : sudo apt install xorriso" >&2; exit 1; }
 [ -f "$SOURCE" ] || { echo "ISO introuvable : $SOURCE" >&2; exit 1; }

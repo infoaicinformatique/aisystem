@@ -124,6 +124,21 @@ if [ "$KV_RAM" != non ]; then
   [ $(( KV_RAM / COPIES )) -ge 4 ] && OPTS+=(--kv-offloading-size $(( KV_RAM / COPIES )) --kv-offloading-backend native)
 fi
 
+# Adaptateurs LoRA (ia-lora) : servis a cote du modele, chacun sous son nom (model: "<nom>"), sans
+# second chargement du modele. Modele principal seulement ; un adaptateur absent est ignore.
+LORA_VOL=()
+if [ -z "${IA_VLLM_INSTANCE:-}" ] && [ -n "${VLLM_LORA:-}" ]; then
+  MODULES=()
+  IFS=, read -ra NOMS_LORA <<< "$VLLM_LORA"
+  for n in "${NOMS_LORA[@]}"; do
+    [ -f "/opt/ia/lora/adaptateurs/$n/adapter_config.json" ] && MODULES+=("$n=/lora/$n")
+  done
+  if [ "${#MODULES[@]}" -gt 0 ]; then
+    LORA_VOL=(-v /opt/ia/lora/adaptateurs:/lora:ro)
+    OPTS+=(--enable-lora --max-lora-rank "${VLLM_LORA_RANG:-64}" --max-loras "${#MODULES[@]}" --lora-modules "${MODULES[@]}")
+  fi
+fi
+
 # NCCL_P2P_DISABLE=1 et --disable-custom-all-reduce : les RTX 5090 (cartes grand public)
 # n'ont ni NVLink ni acces direct d'une carte a l'autre ; les echanges passent par la
 # memoire de l'ordinateur. Sans ces reglages, le demarrage peut rester bloque.
@@ -140,6 +155,7 @@ exec docker run --rm --name "$CONTENEUR" --gpus "$GPUS" --ipc=host \
   -v /opt/ia/cache/vllm:/root/.cache/vllm \
   -v /opt/ia/cache/flashinfer:/root/.cache/flashinfer \
   -v /opt/ia/cache/triton:/root/.triton \
+  "${LORA_VOL[@]}" \
   --entrypoint vllm "$VLLM_IMAGE" serve "$VLLM_MODELE" \
   --host 0.0.0.0 --port 8000 \
   --served-model-name "$NOM_SERVI" \

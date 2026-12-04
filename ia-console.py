@@ -150,7 +150,8 @@ def secret_2fa():
 # ---- journal des actions d'administration (qui a change quoi, et quand)
 CHAMPS_JOURNAL = ("nom", "action", "depot", "moteur", "critere", "type", "active", "limite", "expire", "quota_jour", "quota_mois",
                   "rag", "voix", "docling", "recherche", "code", "heure", "modele", "contexte", "port", "http", "adresse",
-                  "repartition", "speculatif", "kv", "mode", "reflexion", "perte", "conversations", "cles_seulement", "delai")
+                  "repartition", "speculatif", "kv", "mode", "reflexion", "perte", "conversations", "cles_seulement", "delai",
+                  "chemin", "ecriture", "distant")
 
 
 def journaliser(ip, route, donnees, code):
@@ -734,6 +735,7 @@ def configuration():
         "hf_compte": lire_texte(f"{ETAT}/hf-compte"),
         "webui_admin": lire_conf(F_WEBUI_ADMIN),
         "reseau": json_outil("ia-reseau", "etat", "--json", timeout=15),
+        "mcp": json_outil("ia-mcp", "etat", "--json", timeout=30),
         "webhooks": json_outil("ia-webhooks", "liste", "--json", timeout=15) or [],
         "webhooks_evenements": json_outil("ia-webhooks", "evenements", "--json", timeout=15) or [],
         "webhooks_journal": json_outil("ia-webhooks", "journal", "--json", "-n", "20", timeout=15) or [],
@@ -1499,6 +1501,36 @@ class Console(http.server.BaseHTTPRequestHandler):
                 critere = choix(d.get("critere", "equilibre"), ("equilibre", "un_flux", "paralleles"), "Critère")
                 return self.tache("energie", "Réglage de la consommation des cartes",
                                   commande("ia-regler", "--energie", "--perte", perte, "--critere", critere))
+            if url.path == "/api/mcp":
+                action = choix(d.get("action"), ("reglages", "ajouter", "retirer", "tester"), "Action")
+                if action == "tester":
+                    code, sortie, erreurs = lancer_outil("ia-mcp", "tester", timeout=60)
+                    return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+                if action == "reglages":
+                    for args in (("activer" if d.get("actif") else "desactiver",), ("distant", "oui" if d.get("distant") else "non")):
+                        code, sortie, erreurs = lancer_outil("ia-mcp", *args, timeout=30)
+                        if code:
+                            return self.json({"erreur": erreurs or sortie}, 400)
+                elif action == "retirer":
+                    type_ = choix(d.get("type"), ("dossier", "agenda", "base", "externe"), "Type")
+                    nom = motif(d.get("nom"), r"[a-z0-9][a-z0-9_-]{0,31}", "Nom")
+                    code, sortie, erreurs = lancer_outil("ia-mcp", "retirer", type_, nom, timeout=30)
+                    if code:
+                        return self.json({"erreur": erreurs or sortie}, 400)
+                else:
+                    # Adresse d'agenda ou de base, jeton : sur l'entree standard (jamais dans la liste des processus)
+                    entree = {"type": choix(d.get("type"), ("dossier", "agenda", "base", "externe"), "Type"),
+                              "nom": str(d.get("nom") or "").strip().lower(), "ecriture": bool(d.get("ecriture")),
+                              "jeton": str(d.get("jeton") or "").strip()}
+                    entree["chemin" if entree["type"] == "dossier" else "url"] = str(d.get("valeur") or "").strip()
+                    try:
+                        r = subprocess.run(commande("ia-mcp", "ajouter", "--json", "-"), input=json.dumps(entree),
+                                           capture_output=True, text=True, timeout=30)
+                    except (OSError, subprocess.TimeoutExpired) as e:
+                        return self.json({"erreur": str(e)}, 400)
+                    if r.returncode:
+                        return self.json({"erreur": (r.stderr or r.stdout).strip().removeprefix("Erreur : ")}, 400)
+                return self.tache("mcp", "Outils MCP : application des réglages", commande("ia-mcp", "appliquer"))
             if url.path == "/api/vpn/activer":
                 args = ["activer"]
                 adresse = str(d.get("adresse", "")).strip()
@@ -1983,6 +2015,33 @@ PAGE = """<!doctype html>
           <small>Chaque nouveau compte reste en attente jusqu'à ce que l'administrateur le valide (Administration, Utilisateurs). Décoché : seul l'administrateur crée les comptes.</small></label>
         <div class="boutons"><button class="principal">Appliquer</button></div>
       </form>
+      <div class="carte" id="carte-mcp">
+        <h2>Outils pour les modèles (MCP)</h2>
+        <p class="discret">Le modèle peut consulter vos fichiers, vos agendas et vos bases de données pour répondre, en lecture seule (sauf dossier ouvert en écriture). Dans Open WebUI : bouton « + » sous la zone de saisie, Outils, « IA-Station ». Les modèles récents (Qwen 3.x, Gemma 4, gpt-oss) savent s'en servir.</p>
+        <dl id="etat-mcp"></dl>
+        <form id="f-mcp">
+          <label class="case"><input type="checkbox" name="actif"> Activer les outils</label>
+          <label class="case"><input type="checkbox" name="distant"> Les proposer aussi par l'API distante
+            <small>Clients MCP (Claude Desktop, Cursor, VS Code, n8n…) : adresse https://&lt;machine&gt;/mcp, avec une clé d'API (onglet API distante) en en-tête « Authorization: Bearer ».</small></label>
+          <div class="boutons"><button class="principal">Appliquer</button><button type="button" id="mcp-tester">Tester</button></div>
+        </form>
+        <h3>Sources</h3>
+        <div id="liste-mcp"></div>
+        <form id="f-mcp-ajout">
+          <div class="grille">
+            <label>Type<select name="type">
+              <option value="dossier">Dossier de la machine</option><option value="agenda">Agenda (adresse iCal)</option>
+              <option value="base">Base de données</option><option value="externe">Autre serveur MCP</option></select></label>
+            <label>Nom<input name="nom" placeholder="ex. factures" pattern="[a-z0-9][a-z0-9_\\-]{0,31}" required></label>
+            <label id="mcp-libelle-valeur">Chemin<input name="valeur" required autocomplete="off"></label>
+          </div>
+          <label class="case" data-mcp="dossier"><input type="checkbox" name="ecriture"> Autoriser l'écriture
+            <small>Le modèle pourra créer et modifier des fichiers dans ce dossier (jamais en supprimer).</small></label>
+          <label data-mcp="externe" hidden>Jeton (facultatif)<input name="jeton" autocomplete="off"></label>
+          <small id="mcp-aide"></small>
+          <div class="boutons"><button class="principal">Ajouter</button></div>
+        </form>
+      </div>
     </section>
 
     <section id="maj" class="onglet" hidden>
@@ -2757,7 +2816,7 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
-  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes, c.sante); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
@@ -3287,6 +3346,46 @@ $('#f-reseau').addEventListener('submit', e => { e.preventDefault(); const f = e
 $('#btn-reseau-dhcp').onclick = () => actionReseau('dhcp', {}, "Revenir à une adresse donnée par la box ? Elle peut changer : rouvrez ensuite la console par son nom .local et confirmez dans les 5 minutes.");
 $('#btn-reseau-confirmer').onclick = () => actionReseau('confirmer');
 $('#btn-reseau-retour').onclick = () => actionReseau('retour', {}, "Revenir au réglage réseau d'avant ?");
+
+const MCP_AIDE = {
+  dossier: ['Chemin', '/srv/partage', 'Dossier de la machine, par exemple /srv/partage ou /home/marie/Documents. Par défaut, « documents » (/srv/ia/documents) est partagé en lecture seule.'],
+  agenda: ['Adresse iCal secrète', 'https://calendar.google.com/calendar/ical/…/basic.ics', 'Google Agenda : Paramètres de l\'agenda, « Adresse secrète au format iCal ». Outlook : Calendrier, Partager, Publier, lien ICS. Nextcloud : Lien d\'abonnement.'],
+  base: ['Adresse de la base', 'postgresql://lecteur:mdp@serveur/base', 'sqlite:////chemin/base.db, postgresql://utilisateur:mdp@serveur/base ou mysql://utilisateur:mdp@serveur/base. Ouverte en lecture seule ; un compte en lecture seule est conseillé. « localhost » désigne cette machine.'],
+  externe: ['Adresse du serveur MCP', 'https://exemple.fr/mcp', 'Serveur MCP en HTTP (« Streamable HTTP ») : proposé tel quel dans Open WebUI, à côté des outils d\'IA-Station.']};
+function majMcpType() {
+  const f = $('#f-mcp-ajout'), t = f.type.value, [libelle, exemple, aide] = MCP_AIDE[t];
+  $('#mcp-libelle-valeur').firstChild.textContent = libelle; f.valeur.placeholder = exemple; $('#mcp-aide').textContent = aide;
+  f.querySelectorAll('[data-mcp]').forEach(e => e.hidden = e.dataset.mcp !== t);
+}
+$('#f-mcp-ajout').type.onchange = majMcpType; majMcpType();
+function afficherMcp(m) {
+  const carte = $('#carte-mcp'); carte.hidden = !m; if (!m) return;
+  const f = $('#f-mcp');
+  if (!(document.activeElement && f.contains(document.activeElement))) { f.actif.checked = m.actif; f.distant.checked = m.distant; }
+  const service = !m.actif ? ['désactivés', ''] : m.pret ? ['en service', 'etat-ok'] : m.service === 'absent' ? ['arrêté (aucune source ?)', 'etat-att'] : [m.service, 'etat-att'];
+  const lignes = [['Outils', service[0], service[1]]];
+  if (m.outils && m.outils.length) lignes.push(['Proposés au modèle', m.outils.join(', ')]);
+  if (m.actif && m.distant) lignes.push(['Accès distant', `https://${location.hostname}${CONFIG && CONFIG.station.IA_API_PORT && CONFIG.station.IA_API_PORT !== '443' ? ':' + CONFIG.station.IA_API_PORT : ''}/mcp (clé d'API)`]);
+  dl($('#etat-mcp'), lignes);
+  const sources = [...m.dossiers.map(x => ['dossier', x.nom, `${x.chemin} · ${x.ecriture ? 'lecture et écriture' : 'lecture seule'}`]),
+    ...m.agendas.map(x => ['agenda', x.nom, x.url]), ...m.bases.map(x => ['base', x.nom, `${x.type} · ${x.url}`]),
+    ...m.externes.map(x => ['externe', x.nom, x.url + (x.jeton ? ' · jeton' : '')])];
+  const noms = {dossier: 'Dossier', agenda: 'Agenda', base: 'Base', externe: 'Serveur MCP'};
+  const liste = $('#liste-mcp');
+  if (!sources.length) { liste.innerHTML = '<p class="discret">Aucune source : ajoutez un dossier, un agenda ou une base.</p>'; return; }
+  liste.replaceChildren(...sources.map(([type, nom, detail]) => {
+    const ligne = document.createElement('div'); ligne.className = 'cle';
+    const info = document.createElement('span'); info.textContent = `${noms[type]} « ${nom} »`;
+    const det = document.createElement('small'); det.style.display = 'block'; det.textContent = detail; info.append(det);
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'danger petit'; b.textContent = 'Retirer';
+    b.onclick = () => { if (confirm(`Retirer ${noms[type].toLowerCase()} « ${nom} » des outils ?`)) lancerTache(api('/api/mcp', {action: 'retirer', type, nom})); };
+    ligne.append(info, b); return ligne; }));
+}
+formulaire('#f-mcp', '/api/mcp', f => ({action: 'reglages', actif: f.actif.checked, distant: f.distant.checked}));
+$('#mcp-tester').onclick = async () => { try { message((await api('/api/mcp', {action: 'tester'})).message); } catch (e) { message(e.message, true); } };
+$('#f-mcp-ajout').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  lancerTache(api('/api/mcp', {action: 'ajouter', type: f.type.value, nom: f.nom.value.trim(), valeur: f.valeur.value.trim(),
+    ecriture: f.ecriture.checked, jeton: f.jeton.value}).then(r => { f.reset(); majMcpType(); return r; })); });
 
 function afficherWebui(c) {
   const a = c.webui_admin || {}, f = $('#f-webui'), adresse = `http://${location.hostname}:3000`;

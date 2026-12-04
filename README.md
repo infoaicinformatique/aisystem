@@ -26,6 +26,7 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Images (option) | ComfyUI sur la seconde carte : génération (Z-Image Turbo, Qwen-Image) et retouche (Qwen-Image-Edit) dans Open WebUI. |
 | Lecture des documents | Docling : tableaux, colonnes et PDF scannés (OCR en français) lus fidèlement par Open WebUI. |
 | Recherche web | SearXNG, moteur local sans pistage : le modèle cite des pages à jour. |
+| Outils MCP | Le modèle consulte vos fichiers, agendas et bases de données (lecture seule par défaut), dans Open WebUI et, en option, par l'API. |
 | Exécution du code | Bac à sable Jupyter (Python, pandas, graphiques, Excel), sans accès au réseau ni à la machine. |
 | Sauvegarde automatique | Chaque nuit, chiffrée, vers un disque USB, un NAS (SMB), un serveur SFTP ou un stockage S3, avec rotation et alerte. |
 | Accès à distance | VPN WireGuard : téléphone et portable rejoignent la machine depuis l'extérieur (QR code par appareil). |
@@ -222,6 +223,25 @@ sudo ia-materiel maj tout
 sudo ia-materiel maj nvidia firmwares
 ```
 
+### Santé des disques
+
+Les alertes lisent l'état SMART de chaque disque toutes les 30 minutes. La console l'affiche dans l'onglet « Tableau de bord », carte « Disques ».
+
+| Gravité | Cas |
+|---|---|
+| Critique | SMART en échec, avertissement critique du SSD, réserve de cellules épuisée, erreurs de lecture ou secteurs réalloués **en hausse** |
+| Alerte | Usure du SSD à 90 % ou plus, température au-dessus du seuil |
+| Info | Usure à 80 % ou plus, anciennes erreurs stables (une hausse sera signalée) |
+
+Une hausse d'erreurs annonce souvent une panne proche : sauvegardez sans attendre et prévoyez le remplacement du disque.
+
+```bash
+sudo ia-disques etat
+```
+```bash
+sudo ia-disques test court
+```
+
 ## Console web d'administration
 
 Ouvrez `https://<adresse de la machine>:8443`.
@@ -233,7 +253,7 @@ sudo ia-console --definir-mot-de-passe
 
 | Onglet | Contenu |
 |---|---|
-| Tableau de bord | Les 2 cartes (mémoire, utilisation, température, consommation), état de vLLM (version, modèle, requêtes, cache KV), système, mises à jour. |
+| Tableau de bord | Les 2 cartes (mémoire, utilisation, température, consommation), état de vLLM (version, modèle, requêtes, cache KV), système, mises à jour, santé des disques. |
 | Modèle & inférence | Profils prêts à l'emploi ou n'importe quel modèle Hugging Face, contexte, cache KV FP8, mémoire réservée, requêtes simultanées, taille des lots, décodage spéculatif. |
 | Optimisation | Limite de consommation des cartes, options du noyau, swap, arrêt des services inutiles. |
 | Mises à jour | Système Ubuntu, pilote NVIDIA, vLLM, Open WebUI, SDK : une par une ou toutes d'un coup. Réglage de la mise à jour automatique de vLLM. |
@@ -671,12 +691,30 @@ sudo ia-comparer --critere paralleles
 
 Les réglages communs (contexte, mémoire, cache KV, répartition, décodage spéculatif, cache en mémoire vive) sont traduits pour chaque moteur. Les options avancées propres à chacun : `VLLM_ARGS_SUP` et `SGLANG_ARGS_SUP` dans `/etc/ia/vllm.conf`.
 
-## Deux modèles en même temps
+## Deux modèles
 
-Option désactivée par défaut. Elle place un modèle par carte : par exemple le modèle de discussion (`local`) sur la carte 1, et Qwen3 Coder ou Gemma 4 sur la carte 2. Open WebUI propose les deux modèles, et l'API les accepte par leur nom.
+Option désactivée par défaut. Elle ajoute un second modèle à côté du principal (`local`), par exemple Qwen3 Coder pour le code. Open WebUI propose les deux modèles, et l'API les accepte par leur nom. Réglage : console, onglet « Modèle & inférence », carte « Deux modèles ». Si l'un des deux ne démarre pas, la configuration à un seul modèle revient toute seule.
 
-Chaque modèle doit tenir dans 32 Go : versions 4 bits (NVFP4) ou MoE, par exemple les profils `rapide` et `equilibre-4bits`, Gemma 4 26B-A4B, gpt-oss-20b. Console, onglet « Modèle & inférence », carte « Deux modèles en même temps » : choisissez le second modèle parmi ceux installés et son nom. Si l'un des deux ne démarre pas, la configuration à un seul modèle revient toute seule.
+Deux façons de faire :
 
+| | Bascule rapide | Une carte chacun |
+|---|---|---|
+| Cartes | Chaque modèle utilise toutes les cartes | Une carte par modèle |
+| Modèles | N'importe lesquels (même 2 × 60 Go) | Chacun doit tenir dans 32 Go (4 bits, MoE) |
+| En même temps | Non : un seul est éveillé | Oui |
+| Changement | Automatique, en quelques secondes | Aucun |
+
+**Bascule rapide.** Elle repose sur le mode veille de vLLM. Le modèle qui n'est pas demandé garde ses poids en mémoire vive et libère les cartes. Quand une requête demande l'autre modèle, le routeur :
+
+1. attend la fin des réponses en cours ;
+2. endort le modèle actif ;
+3. réveille l'autre, ce qui prend quelques secondes : les poids repassent de la mémoire vive aux cartes.
+
+Les requêtes arrivées pendant ce temps attendent leur tour, sans erreur. Il faut assez de mémoire vive pour le plus gros des deux modèles, plus 16 Go. Le cache des conversations (préfixes) repart de zéro à chaque bascule. La console affiche le modèle éveillé et la durée de la dernière bascule.
+
+```bash
+sudo ia-deux-modeles activer Qwen/Qwen3-Coder-Next-FP8 code 65536 --veille
+```
 ```bash
 sudo ia-deux-modeles activer Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8 code
 ```
@@ -830,6 +868,44 @@ Activés par défaut. Ils se règlent dans la console, onglet « Optimisation »
 
 ```bash
 sudo ia-services etat
+```
+
+## Outils pour les modèles (MCP)
+
+Le modèle peut consulter vos fichiers, vos agendas et vos bases de données pour répondre, grâce au protocole MCP. Activé par défaut avec un seul dossier partagé, en lecture seule : `/srv/ia/documents`. Les sources se règlent dans la console, onglet « Optimisation », carte « Outils pour les modèles (MCP) ».
+
+Dans Open WebUI, ouvrez le bouton « + » sous la zone de saisie, puis « Outils », et cochez « IA-Station ». Le modèle choisit lui-même l'outil à appeler, par exemple « cherche le devis Dupont dans les factures » ou « qu'ai-je mardi ? ». Les modèles récents (Qwen 3.x, Gemma 4, gpt-oss) s'en servent bien.
+
+| Source | Outils proposés au modèle | Accès |
+|---|---|---|
+| Dossier de la machine | lister, lire (texte, PDF, Word, Excel), chercher par nom ou par contenu | lecture seule, ou lecture et écriture si vous le cochez (jamais de suppression) |
+| Agenda (adresse iCal secrète : Google, Outlook, Nextcloud…) | événements entre deux dates, récurrences comprises | lecture seule |
+| Base de données (SQLite, PostgreSQL, MySQL/MariaDB) | tables et colonnes, requêtes SQL (200 lignes au plus) | lecture seule, garantie par la base elle-même |
+| Autre serveur MCP (HTTP) | ses propres outils | proposé tel quel dans Open WebUI |
+
+Les protections :
+- Le service tourne dans un conteneur `ia-mcp` (127.0.0.1:8300) et n'a accès qu'aux dossiers déclarés. Ceux-ci sont montés en lecture seule, sauf si vous cochez l'écriture.
+- Le conteneur a un système de fichiers en lecture seule, aucun privilège superflu et un jeton exigé à chaque appel.
+- Un lien symbolique ne permet pas de sortir d'un dossier partagé.
+- Les bases sont ouvertes en session de lecture seule (SQLite en mode lecture). Une seule requête est acceptée par appel. Un compte de base en lecture seule reste conseillé.
+- Les adresses d'agenda, les mots de passe des bases et les jetons restent dans `/etc/ia/mcp.json` (lisible par root seulement). La console, le diagnostic et le journal des actions ne les affichent jamais.
+
+**Depuis l'API distante (option)** : cochez « Les proposer aussi par l'API distante ». Les clients MCP comme Claude Desktop, Cursor, VS Code ou n8n se branchent alors sur `https://<machine>/mcp`, avec une clé d'API dans l'en-tête `Authorization: Bearer <clé>`. La clé est la même que pour `/v1`, et la révoquer coupe aussi l'accès aux outils.
+
+```bash
+sudo ia-mcp etat
+```
+```bash
+sudo ia-mcp ajouter dossier factures /srv/partage/factures
+```
+```bash
+sudo ia-mcp ajouter base ventes postgresql://lecteur:motdepasse@localhost/ventes
+```
+```bash
+sudo ia-mcp appliquer
+```
+```bash
+sudo ia-mcp tester
 ```
 
 ## Voix

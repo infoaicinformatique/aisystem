@@ -322,6 +322,7 @@ ACTIONS = {
     "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
     "rapport_apercu": ("Rapport de la semaine (aperçu)", commande("ia-rapport", "apercu")),
     "rapport_envoyer": ("Envoi du rapport de la semaine", commande("ia-rapport", "envoyer")),
+    "disques_test": ("Autotest court des disques (SMART)", commande("ia-disques", "test", "court")),
 }
 
 
@@ -726,6 +727,7 @@ def configuration():
         "diagnostics": liste_diagnostics(),
         "sauvegarde_auto": config_sauvegarde_auto(),
         "materiel": json_outil("ia-materiel", "etat", "--json", timeout=30),
+        "disques": json_outil("ia-disques", "etat", "--json", "--cache", "600", timeout=60),
         "claude_distance": json_outil("ia-claude-distance", "etat", "--json", timeout=30),
         "evaluations": json_outil("ia-evaluer", "--historique", "--json") or [],
         "lora": json_outil("ia-lora", "etat", "--json", timeout=20),
@@ -735,6 +737,7 @@ def configuration():
         "hf_compte": lire_texte(f"{ETAT}/hf-compte"),
         "webui_admin": lire_conf(F_WEBUI_ADMIN),
         "reseau": json_outil("ia-reseau", "etat", "--json", timeout=15),
+        "mcp": json_outil("ia-mcp", "etat", "--json", timeout=30),
         "webhooks": json_outil("ia-webhooks", "liste", "--json", timeout=15) or [],
         "webhooks_evenements": json_outil("ia-webhooks", "evenements", "--json", timeout=15) or [],
         "webhooks_journal": json_outil("ia-webhooks", "journal", "--json", "-n", "20", timeout=15) or [],
@@ -1383,6 +1386,9 @@ class Console(http.server.BaseHTTPRequestHandler):
                 if nom == "local":
                     raise Invalide("Nom du modèle : « local » désigne déjà le modèle principal.")
                 ctx = str(entier(d.get("contexte", 32768), 2048, 1048576, "Contexte"))
+                if d.get("mode") == "veille":
+                    return self.tache("deux_modeles", f"Bascule rapide : {depot.split('/')[-1]} en veille",
+                                      commande("ia-deux-modeles", "activer", depot, nom, ctx, "--veille"))
                 return self.tache("deux_modeles", f"Deux modèles : {depot.split('/')[-1]} sur la seconde carte",
                                   commande("ia-deux-modeles", "activer", depot, nom, ctx))
             if url.path == "/api/images":
@@ -1503,6 +1509,36 @@ class Console(http.server.BaseHTTPRequestHandler):
                 critere = choix(d.get("critere", "equilibre"), ("equilibre", "un_flux", "paralleles"), "Critère")
                 return self.tache("energie", "Réglage de la consommation des cartes",
                                   commande("ia-regler", "--energie", "--perte", perte, "--critere", critere))
+            if url.path == "/api/mcp":
+                action = choix(d.get("action"), ("reglages", "ajouter", "retirer", "tester"), "Action")
+                if action == "tester":
+                    code, sortie, erreurs = lancer_outil("ia-mcp", "tester", timeout=60)
+                    return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+                if action == "reglages":
+                    for args in (("activer" if d.get("actif") else "desactiver",), ("distant", "oui" if d.get("distant") else "non")):
+                        code, sortie, erreurs = lancer_outil("ia-mcp", *args, timeout=30)
+                        if code:
+                            return self.json({"erreur": erreurs or sortie}, 400)
+                elif action == "retirer":
+                    type_ = choix(d.get("type"), ("dossier", "agenda", "base", "externe"), "Type")
+                    nom = motif(d.get("nom"), r"[a-z0-9][a-z0-9_-]{0,31}", "Nom")
+                    code, sortie, erreurs = lancer_outil("ia-mcp", "retirer", type_, nom, timeout=30)
+                    if code:
+                        return self.json({"erreur": erreurs or sortie}, 400)
+                else:
+                    # Adresse d'agenda ou de base, jeton : sur l'entree standard (jamais dans la liste des processus)
+                    entree = {"type": choix(d.get("type"), ("dossier", "agenda", "base", "externe"), "Type"),
+                              "nom": str(d.get("nom") or "").strip().lower(), "ecriture": bool(d.get("ecriture")),
+                              "jeton": str(d.get("jeton") or "").strip()}
+                    entree["chemin" if entree["type"] == "dossier" else "url"] = str(d.get("valeur") or "").strip()
+                    try:
+                        r = subprocess.run(commande("ia-mcp", "ajouter", "--json", "-"), input=json.dumps(entree),
+                                           capture_output=True, text=True, timeout=30)
+                    except (OSError, subprocess.TimeoutExpired) as e:
+                        return self.json({"erreur": str(e)}, 400)
+                    if r.returncode:
+                        return self.json({"erreur": (r.stderr or r.stdout).strip().removeprefix("Erreur : ")}, 400)
+                return self.tache("mcp", "Outils MCP : application des réglages", commande("ia-mcp", "appliquer"))
             if url.path == "/api/vpn/activer":
                 args = ["activer"]
                 adresse = str(d.get("adresse", "")).strip()
@@ -1814,6 +1850,9 @@ PAGE = """<!doctype html>
         <div class="carte"><h2>Système</h2><dl id="systeme"></dl></div>
         <div class="carte"><h2>Mises à jour</h2><dl id="resume-maj"></dl>
           <div class="boutons"><button data-onglet-lien="maj">Gérer les mises à jour</button></div></div>
+        <div class="carte"><h2>Disques</h2><dl id="etat-disques"></dl>
+          <p class="discret">Santé lue toutes les 30 minutes (SMART) ; une alerte part dès qu'un disque se dégrade.</p>
+          <div class="boutons"><button data-action="disques_test" data-confirmer="Lancer l'autotest court (2 minutes environ) de chaque disque ? Le résultat apparaît ici à la lecture suivante.">Autotest court</button></div></div>
       </div>
       <div class="carte"><h2>Statistiques</h2>
         <p class="discret">Historique et graphiques Grafana : débit en tokens/s, latences, requêtes, cache, températures, consommation, mémoire des cartes, processeur, réseau. 90 jours conservés.</p>
@@ -1955,11 +1994,15 @@ PAGE = """<!doctype html>
         <div id="evaluations"></div>
       </div>
       <div class="carte" id="carte-deux">
-        <h2>Deux modèles en même temps</h2>
-        <p class="discret">Une carte par modèle : par exemple la discussion (« local ») sur la carte 1 et un modèle de code sur la carte 2. Open WebUI les propose tous les deux et l'API distante les accepte par leur nom. Chaque modèle doit tenir dans 32 Go (versions 4 bits, MoE).</p>
+        <h2>Deux modèles</h2>
+        <p class="discret">Un second modèle à côté du principal (« local »), par exemple un modèle de code. Open WebUI les propose tous les deux et l'API distante les accepte par leur nom.</p>
         <div id="deux-etat"></div>
         <form id="f-deux" class="champs">
-          <label>Second modèle (carte 2)<select name="depot"></select>
+          <fieldset class="champs"><legend>Fonctionnement</legend>
+            <label class="case"><input type="radio" name="mode" value="veille" checked> Bascule rapide : chaque modèle a toutes les cartes, un seul est éveillé ; l'autre attend en mémoire vive et se réveille en quelques secondes quand on le choisit. N'importe quel modèle installé.</label>
+            <label class="case"><input type="radio" name="mode" value="cartes"> Une carte chacun : les deux répondent en même temps ; chacun doit tenir dans 32 Go (versions 4 bits, MoE).</label>
+          </fieldset>
+          <label>Second modèle<select name="depot"></select>
             <small id="aide-deux">Seuls les modèles installés qui tiennent sur une carte sont proposés.</small></label>
           <label>Nom du modèle dans les outils<input name="nom" placeholder="ex. code" pattern="[a-z0-9][a-z0-9._\\-]{0,40}"></label>
           <label>Contexte maximal (tokens)<input name="contexte" type="number" min="2048" step="1024" value="32768"></label>
@@ -2074,6 +2117,33 @@ PAGE = """<!doctype html>
           <small>Chaque nouveau compte reste en attente jusqu'à ce que l'administrateur le valide (Administration, Utilisateurs). Décoché : seul l'administrateur crée les comptes.</small></label>
         <div class="boutons"><button class="principal">Appliquer</button></div>
       </form>
+      <div class="carte" id="carte-mcp">
+        <h2>Outils pour les modèles (MCP)</h2>
+        <p class="discret">Le modèle peut consulter vos fichiers, vos agendas et vos bases de données pour répondre, en lecture seule (sauf dossier ouvert en écriture). Dans Open WebUI : bouton « + » sous la zone de saisie, Outils, « IA-Station ». Les modèles récents (Qwen 3.x, Gemma 4, gpt-oss) savent s'en servir.</p>
+        <dl id="etat-mcp"></dl>
+        <form id="f-mcp">
+          <label class="case"><input type="checkbox" name="actif"> Activer les outils</label>
+          <label class="case"><input type="checkbox" name="distant"> Les proposer aussi par l'API distante
+            <small>Clients MCP (Claude Desktop, Cursor, VS Code, n8n…) : adresse https://&lt;machine&gt;/mcp, avec une clé d'API (onglet API distante) en en-tête « Authorization: Bearer ».</small></label>
+          <div class="boutons"><button class="principal">Appliquer</button><button type="button" id="mcp-tester">Tester</button></div>
+        </form>
+        <h3>Sources</h3>
+        <div id="liste-mcp"></div>
+        <form id="f-mcp-ajout">
+          <div class="grille">
+            <label>Type<select name="type">
+              <option value="dossier">Dossier de la machine</option><option value="agenda">Agenda (adresse iCal)</option>
+              <option value="base">Base de données</option><option value="externe">Autre serveur MCP</option></select></label>
+            <label>Nom<input name="nom" placeholder="ex. factures" pattern="[a-z0-9][a-z0-9_\\-]{0,31}" required></label>
+            <label id="mcp-libelle-valeur">Chemin<input name="valeur" required autocomplete="off"></label>
+          </div>
+          <label class="case" data-mcp="dossier"><input type="checkbox" name="ecriture"> Autoriser l'écriture
+            <small>Le modèle pourra créer et modifier des fichiers dans ce dossier (jamais en supprimer).</small></label>
+          <label data-mcp="externe" hidden>Jeton (facultatif)<input name="jeton" autocomplete="off"></label>
+          <small id="mcp-aide"></small>
+          <div class="boutons"><button class="principal">Ajouter</button></div>
+        </form>
+      </div>
     </section>
 
     <section id="maj" class="onglet" hidden>
@@ -2546,6 +2616,7 @@ PAGE = """<!doctype html>
 
 CSS = """
 [hidden]{display:none!important}
+fieldset.champs{border:0;padding:0;margin:0;min-width:0}fieldset.champs legend{font-weight:600;margin-bottom:4px}
 :root{--fond:#f4f5f7;--carte:#fff;--texte:#1d2330;--discret:#667085;--bord:#e2e5ea;--accent:#2f6fde;
 --accent-texte:#fff;--danger:#c4372d;--ok:#1f8a4c;--attention:#b7791f;--journal:#0f1420;--journal-texte:#d6dbe4}
 @media (prefers-color-scheme:dark){:root{--fond:#0f1218;--carte:#171b23;--texte:#e6e8ec;--discret:#98a1b2;
@@ -2847,7 +2918,7 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
-  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie); afficherLora(c.lora);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
@@ -3241,16 +3312,26 @@ $('#regler-annuler').onclick = async () => {
   try { message((await api('/api/regler', {action: 'annuler'})).message); chargerConfig(); } catch (err) { message(err.message, true); } };
 
 // ---------------------------------------------------------------- deux modeles
-function afficherDeux(d, inv) {
+let DEUX_DERNIER = [null, null, null];
+function afficherDeux(d, inv, sante) {
+  DEUX_DERNIER = [d, inv, sante];
   const f = $('#f-deux'), etat = $('#deux-etat'), actif = d && d.actif;
   $('#deux-desactiver').hidden = !actif;
+  const veille = f.mode.value === 'veille';
   const candidats = ((inv && inv.modeles) || []).filter(m => !m.actuel &&
-    (m.prereglages || []).some(p => (p.reglages || {}).VLLM_REPARTITION === 'dp'));
+    (veille || (m.prereglages || []).some(p => (p.reglages || {}).VLLM_REPARTITION === 'dp')));
   const sel = f.depot, avant = sel.value;
   sel.replaceChildren(...candidats.map(m => { const o = document.createElement('option'); o.value = m.depot;
     o.textContent = `${m.depot} (${m.taille_go} Go)`; return o; }));
   if (avant) sel.value = avant;
-  if (actif) {
+  if (actif && d.mode === 'veille') {
+    const b = ((sante || {}).bascule || {}).derniere;
+    dl(etat, [['Mode', 'bascule rapide (toutes les cartes, un modèle éveillé à la fois)'],
+              ['Principal', `${(d.principal || '').split('/').pop()} · nom « local »${d.eveille === 'local' ? ' · éveillé' : ' · en veille'}`, d.eveille === 'local' ? 'etat-ok' : ''],
+              ['Second', `${d.modele.split('/').pop()} · nom « ${d.nom} »${d.eveille === d.nom ? ' · éveillé' : ' · en veille'}`, d.eveille === d.nom ? 'etat-ok' : ''],
+              ...(b ? [['Dernière bascule', `vers ${b.vers === 'principal' ? '« local »' : '« ' + d.nom + ' »'} en ${String(b.duree_s).replace('.', ',')} s (${b.date})`]] : [])]);
+    f.querySelector('button').textContent = 'Changer le second modèle';
+  } else if (actif) {
     dl(etat, [['Carte 1', `${(d.principal || '').split('/').pop()} · nom « local »`],
               ['Carte 2', `${d.modele.split('/').pop()} · nom « ${d.nom} » · ${d.pret ? 'prêt' : 'pas encore prêt'}`, d.pret ? 'etat-ok' : 'etat-att']]);
     f.querySelector('button').textContent = 'Changer le second modèle';
@@ -3259,14 +3340,19 @@ function afficherDeux(d, inv) {
     f.querySelector('button').textContent = 'Activer les deux modèles';
   }
   const principalUneCarte = ((inv && inv.modeles) || []).some(m => m.actuel && (m.prereglages || []).some(p => (p.reglages || {}).VLLM_REPARTITION === 'dp'));
-  $('#aide-deux').textContent = !principalUneCarte && !actif ? 'Le modèle principal ne tient pas sur une carte : choisissez d\'abord un profil 4 bits (Rapide ou Équilibre 4 bits).'
+  $('#aide-deux').textContent = veille ? (candidats.length ? 'Il faut assez de mémoire vive pour garder le plus gros des deux modèles en veille (sa taille + 16 Go).'
+      : 'Aucun autre modèle installé : téléchargez-en un (Gestion des modèles).')
+    : !principalUneCarte && !actif ? 'Le modèle principal ne tient pas sur une carte : choisissez d\'abord un profil 4 bits (Rapide ou Équilibre 4 bits), ou la bascule rapide.'
     : candidats.length ? 'Seuls les modèles installés qui tiennent sur une carte sont proposés.'
     : 'Aucun autre modèle installé ne tient sur une carte : téléchargez-en un (Gestion des modèles), par exemple Gemma 4 26B-A4B ou gpt-oss-20b.';
-  f.querySelector('button').disabled = !candidats.length || (!principalUneCarte && !actif);
+  f.querySelector('button').disabled = !candidats.length || (!veille && !principalUneCarte && !actif);
 }
 $('#f-deux').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
-  if (!confirm('Placer un modèle par carte ? Les deux moteurs redémarrent (quelques minutes) ; la configuration actuelle revient si l\'un ne démarre pas.')) return;
-  lancerTache(api('/api/deux-modeles', {action: 'activer', depot: f.depot.value, nom: f.nom.value, contexte: f.contexte.value})); });
+  const texte = f.mode.value === 'veille' ? 'Charger le second modèle en veille ? Les deux moteurs redémarrent (quelques minutes) ; ensuite, choisir l\'un ou l\'autre dans Open WebUI ou l\'API le réveille en quelques secondes.'
+    : 'Placer un modèle par carte ? Les deux moteurs redémarrent (quelques minutes) ; la configuration actuelle revient si l\'un ne démarre pas.';
+  if (!confirm(texte)) return;
+  lancerTache(api('/api/deux-modeles', {action: 'activer', mode: f.mode.value, depot: f.depot.value, nom: f.nom.value, contexte: f.contexte.value})); });
+document.querySelectorAll('#f-deux [name=mode]').forEach(r => r.onchange = () => afficherDeux(...DEUX_DERNIER));
 $('#deux-desactiver').onclick = () => {
   if (!confirm('Revenir à un seul modèle réparti sur les deux cartes ?')) return;
   lancerTache(api('/api/deux-modeles', {action: 'desactiver'})); };
@@ -3447,6 +3533,46 @@ $('#btn-reseau-dhcp').onclick = () => actionReseau('dhcp', {}, "Revenir à une a
 $('#btn-reseau-confirmer').onclick = () => actionReseau('confirmer');
 $('#btn-reseau-retour').onclick = () => actionReseau('retour', {}, "Revenir au réglage réseau d'avant ?");
 
+const MCP_AIDE = {
+  dossier: ['Chemin', '/srv/partage', 'Dossier de la machine, par exemple /srv/partage ou /home/marie/Documents. Par défaut, « documents » (/srv/ia/documents) est partagé en lecture seule.'],
+  agenda: ['Adresse iCal secrète', 'https://calendar.google.com/calendar/ical/…/basic.ics', 'Google Agenda : Paramètres de l\'agenda, « Adresse secrète au format iCal ». Outlook : Calendrier, Partager, Publier, lien ICS. Nextcloud : Lien d\'abonnement.'],
+  base: ['Adresse de la base', 'postgresql://lecteur:mdp@serveur/base', 'sqlite:////chemin/base.db, postgresql://utilisateur:mdp@serveur/base ou mysql://utilisateur:mdp@serveur/base. Ouverte en lecture seule ; un compte en lecture seule est conseillé. « localhost » désigne cette machine.'],
+  externe: ['Adresse du serveur MCP', 'https://exemple.fr/mcp', 'Serveur MCP en HTTP (« Streamable HTTP ») : proposé tel quel dans Open WebUI, à côté des outils d\'IA-Station.']};
+function majMcpType() {
+  const f = $('#f-mcp-ajout'), t = f.type.value, [libelle, exemple, aide] = MCP_AIDE[t];
+  $('#mcp-libelle-valeur').firstChild.textContent = libelle; f.valeur.placeholder = exemple; $('#mcp-aide').textContent = aide;
+  f.querySelectorAll('[data-mcp]').forEach(e => e.hidden = e.dataset.mcp !== t);
+}
+$('#f-mcp-ajout').type.onchange = majMcpType; majMcpType();
+function afficherMcp(m) {
+  const carte = $('#carte-mcp'); carte.hidden = !m; if (!m) return;
+  const f = $('#f-mcp');
+  if (!(document.activeElement && f.contains(document.activeElement))) { f.actif.checked = m.actif; f.distant.checked = m.distant; }
+  const service = !m.actif ? ['désactivés', ''] : m.pret ? ['en service', 'etat-ok'] : m.service === 'absent' ? ['arrêté (aucune source ?)', 'etat-att'] : [m.service, 'etat-att'];
+  const lignes = [['Outils', service[0], service[1]]];
+  if (m.outils && m.outils.length) lignes.push(['Proposés au modèle', m.outils.join(', ')]);
+  if (m.actif && m.distant) lignes.push(['Accès distant', `https://${location.hostname}${CONFIG && CONFIG.station.IA_API_PORT && CONFIG.station.IA_API_PORT !== '443' ? ':' + CONFIG.station.IA_API_PORT : ''}/mcp (clé d'API)`]);
+  dl($('#etat-mcp'), lignes);
+  const sources = [...m.dossiers.map(x => ['dossier', x.nom, `${x.chemin} · ${x.ecriture ? 'lecture et écriture' : 'lecture seule'}`]),
+    ...m.agendas.map(x => ['agenda', x.nom, x.url]), ...m.bases.map(x => ['base', x.nom, `${x.type} · ${x.url}`]),
+    ...m.externes.map(x => ['externe', x.nom, x.url + (x.jeton ? ' · jeton' : '')])];
+  const noms = {dossier: 'Dossier', agenda: 'Agenda', base: 'Base', externe: 'Serveur MCP'};
+  const liste = $('#liste-mcp');
+  if (!sources.length) { liste.innerHTML = '<p class="discret">Aucune source : ajoutez un dossier, un agenda ou une base.</p>'; return; }
+  liste.replaceChildren(...sources.map(([type, nom, detail]) => {
+    const ligne = document.createElement('div'); ligne.className = 'cle';
+    const info = document.createElement('span'); info.textContent = `${noms[type]} « ${nom} »`;
+    const det = document.createElement('small'); det.style.display = 'block'; det.textContent = detail; info.append(det);
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'danger petit'; b.textContent = 'Retirer';
+    b.onclick = () => { if (confirm(`Retirer ${noms[type].toLowerCase()} « ${nom} » des outils ?`)) lancerTache(api('/api/mcp', {action: 'retirer', type, nom})); };
+    ligne.append(info, b); return ligne; }));
+}
+formulaire('#f-mcp', '/api/mcp', f => ({action: 'reglages', actif: f.actif.checked, distant: f.distant.checked}));
+$('#mcp-tester').onclick = async () => { try { message((await api('/api/mcp', {action: 'tester'})).message); } catch (e) { message(e.message, true); } };
+$('#f-mcp-ajout').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  lancerTache(api('/api/mcp', {action: 'ajouter', type: f.type.value, nom: f.nom.value.trim(), valeur: f.valeur.value.trim(),
+    ecriture: f.ecriture.checked, jeton: f.jeton.value}).then(r => { f.reset(); majMcpType(); return r; })); });
+
 function afficherWebui(c) {
   const a = c.webui_admin || {}, f = $('#f-webui'), adresse = `http://${location.hostname}:3000`;
   f.hidden = (c.station.IA_WEBUI || 'oui') !== 'oui';
@@ -3474,6 +3600,22 @@ function afficherMateriel(m) {
   if ((m.firmwares_manquants || []).length) lignes.push(['Firmwares manquants', m.firmwares_manquants.join(' ; '), 'etat-ko']);
   dl($('#etat-materiel'), lignes);
   $('#lien-asrock').href = m.page_asrock;
+}
+
+function afficherDisques(d) {
+  if (!d) return;
+  if (!d.disponible) { dl($('#etat-disques'), [['SMART', d.message || 'indisponible', 'etat-att']]); return; }
+  const rang = {critique: 3, alerte: 2, info: 1};
+  dl($('#etat-disques'), d.disques.flatMap(x => {
+    const pire = Math.max(0, ...(x.problemes || []).map(p => rang[p.gravite] || 0));
+    const infos = [`${x.capacite_go} Go ${x.type.toUpperCase()}`];
+    if (x.usure != null) infos.push(`usure ${x.usure} %`);
+    if (x.temperature != null) infos.push(`${x.temperature} °C`);
+    if (x.ecrit_to != null) infos.push(`${x.ecrit_to} To écrits`);
+    const sante = x.smart_ok === false ? 'EN ÉCHEC' : pire >= 2 ? 'à surveiller' : 'bon état';
+    return [[`${x.disque}`, `${x.modele} : ${sante} (${infos.join(', ')})`, pire >= 3 || x.smart_ok === false ? 'etat-ko' : pire === 2 ? 'etat-att' : 'etat-ok'],
+      ...(x.problemes || []).map(p => ['', p.texte, p.gravite === 'info' ? '' : p.gravite === 'alerte' ? 'etat-att' : 'etat-ko'])];
+  }));
 }
 
 $('#f-materiel-maj').addEventListener('submit', e => { e.preventDefault(); const f = e.target;

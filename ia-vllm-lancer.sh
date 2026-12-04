@@ -105,6 +105,19 @@ case "$SPEC" in
 esac
 # Ordonnancement asynchrone : actif par defaut depuis vLLM 0.14 ; « non » le coupe
 [ "${VLLM_ASYNC:-auto}" = non ] && OPTS+=(--no-async-scheduling)
+# Mode veille (option « deux modeles », bascule) : les deux modeles occupent toutes les cartes, un seul
+# est eveille ; l'autre garde ses poids en memoire vive et se reveille en quelques secondes (le routeur
+# s'en charge selon le modele demande). Avant de demarrer, cette instance endort l'autre pour avoir
+# toute la memoire des cartes.
+VEILLE_ENV=()
+if [ "${VLLM_VEILLE:-non}" = oui ]; then
+  OPTS+=(--enable-sleep-mode)
+  VEILLE_ENV=(-e VLLM_SERVER_DEV_MODE=1)
+  AUTRE=8001; [ "$PORT_HOTE" = 8001 ] && AUTRE=8000
+  if curl -sf -m 5 "http://127.0.0.1:$AUTRE/is_sleeping" 2>/dev/null | grep -q '"is_sleeping": *false'; then
+    curl -sf -m 180 -X POST "http://127.0.0.1:$AUTRE/sleep?level=1" >/dev/null 2>&1 || true
+  fi
+fi
 # Taille en Go : totale pour un modele coupe ; avec une copie par carte, chaque copie a sa part.
 if [ "$KV_RAM" != non ]; then
   COPIES=1; [ "$DP" = 1 ] && COPIES=$CARTES
@@ -137,7 +150,7 @@ exec docker run --rm --name "$CONTENEUR" --gpus "$GPUS" --ipc=host \
   --ulimit memlock=-1 --ulimit stack=67108864 \
   -p "127.0.0.1:$PORT_HOTE:8000" \
   -e NCCL_P2P_DISABLE=1 \
-  "${ENV_FICHIER[@]}" \
+  "${ENV_FICHIER[@]}" "${VEILLE_ENV[@]}" \
   -v /opt/ia/huggingface:/root/.cache/huggingface \
   -v /opt/ia/cache/vllm:/root/.cache/vllm \
   -v /opt/ia/cache/flashinfer:/root/.cache/flashinfer \

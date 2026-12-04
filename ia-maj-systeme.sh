@@ -12,7 +12,9 @@
 #   ia-maj-systeme --services   services annexes : documents (embeddings, reranker), voix, images
 #   ia-maj-systeme --materiel   firmwares Linux, microcode AMD, micrologiciels des peripheriques (fwupd)
 #   ia-maj-systeme --outils [VERSION]  outils et console d'IA-Station (derniere version publiee),
-#                               sans reinstaller : ni le modele, ni vLLM, ni le pilote ne sont touches
+#                               sans reinstaller : ni le modele, ni vLLM, ni le pilote ne sont touches ;
+#                               sans VERSION, jamais vers plus ancien que les outils installes (par
+#                               exemple un commit plus recent que la derniere version publiee)
 #   ia-maj-systeme --outils-retour     revient aux outils d'avant la derniere mise a jour
 #   ia-maj-systeme --tout       tout ce qui precede, dans le bon ordre (sauf les outils)
 #
@@ -207,6 +209,16 @@ derniere_version_outils() {
   curl -sf -m 30 "https://api.github.com/repos/$DEPOT/releases/latest" | jq -r '.tag_name // empty' 2>/dev/null || true
 }
 
+# position_outils <installee> <publiee> : ou en sont les outils installes par rapport a la version publiee,
+# d'apres l'historique du depot : behind (plus anciens), identical (meme code), ahead (plus recents),
+# diverged (autre branche) ou inconnu (GitHub injoignable, version introuvable)
+position_outils() {
+  local p=""
+  [[ "$1" =~ ^[A-Za-z0-9._/-]{1,80}$ ]] && [[ "$2" =~ ^[A-Za-z0-9._/-]{1,80}$ ]] \
+    && p=$(curl -sf -m 30 "https://api.github.com/repos/$DEPOT/compare/$2...$1" | jq -r '.status // empty' 2>/dev/null || true)
+  case "$p" in behind|identical|ahead|diverged) echo "$p" ;; *) echo inconnu ;; esac
+}
+
 # Relance de la console APRES la fin de cette tache (elle tourne dans le groupe de la console :
 # la relancer tout de suite couperait cette mise a jour en plein milieu)
 relancer_console_plus_tard() {
@@ -235,13 +247,33 @@ noter_outils() {
 
 maj_outils() {
   etape "Outils d'IA-Station"
-  local version=${1:-} actuelle tmp src f
+  local version=${1:-} actuelle tmp src f demandee
   actuelle=$(cat "$OUTILS/VERSION" 2>/dev/null || echo inconnue)
-  [ -n "$version" ] || version=$(derniere_version_outils)
+  if [ -n "$version" ]; then
+    demandee=oui
+  else
+    demandee=non; version=$(derniere_version_outils)
+  fi
   [ -n "$version" ] || { echo "Derniere version introuvable sur GitHub ($DEPOT)." >&2; return 1; }
   [[ "$version" =~ ^[A-Za-z0-9._/-]{1,80}$ ]] || { echo "Version invalide : $version" >&2; return 1; }
   if [ "$version" = "$actuelle" ] && [ "${IA_FORCER:-non}" != oui ]; then
     echo "Outils deja a jour ($actuelle)."; return 0
+  fi
+  # Sans version demandee : jamais vers plus ancien que les outils installes (un commit plus recent que
+  # la derniere version publiee, installe avec --outils <commit>, serait sinon remplace sans prevenir)
+  if [ "$demandee" = non ] && [ "$actuelle" != inconnue ] && [ "${IA_FORCER:-non}" != oui ]; then
+    case "$(position_outils "$actuelle" "$version")" in
+      identical) echo "Outils deja a jour ($actuelle, meme code que $version)."; return 0 ;;
+      ahead) echo "Outils installes ($actuelle) plus recents que la derniere version publiee ($version) : rien a faire."
+             echo "Pour revenir quand meme a la version publiee : sudo ia-maj-systeme --outils $version"; return 0 ;;
+      diverged) echo "Outils installes ($actuelle) d'une autre branche que la derniere version publiee ($version) : rien a faire."
+                echo "Pour installer la version publiee : sudo ia-maj-systeme --outils $version"; return 0 ;;
+      inconnu) if ! [[ "$actuelle" =~ ^v[0-9] ]]; then
+                 echo "Impossible de comparer les outils installes ($actuelle) a la derniere version publiee ($version) :" >&2
+                 echo "rien n'est change. Pour l'installer quand meme : sudo ia-maj-systeme --outils $version" >&2
+                 return 1
+               fi ;;
+    esac
   fi
   echo "Version installee : $actuelle ; nouvelle version : $version"
   tmp=$(mktemp -d)
@@ -299,19 +331,27 @@ verifier() {
   vllm=$("$BIN/ia-maj-vllm" --verifier 2>&1 | tail -1 || true)
   local outils outils_dispo
   outils=$(cat "$OUTILS/VERSION" 2>/dev/null || echo inconnue); outils_dispo=$(derniere_version_outils)
+  # La version publiee n'est « nouvelle » que si les outils installes sont plus anciens
+  outils_nouvelle=false
+  if [ -n "$outils_dispo" ] && [ "$outils_dispo" != "$outils" ]; then
+    case "$(position_outils "$outils" "$outils_dispo")" in
+      behind) outils_nouvelle=true ;;
+      inconnu) [[ "$outils" =~ ^v[0-9] ]] || [ "$outils" = inconnue ] && outils_nouvelle=true ;;
+    esac
+  fi
   jq -n --arg date "$(date '+%F %H:%M')" --argjson nb "${nb:-0}" --arg paquets "$paquets" \
      --arg sensibles "$sensibles" --arg pilote "${actuel:-aucun}" --arg pilote_dispo "${dispo:-aucun}" --argjson pilote_maj "$pilote_maj" \
-     --arg vllm "$vllm" --arg outils "$outils" --arg outils_dispo "${outils_dispo:-inconnue}" \
+     --arg vllm "$vllm" --arg outils "$outils" --arg outils_dispo "${outils_dispo:-inconnue}" --argjson outils_nouvelle "$outils_nouvelle" \
      --argjson precedent "$([ -f "$PRECEDENT/install.sh" ] && echo true || echo false)" --argjson redemarrage "$(redemarrage_requis && echo true || echo false)" \
      '{date:$date, paquets:{nombre:$nb, liste:($paquets|split("\n")|map(select(length>0))),
                 sensibles:($sensibles|split("\n")|map(select(length>0)))},
        pilote:{installe:$pilote, disponible:$pilote_dispo, nouvelle_branche:$pilote_maj},
        vllm:$vllm, redemarrage:$redemarrage,
-       outils:{installe:$outils, disponible:$outils_dispo, precedent:$precedent}}' > "$DOSSIER/maj-disponibles.json"
+       outils:{installe:$outils, disponible:$outils_dispo, nouvelle:$outils_nouvelle, precedent:$precedent}}' > "$DOSSIER/maj-disponibles.json"
   echo "Paquets Ubuntu a mettre a jour : ${nb:-0}"
   echo "Pilote NVIDIA : ${actuel:-aucun} (plus recent : ${dispo:-aucun})"
   echo "vLLM : $vllm"
-  echo "Outils d'IA-Station : $outils (derniere publiee : ${outils_dispo:-inconnue})"
+  echo "Outils d'IA-Station : $outils (derniere publiee : ${outils_dispo:-inconnue}$([ "$outils_nouvelle" = true ] && echo ", a installer"))"
 }
 
 case "${1:-}" in

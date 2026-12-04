@@ -2935,9 +2935,10 @@ async function rafraichir() {
     ['Dernière recherche', dispo ? dispo.date : 'jamais']];
   dl($('#resume-maj'), lignesMaj);
   const o = dispo && dispo.outils;
+  // « nouvelle » calcule par ia-maj-systeme (historique du depot) ; ancien fichier : simple comparaison
+  const nouvelleOutils = x => !!x && (typeof x.nouvelle === 'boolean' ? x.nouvelle : x.disponible !== 'inconnue' && x.disponible !== x.installe);
   dl($('#etat-outils'), [['Installée', o ? o.installe : '?'],
-    ['Publiée', o ? o.disponible + (o.disponible !== 'inconnue' && o.disponible !== o.installe ? ' (nouvelle)' : '') : 'non vérifié',
-      o && o.disponible !== 'inconnue' && o.disponible !== o.installe ? 'etat-att' : '']]);
+    ['Publiée', o ? o.disponible + (nouvelleOutils(o) ? ' (nouvelle)' : '') : 'non vérifié', nouvelleOutils(o) ? 'etat-att' : '']]);
   $('#btn-outils-retour').hidden = !(o && o.precedent);
   dl($('#detail-maj'), [...lignesMaj, ['vLLM (nouvelle version)', dispo ? dispo.vllm : null]]);
   afficherRecette(e.recette); afficherInstantane(e.instantane); afficherAlertes(e.alertes);

@@ -157,7 +157,7 @@ def secret_2fa():
 
 # ---- journal des actions d'administration (qui a change quoi, et quand)
 CHAMPS_JOURNAL = ("nom", "action", "depot", "moteur", "critere", "type", "active", "limite", "expire", "quota_jour", "quota_mois",
-                  "rag", "voix", "docling", "recherche", "code", "heure", "modele", "contexte", "port", "http", "adresse",
+                  "rag", "rag_gpu", "voix", "docling", "recherche", "code", "heure", "modele", "contexte", "port", "http", "adresse",
                   "repartition", "speculatif", "kv", "mode", "reflexion", "perte", "conversations", "cles_seulement", "delai",
                   "donnees", "epoques", "rang", "chemin", "ecriture", "distant", "domaine", "dns")
 
@@ -1476,11 +1476,17 @@ class Console(http.server.BaseHTTPRequestHandler):
                 ecrire_conf(F_STATION, {"IA_WEBUI_INSCRIPTIONS": choix(d.get("inscriptions"), OUI_NON, "Inscriptions")})
                 return self.tache("services", "Réglage d'Open WebUI", commande("ia-services", "webui"))
             if url.path == "/api/config/services":
+                rag_gpu = choix(d.get("rag_gpu", "non"), OUI_NON, "Documents sur les cartes graphiques")
                 ecrire_conf(F_STATION, {"IA_RAG": choix(d.get("rag"), OUI_NON, "Documents"),
                                         "IA_VOIX": choix(d.get("voix"), OUI_NON, "Voix"),
                                         "IA_DOCLING": choix(d.get("docling", "oui"), OUI_NON, "Lecture des documents"),
                                         "IA_RECHERCHE_WEB": choix(d.get("recherche", "oui"), OUI_NON, "Recherche web"),
                                         "IA_CODE": choix(d.get("code", "oui"), OUI_NON, "Exécution du code")})
+                # Cartes graphiques : ia-services enregistre le choix lui-meme (moteur redemarre et verifie,
+                # retour a l'etat d'avant en cas d'echec)
+                if rag_gpu != (lire_conf(F_STATION).get("IA_RAG_GPU") or "non"):
+                    return self.tache("services", "Services annexes (documents sur les cartes graphiques : " + rag_gpu + ")",
+                                      commande("ia-services", "rag-gpu", rag_gpu, "--appliquer"))
                 return self.tache("services", "Services annexes (documents, voix)", commande("ia-services", "appliquer"))
             if url.path == "/api/sauvegarde-auto/config":
                 modifs = valider_sauvegarde_auto(d)
@@ -2195,9 +2201,11 @@ PAGE = """<!doctype html>
       </form>
       <form id="f-services" class="carte">
         <h2>Documents, recherche, code et voix</h2>
-        <p class="discret">Services locaux, sur le processeur : ils ne prennent pas de mémoire graphique au modèle. Open WebUI est réglé automatiquement pour s'en servir, et l'API distante les propose.</p>
+        <p class="discret">Services locaux, sur le processeur : ils ne prennent pas de mémoire graphique au modèle (sauf l'option « sur les cartes graphiques » ci-dessous). Open WebUI est réglé automatiquement pour s'en servir, et l'API distante les propose.</p>
         <label class="case"><input type="checkbox" name="rag"> Recherche dans les documents (embeddings et reranker)
           <small>Qwen3-Embedding et bge-reranker-v2-m3, multilingues : bien meilleurs que le modèle intégré d'Open WebUI pour retrouver un passage dans vos PDF et bases de connaissances. Environ 5 Go de mémoire vive. Après le premier passage, réindexez les bases de connaissances existantes (Open WebUI, Administration, Documents).</small></label>
+        <label class="case retrait"><input type="checkbox" name="rag_gpu"> … sur les cartes graphiques (indexation bien plus rapide)
+          <small>Pour indexer beaucoup de documents (des milliers de fichiers) : embeddings sur la première carte, reranker sur la seconde. <strong>Le modèle de texte cède 3 Go par carte</strong> (un peu moins de contexte en mémoire graphique) : il est redémarré et vérifié, et tout revient comme avant s'il ne répond plus ou si les services ne démarrent pas sur les cartes. Mêmes modèles, mêmes adresses : les index existants restent valables, sans réindexation. Mettez l'indexation en pause pendant la bascule (quelques minutes).</small></label>
         <label class="case"><input type="checkbox" name="docling"> Lecture fine des documents (Docling)
           <small>Tableaux, colonnes, titres et PDF scannés (reconnaissance du texte en français) : les réponses sur vos documents s'appuient sur un texte fidèle. Environ 3 à 6 Go de mémoire vive pendant la lecture.</small></label>
         <label class="case"><input type="checkbox" name="recherche"> Recherche web (SearXNG)
@@ -2770,6 +2778,7 @@ label{display:block;margin:0 0 14px;font-weight:550}
 input,select{display:block;width:100%;margin-top:5px;padding:8px 10px;border:1px solid var(--bord);border-radius:8px;background:var(--fond);color:var(--texte);font:inherit}
 label.case{display:grid;grid-template-columns:auto 1fr;column-gap:10px;align-items:start}
 label.case input{width:auto;margin-top:4px}label.case small{grid-column:2}
+label.case.retrait{margin-left:26px}
 .champs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:0 18px}
 button{padding:8px 14px;border-radius:8px;border:1px solid var(--bord);background:var(--carte);color:var(--texte);cursor:pointer;font:inherit}
 button:hover{border-color:var(--accent)}button.principal{background:var(--accent);border-color:var(--accent);color:var(--accent-texte)}
@@ -3618,14 +3627,18 @@ $('#f-lora').addEventListener('submit', e => { e.preventDefault(); const f = e.t
 function afficherServices(c) {
   const s = c.station, sv = c.services || {}, sante = c.sante || {}, f = $('#f-services');
   f.rag.checked = (s.IA_RAG || 'oui') === 'oui'; f.voix.checked = s.IA_VOIX === 'oui';
+  f.rag_gpu.checked = s.IA_RAG_GPU === 'oui';
   f.docling.checked = (s.IA_DOCLING || 'oui') === 'oui'; f.recherche.checked = (s.IA_RECHERCHE_WEB || 'oui') === 'oui';
   f.code.checked = (s.IA_CODE || 'oui') === 'oui';
   const texte = x => ({pret: 'prêt', running: 'démarrage (téléchargement du modèle ?)', absent: 'arrêté', exited: 'arrêté (erreur)',
     restarting: 'redémarre en boucle'})[x] || x || '?';
   const cls = x => x === 'pret' ? 'etat-ok' : (x === 'absent' ? '' : 'etat-att');
+  const ou = (x, m) => x === 'absent' || !m ? '' : (m === 'graphique' ? ' · carte graphique' : ' · processeur');
   dl($('#etat-services'), [
     ['Routeur local', c.sante ? 'en service' : 'injoignable (systemctl status ia-routeur)', c.sante ? 'etat-ok' : 'etat-ko'],
-    ['Embeddings', texte(sv.embeddings), cls(sv.embeddings)], ['Reranker', texte(sv.reranker), cls(sv.reranker)],
+    ['Embeddings', texte(sv.embeddings) + ou(sv.embeddings, sv.embeddings_materiel), cls(sv.embeddings)],
+    ['Reranker', texte(sv.reranker) + ou(sv.reranker, sv.reranker_materiel), cls(sv.reranker)],
+    ...(sv.rag_repli ? [['Cartes graphiques', 'démarrage impossible : services sur le processeur (docker logs ia-embeddings)', 'etat-att']] : []),
     ['Lecture (Docling)', texte(sv.docling_service), cls(sv.docling_service)],
     ['Recherche web', texte(sv.recherche_service), cls(sv.recherche_service)],
     ['Bac à sable du code', texte(sv.code_service), cls(sv.code_service)],
@@ -3715,7 +3728,7 @@ function afficherWebui(c) {
     ['Mot de passe', a.MOT_DE_PASSE ? a.MOT_DE_PASSE + ' (à changer après la première connexion)' : '—']]);
 }
 formulaire('#f-webui', '/api/webui/inscriptions', f => ({inscriptions: ouiNon(f.inscriptions.checked)}));
-formulaire('#f-services', '/api/config/services', f => ({rag: ouiNon(f.rag.checked), voix: ouiNon(f.voix.checked),
+formulaire('#f-services', '/api/config/services', f => ({rag: ouiNon(f.rag.checked), rag_gpu: ouiNon(f.rag_gpu.checked), voix: ouiNon(f.voix.checked),
   docling: ouiNon(f.docling.checked), recherche: ouiNon(f.recherche.checked), code: ouiNon(f.code.checked)}));
 
 // ---------------------------------------------------------------- materiel

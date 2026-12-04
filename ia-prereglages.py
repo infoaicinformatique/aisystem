@@ -29,6 +29,7 @@ import sys
 
 HUB = os.environ.get("IA_HF_HUB", "/opt/ia/huggingface/hub")
 CONF = os.environ.get("IA_VLLM_CONF", "/etc/ia/vllm.conf")
+STATION = os.environ.get("IA_STATION_CONF", "/etc/ia/station.conf")
 BIN = os.environ.get("IA_BIN", "/usr/local/bin")
 GIO = 1024 ** 3
 # Memoire que vLLM garde par carte en plus des poids et du cache KV : activations, graphes CUDA, NCCL
@@ -58,10 +59,10 @@ TITRES = {
 }
 
 
-def lire_conf():
+def lire_conf(chemin=None):
     valeurs = {}
     try:
-        with open(CONF, encoding="utf-8") as f:
+        with open(chemin or CONF, encoding="utf-8") as f:
             for ligne in f:
                 ligne = ligne.strip()
                 if ligne and not ligne.startswith("#") and "=" in ligne:
@@ -234,8 +235,19 @@ def arrondi(x, pas=1024):
     return int(x // pas * pas)
 
 
+def part_documents(memoires):
+    """Part de chaque carte laissee aux embeddings et au reranker (IA_RAG_GPU=oui), comme ia-vllm-lancer."""
+    st = lire_conf(STATION)
+    if st.get("IA_RAG", "oui") == "non" or st.get("IA_RAG_GPU") != "oui" or not memoires:
+        return 0.0
+    go = int(st["IA_RAG_GPU_GO"]) if st.get("IA_RAG_GPU_GO", "").isdigit() else 3
+    if len(memoires) < 2:
+        go *= 2
+    return go * GIO / min(memoires)
+
+
 def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
-    util = float(conf.get("VLLM_GPU_MEM") or 0.92)
+    util = max(0.3, float(conf.get("VLLM_GPU_MEM") or 0.92) - part_documents(memoires))
     n = len(memoires)
     ctx_courant = min(m["contexte_max"], CONTEXTE_COURANT)
     kv_fp8 = "fp8" if m["kv_fp8"] else "auto"

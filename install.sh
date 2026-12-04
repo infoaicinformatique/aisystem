@@ -140,6 +140,8 @@ IA_SSH_CLES_SEULEMENT="non"
 IA_ONDULEUR_DELAI="5"
 # Documents (embeddings + reranker sur le processeur) et voix (dictee + lecture) : oui | non
 IA_RAG="oui"
+# Embeddings et reranker sur les cartes graphiques (le moteur cede 3 Go par carte) : sudo ia-services rag-gpu oui|non
+IA_RAG_GPU="non"
 IA_VOIX="non"
 # Deux modeles en meme temps, une carte chacun (ia-deux-modeles) : oui | non
 IA_DEUX_MODELES="non"
@@ -173,6 +175,10 @@ if [ "$DRY" = 0 ] && ! grep -q '^IA_RAG=' /etc/ia/station.conf; then
   printf '%s\n' '# Documents (embeddings + reranker sur le processeur) et voix (dictee + lecture) : oui | non' \
     'IA_RAG="oui"' 'IA_VOIX="non"' '# Deux modeles en meme temps, une carte chacun (ia-deux-modeles) : oui | non' \
     'IA_DEUX_MODELES="non"' >> /etc/ia/station.conf
+fi
+if [ "$DRY" = 0 ] && ! grep -q '^IA_RAG_GPU=' /etc/ia/station.conf; then
+  printf '%s\n' '# Embeddings et reranker sur les cartes graphiques (le moteur cede 3 Go par carte) : sudo ia-services rag-gpu oui|non' \
+    'IA_RAG_GPU="non"' >> /etc/ia/station.conf
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_DOCLING=' /etc/ia/station.conf; then
   printf '%s\n' '# Open WebUI : lecture des documents (Docling), recherche web (SearXNG), execution du code (bac a sable)' \

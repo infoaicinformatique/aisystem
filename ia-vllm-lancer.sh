@@ -19,6 +19,25 @@ PORT_HOTE=${VLLM_PORT:-8000}
 NOM_SERVI=${VLLM_NOM_SERVI:-local}
 GPUS=${VLLM_GPUS:-all}   # all, ou device=0 / device=1 en mode deux modeles
 
+# Embeddings et reranker sur les cartes (IA_RAG_GPU=oui dans station.conf, ia-services rag-gpu) :
+# le moteur laisse IA_RAG_GPU_GO (3 par defaut) Go de plus par carte (le double avec une seule carte,
+# qui porte alors les deux services). Calcule ici pour suivre tous les modes (deux modeles, images...).
+VLLM_GPU_MEM=${VLLM_GPU_MEM:-0.92}
+STATION=${IA_STATION_CONF:-/etc/ia/station.conf}
+station_val() { sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" "$STATION" 2>/dev/null | tail -1; }
+if [ "$(station_val IA_RAG)" != non ] && [ "$(station_val IA_RAG_GPU)" = oui ]; then
+  INFO_CARTES=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null || true)
+  NB_CARTES=$(printf '%s\n' "$INFO_CARTES" | grep -c '[0-9]' || true)
+  MIO=$(printf '%s\n' "$INFO_CARTES" | awk 'NF {v = int($1); if (m == "" || v < m) m = v} END {print m + 0}')
+  if [ "$MIO" -gt 0 ]; then
+    GO=$(station_val IA_RAG_GPU_GO); case "$GO" in ''|*[!0-9]*) GO=3 ;; esac
+    [ "$NB_CARTES" -lt 2 ] && GO=$(( GO * 2 ))
+    VLLM_GPU_MEM=$(awk -v u="$VLLM_GPU_MEM" -v g="$GO" -v m="$MIO" \
+      'BEGIN {p = int((u - g * 1024 / m) * 100) / 100; if (p < 0.3) p = 0.3; printf "%.2f", p}')
+    echo "Documents sur les cartes graphiques : ${GO} Go par carte laisses aux embeddings et au reranker (memoire du moteur : $VLLM_GPU_MEM)." >&2
+  fi
+fi
+
 ENV_FICHIER=()
 [ -f /etc/ia/vllm.env ] && ENV_FICHIER=(--env-file /etc/ia/vllm.env)   # HF_TOKEN eventuel
 

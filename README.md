@@ -21,7 +21,7 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Pare-feu | Console, API, Open WebUI, Grafana et SSH réservés aux réseaux privés ; tout le reste fermé. |
 | Alertes | Sur téléphone (ntfy, Telegram) ou par e-mail : panne du moteur d'inférence, carte absente ou trop chaude, disque plein, échecs ; rapport de la semaine le lundi. |
 | Routeur local | Une seule adresse (127.0.0.1:8100) pour les modèles et les services : choisit le modèle selon la requête, compte les tokens par clé et applique les quotas. |
-| Documents | Embeddings Qwen3 et reranker multilingue, sur le processeur : recherche dans les fichiers d'Open WebUI et `/v1/embeddings`, `/v1/rerank` dans l'API. |
+| Documents | Embeddings Qwen3 et reranker multilingue, sur le processeur ou, en option, sur les cartes graphiques : recherche dans les fichiers d'Open WebUI et `/v1/embeddings`, `/v1/rerank` dans l'API. |
 | Voix (option) | Dictée (Whisper) et lecture à voix haute (Kokoro, voix française) dans Open WebUI et l'API. |
 | Images (option) | ComfyUI sur la seconde carte : génération (Z-Image Turbo, Qwen-Image) et retouche (Qwen-Image-Edit) dans Open WebUI. |
 | Lecture des documents | Docling : tableaux, colonnes et PDF scannés (OCR en français) lus fidèlement par Open WebUI. |
@@ -859,6 +859,32 @@ Activé par défaut. Deux services tournent sur le processeur, sans prendre de m
 Open WebUI est réglé tout seul pour s'en servir, avec la recherche hybride (sens et mots-clés). Les passages retrouvés dans vos PDF et bases de connaissances sont bien plus pertinents qu'avec son modèle intégré, surtout en français. Après l'activation, réindexez les bases de connaissances existantes : Open WebUI, Administration, Documents.
 
 L'API distante propose les mêmes services, par exemple pour n8n : `/v1/embeddings` et `/v1/rerank`.
+
+### Sur les cartes graphiques (indexation de gros volumes)
+
+Sur le processeur, les embeddings suffisent pour Open WebUI, mais indexer des milliers de fichiers prend des jours.
+L'option « … sur les cartes graphiques » (console, onglet des services, ou `IA_RAG_GPU` dans `station.conf`) les
+fait passer sur les cartes : les embeddings sur la première, le reranker sur la seconde.
+
+- **Mêmes modèles, mêmes noms, mêmes adresses** (ports 8002 et 8003, routeur inchangé) : un index déjà construit
+  reste valable, sans réindexation. Les vecteurs sont calculés en float16 sur les cartes au lieu de float32, avec
+  des écarts négligeables pour la recherche.
+- **Mémoire graphique** : le modèle de texte cède **3 Go par carte** (le double avec une seule carte), soit un peu
+  moins de contexte gardé en mémoire graphique. Réglable par `IA_RAG_GPU_GO` dans `station.conf`. La part de
+  mémoire réglée dans la console ne change pas : la réserve est retirée au lancement du moteur, quel que soit le
+  mode (deux modèles, images).
+- **Sans risque** : le moteur est redémarré et vérifié. S'il ne répond plus, ou si les services ne démarrent pas
+  sur les cartes, tout revient comme avant, sur le processeur.
+- **Image** choisie selon les cartes : `text-embeddings-inference:120-1.9` pour les RTX 5090 (Blackwell). Pour
+  en imposer une autre, réglez `IA_IMAGE_TEI_GPU`.
+
+Mettez l'indexation en pause pendant la bascule : le modèle est indisponible quelques minutes.
+
+```bash
+sudo ia-services rag-gpu oui   # sur les cartes graphiques
+sudo ia-services rag-gpu non   # retour au processeur
+sudo ia-services etat          # où tourne chaque service
+```
 
 ## Qualité des réponses
 

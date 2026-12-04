@@ -151,7 +151,7 @@ def secret_2fa():
 CHAMPS_JOURNAL = ("nom", "action", "depot", "moteur", "critere", "type", "active", "limite", "expire", "quota_jour", "quota_mois",
                   "rag", "voix", "docling", "recherche", "code", "heure", "modele", "contexte", "port", "http", "adresse",
                   "repartition", "speculatif", "kv", "mode", "reflexion", "perte", "conversations", "cles_seulement", "delai",
-                  "donnees", "epoques", "rang", "chemin", "ecriture", "distant")
+                  "donnees", "epoques", "rang", "chemin", "ecriture", "distant", "domaine", "dns")
 
 
 def journaliser(ip, route, donnees, code):
@@ -737,6 +737,7 @@ def configuration():
         "hf_compte": lire_texte(f"{ETAT}/hf-compte"),
         "webui_admin": lire_conf(F_WEBUI_ADMIN),
         "reseau": json_outil("ia-reseau", "etat", "--json", timeout=15),
+        "mcp": json_outil("ia-mcp", "etat", "--json", timeout=30),
         "certificat": json_outil("ia-certificat", "etat", "--json", timeout=15),
         "webhooks": json_outil("ia-webhooks", "liste", "--json", timeout=15) or [],
         "webhooks_evenements": json_outil("ia-webhooks", "evenements", "--json", timeout=15) or [],
@@ -1523,6 +1524,36 @@ class Console(http.server.BaseHTTPRequestHandler):
                 critere = choix(d.get("critere", "equilibre"), ("equilibre", "un_flux", "paralleles"), "Critère")
                 return self.tache("energie", "Réglage de la consommation des cartes",
                                   commande("ia-regler", "--energie", "--perte", perte, "--critere", critere))
+            if url.path == "/api/mcp":
+                action = choix(d.get("action"), ("reglages", "ajouter", "retirer", "tester"), "Action")
+                if action == "tester":
+                    code, sortie, erreurs = lancer_outil("ia-mcp", "tester", timeout=60)
+                    return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+                if action == "reglages":
+                    for args in (("activer" if d.get("actif") else "desactiver",), ("distant", "oui" if d.get("distant") else "non")):
+                        code, sortie, erreurs = lancer_outil("ia-mcp", *args, timeout=30)
+                        if code:
+                            return self.json({"erreur": erreurs or sortie}, 400)
+                elif action == "retirer":
+                    type_ = choix(d.get("type"), ("dossier", "agenda", "base", "externe"), "Type")
+                    nom = motif(d.get("nom"), r"[a-z0-9][a-z0-9_-]{0,31}", "Nom")
+                    code, sortie, erreurs = lancer_outil("ia-mcp", "retirer", type_, nom, timeout=30)
+                    if code:
+                        return self.json({"erreur": erreurs or sortie}, 400)
+                else:
+                    # Adresse d'agenda ou de base, jeton : sur l'entree standard (jamais dans la liste des processus)
+                    entree = {"type": choix(d.get("type"), ("dossier", "agenda", "base", "externe"), "Type"),
+                              "nom": str(d.get("nom") or "").strip().lower(), "ecriture": bool(d.get("ecriture")),
+                              "jeton": str(d.get("jeton") or "").strip()}
+                    entree["chemin" if entree["type"] == "dossier" else "url"] = str(d.get("valeur") or "").strip()
+                    try:
+                        r = subprocess.run(commande("ia-mcp", "ajouter", "--json", "-"), input=json.dumps(entree),
+                                           capture_output=True, text=True, timeout=30)
+                    except (OSError, subprocess.TimeoutExpired) as e:
+                        return self.json({"erreur": str(e)}, 400)
+                    if r.returncode:
+                        return self.json({"erreur": (r.stderr or r.stdout).strip().removeprefix("Erreur : ")}, 400)
+                return self.tache("mcp", "Outils MCP : application des réglages", commande("ia-mcp", "appliquer"))
             if url.path == "/api/certificat-public":
                 action = choix(d.get("action"), ("tailscale", "letsencrypt", "retirer", "renouveler"), "Action")
                 if action == "retirer":
@@ -2051,7 +2082,7 @@ PAGE = """<!doctype html>
         <div id="lora-suivi"></div>
         <h3>1. Exemples</h3>
         <p class="discret">.jsonl ou .json (<code>{"messages": [...]}</code> ou <code>{"question": ..., "reponse": ...}</code>), .csv (colonnes question et reponse), ou vos textes (.txt, .md, .docx, .pdf ; un dossier de la machine est aussi accepté).</p>
-        <div class="barre"><input id="lora-jeu" placeholder="nom du jeu, ex. support" pattern="[a-z0-9][a-z0-9_\\-]{0,31}" style="max-width:16em">
+        <div class="barre"><input id="lora-jeu" placeholder="nom du jeu, ex. support" pattern="[a-z0-9][a-z0-9_\\-]{0,31}" class="moyen">
           <input type="file" id="lora-fichier" accept=".jsonl,.json,.csv,.txt,.md,.docx,.pdf">
           <button type="button" id="lora-envoyer">Envoyer</button></div>
         <div class="barre"><input id="lora-chemin" placeholder="ou chemin sur la machine, ex. /srv/ia/documents/faq.csv">
@@ -2969,8 +3000,8 @@ async function chargerConfig() {
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
   afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes, c.sante); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
-  afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
-  afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
+  afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel); afficherDisques(c.disques);
+  afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie); afficherLora(c.lora);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficherCertificat(c.certificat); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
   $('#f-onduleur').delai.value = c.station.IA_ONDULEUR_DELAI || 5;
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';

@@ -132,6 +132,7 @@ cmd "Reseau (adresse, mode, nom .local)" "$BIN/ia-reseau" etat
 cmd "Images (ComfyUI)" sh -c "\"$BIN/ia-images\" etat; docker logs --tail 30 ia-images 2>&1"
 cmd "Outils MCP (sans adresses secretes)" "$BIN/ia-mcp" etat
 cmd "Adaptateurs LoRA" "$BIN/ia-lora" etat
+cmd "Certificat HTTPS reconnu" "$BIN/ia-certificat" etat
 cmd "Services actifs (ia-audit)" "$BIN/ia-audit"
 cmd "Webhooks" "$BIN/ia-webhooks" liste
 cmd "Webhooks : derniers envois" "$BIN/ia-webhooks" journal -n 15

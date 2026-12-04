@@ -33,7 +33,7 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Certificat reconnu (option) | Tailscale ou Let's Encrypt : plus d'avertissement du navigateur pour la console et l'API. |
 | Sécurité de la console | Double authentification (code à 6 chiffres) et journal des actions d'administration. |
 | Qualité et consommation | Évaluation automatique des réponses en français ; réglage de la limite de puissance des cartes. |
-| Deux modèles (option) | Un modèle par carte, par exemple discussion et code, servis en même temps. |
+| Deux modèles (option) | Discussion et code, par exemple : un par carte servis en même temps, ou bascule automatique en quelques secondes (mode veille de vLLM). |
 | Santé des disques | Lecture SMART toutes les 30 minutes : usure des SSD, réserve, erreurs, température ; alerte dès qu'un disque se dégrade. |
 | Adaptation à vos données (LoRA) | Entraîne le modèle sur vos exemples (questions et bonnes réponses, ou vos textes) ; le résultat est servi à côté, sous son propre nom. |
 | Diagnostic et réglage automatique | Un rapport complet à envoyer en cas de problème ; un réglage qui essaie les options et garde la plus rapide. |

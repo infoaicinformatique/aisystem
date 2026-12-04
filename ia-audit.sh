@@ -34,8 +34,9 @@ done < <( { systemctl list-units --type=service --state=running --no-legend --pl
 
 echo
 echo "== Ports ouverts sur le reseau"
-# Attendus : 22 (SSH), 443 et 8080 (API), 8443 (console), 3000 (Open WebUI), 3001 (Grafana), 68 (DHCP)
-PORTS_OK=' 22 443 8080 8443 3000 3001 68 51820 '
+# Attendus : 22 (SSH), 443 et 8080 (API), 8443 (console), 3000 (Open WebUI), 3001 (Grafana), 68 (DHCP),
+# 51820 (VPN), 8188 (interface ComfyUI, si ouverte)
+PORTS_OK=' 22 443 8080 8443 3000 3001 68 51820 8188 '
 # Clients systeme dont le port local change a chaque requete (horloge NTP, DNS, DHCP)
 PROCESSUS_SOCLE=' systemd-timesyn systemd-resolve systemd-network '
 # avahi-daemon : nom <machine>.local (mDNS, port 5353 et un port de reponse qui change a chaque demarrage)
@@ -64,6 +65,7 @@ if command -v docker >/dev/null; then
       ia-docling) printf '   %-45s lecture des documents (Docling)\n' "$nom" ;;
       ia-recherche) printf '   %-45s recherche web (SearXNG)\n' "$nom" ;;
       ia-code) printf '   %-45s bac a sable du code (isole du reseau)\n' "$nom" ;;
+      ia-images) printf '   %-45s images : ComfyUI (optionnel)\n' "$nom" ;;
       ia-mcp) printf '   %-45s outils MCP (fichiers, agendas, bases)\n' "$nom" ;;
       open-webui) printf '   %-45s interface de discussion (optionnelle)\n' "$nom" ;;
       ia-grafana|ia-prometheus|ia-noeud) printf '   %-45s statistiques (optionnelles)\n' "$nom" ;;

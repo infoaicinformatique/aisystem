@@ -324,6 +324,30 @@ Le tableau de bord « IA-Station » s'ouvre directement, en français, actualis�
 
 Mise à jour : console, onglet « Mises à jour », carte « Statistiques ». Les statistiques se désactivent depuis la console ou à l'installation (`--sans-stats`) : elles consomment environ 300 Mo de mémoire vive et presque pas de processeur.
 
+## Adresse sur le réseau
+
+La machine répond à son nom sur le réseau local : `https://<nom>.local:8443` (par exemple `https://aistation.local:8443`), depuis Windows, macOS, Linux, iPhone et Android, même si son adresse change (avahi, protocole mDNS).
+
+Pour que la console, l'API et Open WebUI restent toujours à la même adresse, fixez-la dans la console, onglet « Sécurité & alertes », carte « Adresse sur le réseau » (adresse actuelle proposée). Choisissez une adresse hors de la plage distribuée par la box, ou réservez-la dans la box. Après le changement, rouvrez la console à la nouvelle adresse et cliquez sur « Confirmer » : sans confirmation, l'ancien réglage revient tout seul au bout de 5 minutes, donc une erreur ne coupe jamais la machine du réseau pour de bon.
+
+```bash
+sudo ia-reseau etat
+```
+```bash
+sudo ia-reseau fixe 192.168.1.50/24 --passerelle 192.168.1.1
+```
+```bash
+sudo ia-reseau confirmer
+```
+
+Le réglage est dans `/etc/netplan/90-ia-station.yaml` ; `sudo ia-reseau dhcp` revient à l'adresse donnée par la box.
+
+## Open WebUI
+
+Prêt à l'emploi dès l'installation : branché sur le modèle local (choisi d'office), avec les documents, la recherche web et l'exécution du code. Un compte administrateur est créé à l'installation (`admin@ia-station.local`) ; son mot de passe est affiché dans la console (onglet « Optimisation », carte « Open WebUI ») et dans `/etc/ia/webui-admin`. Changez-le après la première connexion, puis créez les comptes de vos utilisateurs (Administration, Utilisateurs).
+
+Les inscriptions libres sont fermées : personne sur le réseau ne peut se créer un compte. Une case de la console les ouvre, chaque nouveau compte restant alors en attente de validation par l'administrateur.
+
 ## Pare-feu
 
 Tous les ports de la machine sont fermés, sauf ceux-ci, ouverts **aux réseaux privés seulement** (box, réseau d'entreprise, VPN de type Tailscale) :

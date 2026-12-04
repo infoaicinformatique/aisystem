@@ -131,6 +131,9 @@ table inet $TABLE {
     tcp dport { $(ports_ssh) } ct state new meter ia_ssh4 size 65535 { ip saddr timeout 2m limit rate over 6/minute burst 4 packets } counter name "ssh_freines" drop
     tcp dport { $(ports_ssh) } ct state new meter ia_ssh6 size 65535 { ip6 saddr timeout 2m limit rate over 6/minute burst 4 packets } counter name "ssh_freines" drop
     ip saddr @reseaux4 tcp dport { $(ports_reseaux) } accept
+    # mDNS : nom <machine>.local (avahi) pour les reseaux autorises
+    ip saddr @reseaux4 udp dport 5353 accept
+    ip6 saddr @reseaux6 udp dport 5353 accept
     ip6 saddr @reseaux6 tcp dport { $(ports_reseaux) } accept
     $partout
     $vpn

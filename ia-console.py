@@ -663,6 +663,7 @@ def configuration():
         "deux_facteurs": bool(secret_2fa()),
         "hf_compte": lire_texte(f"{ETAT}/hf-compte"),
         "webui_admin": lire_conf(F_WEBUI_ADMIN),
+        "reseau": json_outil("ia-reseau", "etat", "--json", timeout=15),
         "webhooks": json_outil("ia-webhooks", "liste", "--json", timeout=15) or [],
         "webhooks_evenements": json_outil("ia-webhooks", "evenements", "--json", timeout=15) or [],
         "webhooks_journal": json_outil("ia-webhooks", "journal", "--json", "-n", "20", timeout=15) or [],
@@ -1304,6 +1305,20 @@ class Console(http.server.BaseHTTPRequestHandler):
                 ctx = str(entier(d.get("contexte", 32768), 2048, 1048576, "Contexte"))
                 return self.tache("deux_modeles", f"Deux modèles : {depot.split('/')[-1]} sur la seconde carte",
                                   commande("ia-deux-modeles", "activer", depot, nom, ctx))
+            if url.path.startswith("/api/reseau/"):
+                action = url.path.rsplit("/", 1)[1]
+                if action == "fixe":
+                    args = [motif(d.get("adresse"), r"[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}", "Adresse (ex. 192.168.1.50/24)"),
+                            "--passerelle", motif(d.get("passerelle"), r"[0-9]{1,3}(\.[0-9]{1,3}){3}", "Passerelle")]
+                    serveurs = str(d.get("dns") or "").replace(" ", "")
+                    if serveurs:
+                        args += ["--dns", motif(serveurs, r"[0-9.,]{7,47}", "DNS")]
+                elif action in ("dhcp", "confirmer", "retour"):
+                    args = []
+                else:
+                    raise Invalide("Action inconnue.")
+                code, sortie, erreurs = lancer_outil("ia-reseau", action, *args, timeout=60)
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
             if url.path == "/api/webui/inscriptions":
                 ecrire_conf(F_STATION, {"IA_WEBUI_INSCRIPTIONS": choix(d.get("inscriptions"), OUI_NON, "Inscriptions")})
                 return self.tache("services", "Réglage d'Open WebUI", commande("ia-services", "webui"))
@@ -2027,6 +2042,24 @@ PAGE = """<!doctype html>
     </section>
 
     <section id="securite" class="onglet" hidden>
+      <form id="f-reseau" class="carte">
+        <h2>Adresse sur le réseau</h2>
+        <p class="discret">Avec une adresse fixe, la console, l'API et Open WebUI restent toujours au même endroit. Le nom <code id="nom-local">machine.local</code> fonctionne aussi depuis les ordinateurs et téléphones du même réseau, même si l'adresse change.</p>
+        <dl id="etat-reseau"></dl>
+        <div id="reseau-confirmer" class="note" hidden>
+          Nouveau réglage appliqué : s'il fonctionne (vous voyez cette page), confirmez-le, sinon l'ancien revient tout seul dans les 5 minutes.
+          <div class="boutons"><button type="button" class="principal" id="btn-reseau-confirmer">Confirmer</button>
+            <button type="button" id="btn-reseau-retour">Revenir au réglage d'avant</button></div>
+        </div>
+        <div class="grille">
+          <label>Adresse fixe<input name="adresse" placeholder="192.168.1.50/24"></label>
+          <label>Passerelle (box)<input name="passerelle" placeholder="192.168.1.1"></label>
+          <label>DNS (facultatif)<input name="dns" placeholder="la box"></label>
+        </div>
+        <div class="boutons"><button class="principal">Fixer cette adresse</button>
+          <button type="button" id="btn-reseau-dhcp">Adresse automatique (box)</button></div>
+        <small>Choisissez une adresse hors de la plage distribuée par la box, ou réservez l'adresse actuelle dans la box (bail DHCP statique) : deux appareils ne doivent jamais avoir la même. Si l'adresse change, rouvrez la console à la nouvelle adresse pour confirmer.</small>
+      </form>
       <form id="f-parefeu" class="carte">
         <h2>Pare-feu</h2>
         <p class="discret">Ferme tous les ports de la machine, sauf SSH, la console, l'API et Open WebUI pour les réseaux autorisés. vLLM n'est jamais exposé directement.</p>
@@ -2518,7 +2551,7 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
-  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c); afficherWebui(c);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
@@ -2962,6 +2995,29 @@ function afficherServices(c) {
   $('#modeles-api').replaceChildren(...modeles.flatMap((m, i) => { const code = document.createElement('code'); code.textContent = m;
     return i ? [document.createTextNode(', '), code] : [code]; }));
 }
+function afficherReseau(r) {
+  const f = $('#f-reseau'); if (!r) { f.hidden = true; return; }
+  $('#nom-local').textContent = r.nom_local;
+  dl($('#etat-reseau'), [['Adresse', `${r.adresse || '?'} (${r.mode === 'fixe' ? 'fixe' : 'automatique, donnée par la box'})`],
+    ['Nom local', `${r.nom_local}${r.mdns ? '' : ' (indisponible : avahi-daemon arrêté)'}`, r.mdns ? 'etat-ok' : 'etat-att'],
+    ['Passerelle', r.passerelle], ['DNS', (r.dns || []).join(', ') || '-'], ['Interface', r.interface]]);
+  $('#reseau-confirmer').hidden = !r.a_confirmer;
+  if (document.activeElement && f.contains(document.activeElement)) return;
+  f.adresse.value = r.adresse || ''; f.passerelle.value = r.passerelle || ''; f.dns.value = (r.dns || []).join(', ');
+}
+async function actionReseau(action, corps, question) {
+  if (question && !confirm(question)) return;
+  try { const d = await api('/api/reseau/' + action, corps || {}); message(d.message); }
+  catch (e) { message(e.message, true); }
+  setTimeout(chargerConfig, 4000);
+}
+$('#f-reseau').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  actionReseau('fixe', {adresse: f.adresse.value.trim(), passerelle: f.passerelle.value.trim(), dns: f.dns.value.trim()},
+    `Fixer l'adresse ${f.adresse.value} ? La connexion peut être coupée quelques secondes ; confirmez ensuite le réglage dans les 5 minutes.`); });
+$('#btn-reseau-dhcp').onclick = () => actionReseau('dhcp', {}, "Revenir à une adresse donnée par la box ? Elle peut changer : rouvrez ensuite la console par son nom .local et confirmez dans les 5 minutes.");
+$('#btn-reseau-confirmer').onclick = () => actionReseau('confirmer');
+$('#btn-reseau-retour').onclick = () => actionReseau('retour', {}, "Revenir au réglage réseau d'avant ?");
+
 function afficherWebui(c) {
   const a = c.webui_admin || {}, f = $('#f-webui'), adresse = `http://${location.hostname}:3000`;
   f.hidden = (c.station.IA_WEBUI || 'oui') !== 'oui';

@@ -45,7 +45,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py)
+         ia-webhooks.py ia-reseau.py)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -200,7 +200,10 @@ fi
 etape "Paquets de base"
 run apt-get update -q
 run apt-get install -y -q curl ca-certificates gnupg git jq pciutils htop btop nvtop \
-  python3 python3-venv ubuntu-drivers-common mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode
+  python3 python3-venv ubuntu-drivers-common mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode \
+  avahi-daemon libnss-mdns python3-yaml
+# avahi : la machine repond au nom <machine>.local sur le reseau local (sans toucher a la box)
+run systemctl enable --now avahi-daemon || note "avahi-daemon : nom .local indisponible"
 # tuned : profils d'optimisation systeme maintenus (accelerator-performance pour les GPU)
 run apt-get install -y -q tuned || note "tuned indisponible : optimisations manuelles seulement"
 
@@ -370,6 +373,7 @@ run install -m 755 /opt/ia-station/ia-routeur.py /usr/local/bin/ia-routeur
 run install -m 755 /opt/ia-station/ia-sauvegarde-auto.py /usr/local/bin/ia-sauvegarde-auto
 run install -m 755 /opt/ia-station/ia-evaluer.py /usr/local/bin/ia-evaluer
 run install -m 755 /opt/ia-station/ia-webhooks.py /usr/local/bin/ia-webhooks
+run install -m 755 /opt/ia-station/ia-reseau.py /usr/local/bin/ia-reseau
 run mkdir -p /opt/ia/huggingface/hub /opt/ia/voix /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
 # Mise a niveau d'une installation anterieure : reglages du second moteur
 if [ "$DRY" = 0 ] && [ -f /etc/ia/vllm.conf ] && ! grep -q '^VLLM_MOTEUR=' /etc/ia/vllm.conf; then
@@ -825,6 +829,7 @@ etape "Termine"
 [ "$DRY" = 1 ] || /usr/local/bin/ia-webhooks emettre installation.terminee "Installation terminée" \
   "IA-Station est installée ; le modèle se charge (console : https://${IP:-<adresse>}:8443)." --gravite retour >/dev/null 2>&1 || true
 note "Console d'administration : https://${IP:-<adresse-de-la-machine>}:8443"
+note "                          ou https://$(hostname).local:8443 (nom sur le reseau local)"
 note "vLLM charge le modele sur $TP carte(s) : comptez quelques minutes (journalctl -u vllm -f)."
 note "Ensuite :  ia \"bonjour\"     ia statut     ia bench"
 note "Tout se regle depuis la console : modele, performances, optimisations, mises a jour."

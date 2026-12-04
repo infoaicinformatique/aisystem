@@ -1740,7 +1740,7 @@ PAGE = """<!doctype html>
       </div>
       <div class="carte">
         <h2>Modèles installés : préréglages</h2>
-        <div class="boutons" style="margin:0 0 10px">
+        <div class="boutons serre">
           <span class="discret">Préréglages pour :</span>
           <button type="button" class="petit choix-moteur" data-moteur="vllm">vLLM</button>
           <button type="button" class="petit choix-moteur" data-moteur="sglang">SGLang</button>
@@ -2004,9 +2004,9 @@ PAGE = """<!doctype html>
           <label>Mot de passe de chiffrement<input name="mot_de_passe" type="password" minlength="8" autocomplete="new-password">
             <small id="aide-mdp-chiffrement">8 caractères au moins.</small></label>
           <label>Garder (jours / semaines / mois)
-            <span class="barre"><input name="jours" type="number" min="1" max="60" style="max-width:5em">
-              <input name="semaines" type="number" min="0" max="52" style="max-width:5em">
-              <input name="mois" type="number" min="0" max="60" style="max-width:5em"></span>
+            <span class="barre"><input name="jours" type="number" min="1" max="60" class="court">
+              <input name="semaines" type="number" min="0" max="52" class="court">
+              <input name="mois" type="number" min="0" max="60" class="court"></span>
             <small>Une sauvegarde par jour sur 7 jours, une par semaine sur 4 semaines, une par mois sur 6 mois.</small></label>
         </div>
         <label class="case"><input type="checkbox" name="conversations"> Inclure les conversations et documents d'Open WebUI</label>
@@ -2099,8 +2099,8 @@ PAGE = """<!doctype html>
           <select name="expire" title="Durée de validité">
             <option value="jamais">N'expire pas</option><option value="7">7 jours</option><option value="30">30 jours</option>
             <option value="90">90 jours</option><option value="365">1 an</option></select>
-          <input name="quota_jour" type="number" min="0" step="1000" placeholder="quota tokens/jour" title="Tokens par jour (vide : sans quota)" style="max-width:11em">
-          <input name="quota_mois" type="number" min="0" step="10000" placeholder="quota tokens/mois" title="Tokens par mois (vide : sans quota)" style="max-width:11em">
+          <input name="quota_jour" type="number" min="0" step="1000" placeholder="quota tokens/jour" title="Tokens par jour (vide : sans quota)" class="moyen">
+          <input name="quota_mois" type="number" min="0" step="10000" placeholder="quota tokens/mois" title="Tokens par mois (vide : sans quota)" class="moyen">
           <button class="principal">Créer une clé</button>
         </form>
         <div id="nouvelle-cle" class="note" hidden>
@@ -2317,7 +2317,7 @@ PAGE = """<!doctype html>
               </select></label>
           </div>
           <h3>Événements</h3>
-          <div class="boutons" style="margin:0 0 8px">
+          <div class="boutons serre">
             <button type="button" class="petit" data-choix-evenements="admin">Administrateur</button>
             <button type="button" class="petit" data-choix-evenements="utilisateurs">Utilisateurs</button>
             <button type="button" class="petit" data-choix-evenements="tous">Tous</button>
@@ -2412,6 +2412,9 @@ label.en-ligne{display:flex;align-items:center;gap:8px;margin:0;font-weight:400;
 .journal-court{background:#0f172a;color:#cbd5e1;font-size:12px;padding:10px;border-radius:8px;overflow-x:auto;white-space:pre-wrap;max-height:220px;margin:10px 0 0}
 #demarrage-moteur{margin-top:10px}
 #demarrage-moteur small{display:block;margin-top:6px;overflow-wrap:anywhere}
+.boutons.serre{margin:0 0 8px}
+input.court{max-width:5em}
+input.moyen{max-width:11em}
 .note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
 .liste{margin:0 0 16px;padding-left:20px;color:var(--discret)}
 a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}

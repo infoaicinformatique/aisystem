@@ -312,6 +312,9 @@ if [ "$OUTILS" = 1 ]; then
   # shellcheck disable=SC2086
   run apt-get install -y -q --no-upgrade $PAQUETS_BASE >/dev/null 2>&1 \
     || note "Certains paquets n'ont pas pu etre installes (sudo apt-get update, puis nouvel essai)"
+  # smartmontools : sante des disques (ia-disques, alertes) ; sans les paquets recommandes (serveur de courrier)
+  run apt-get install -y -q --no-upgrade --no-install-recommends smartmontools >/dev/null 2>&1 \
+    || note "smartmontools indisponible : pas d'alerte sur la sante des disques"
   systemctl is-enabled -q avahi-daemon 2>/dev/null || run systemctl enable --now avahi-daemon 2>/dev/null || true
   if [ -d /opt/ia/venv ]; then run install -m 755 /opt/ia-station/ia.py /opt/ia/ia.py; fi
   run systemctl daemon-reload
@@ -369,6 +372,8 @@ run apt-get install -y -q $PAQUETS_BASE
 run systemctl enable --now avahi-daemon || note "avahi-daemon : nom .local indisponible"
 # tuned : profils d'optimisation systeme maintenus (accelerator-performance pour les GPU)
 run apt-get install -y -q tuned || note "tuned indisponible : optimisations manuelles seulement"
+# smartmontools : sante des disques (ia-disques, alertes) ; sans les paquets recommandes (serveur de courrier)
+run apt-get install -y -q --no-install-recommends smartmontools || note "smartmontools indisponible : pas d'alerte sur la sante des disques"
 
 # ------------------------------------------------------------------ materiel
 etape "Detection des cartes graphiques"

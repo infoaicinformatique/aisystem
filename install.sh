@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-rapport.py)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py comfyui.Dockerfile)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -151,6 +151,12 @@ IA_CODE="oui"
 IA_VPN="non"
 IA_VPN_PORT="51820"
 IA_VPN_ADRESSE=""
+# Generation d'images ComfyUI (ia-images) : oui | non ; place carte (seconde carte entiere) | partage
+IA_IMAGES="non"
+IA_IMAGES_PLACE="carte"
+IA_IMAGES_MODELES="z-image-turbo"
+IA_IMAGES_INTERFACE="non"
+IA_IMAGES_MEMOIRE="14"
 EOF
 elif [ -n "$LIMITE_W" ] && [ "$DRY" = 0 ]; then
   sed -i "s/^IA_LIMITE_W=.*/IA_LIMITE_W=\"$LIMITE_W\"/" /etc/ia/station.conf
@@ -174,6 +180,10 @@ if [ "$DRY" = 0 ] && ! grep -q '^IA_DOCLING=' /etc/ia/station.conf; then
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_VPN=' /etc/ia/station.conf; then
   printf '%s\n' '# Acces a distance par VPN WireGuard (ia-vpn) : oui | non' 'IA_VPN="non"' 'IA_VPN_PORT="51820"' 'IA_VPN_ADRESSE=""' >> /etc/ia/station.conf
+fi
+if [ "$DRY" = 0 ] && ! grep -q '^IA_IMAGES=' /etc/ia/station.conf; then
+  printf '%s\n' "# Generation d'images ComfyUI (ia-images) : oui | non ; place carte (seconde carte entiere) | partage" \
+    'IA_IMAGES="non"' 'IA_IMAGES_PLACE="carte"' 'IA_IMAGES_MODELES="z-image-turbo"' 'IA_IMAGES_INTERFACE="non"' 'IA_IMAGES_MEMOIRE="14"' >> /etc/ia/station.conf
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_STATS=' /etc/ia/station.conf; then
   printf '%s\n' '# Statistiques Grafana (https://<machine>:3001)' "IA_STATS=\"$( [ "$STATS" = 1 ] && echo oui || echo non )\"" >> /etc/ia/station.conf
@@ -218,6 +228,8 @@ run install -m 755 /opt/ia-station/ia-evaluer.py /usr/local/bin/ia-evaluer
 run install -m 755 /opt/ia-station/ia-webhooks.py /usr/local/bin/ia-webhooks
 run install -m 755 /opt/ia-station/ia-reseau.py /usr/local/bin/ia-reseau
 run install -m 755 /opt/ia-station/ia-rapport.py /usr/local/bin/ia-rapport
+run install -m 755 /opt/ia-station/ia-images.py /usr/local/bin/ia-images
+run install -D -m 644 /opt/ia-station/comfyui.Dockerfile /usr/local/lib/ia/comfyui.Dockerfile
 if [ ! -f /etc/ia/console.crt ]; then
   # Certificat auto-signe (nom et adresses IP de la machine), partage par la console et l'API
   run /usr/local/bin/ia-api certificat

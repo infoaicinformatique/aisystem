@@ -53,6 +53,7 @@ REGLES = {
     "routeur": (5 * 60, 6 * HEURE),
     "service": (10 * 60, 12 * HEURE),    # second modele, documents, voix
     "sauvegarde": (0, 24 * HEURE),
+    "certificat": (0, 24 * HEURE),       # certificat HTTPS reconnu bientot expire (renouvellement rate)
 }
 SANS_RETOUR = {"noyau", "redemarrage", "onduleur_batterie"}   # leur disparition n'est pas annoncee
 UNITES = re.compile(r"^(vllm|nginx|docker|containerd|ia-[\w@.-]+)\.(service|timer|socket)$")
@@ -341,6 +342,15 @@ def constats(conf, etat):
         trouves.append(("disque", "disque", "alerte", "Disque presque plein",
                         f"Il reste {libre / 1e9:.0f} Go ({pct:.0f} %). Supprimez des modèles inutilisés "
                         "(/opt/ia/huggingface) ou d'anciennes images Docker (docker image prune)."))
+
+    # Certificat HTTPS reconnu (ia-certificat) : normalement renouvele 30 jours avant ; sous 10 jours, il a rate
+    domaine = lire_conf(f"{ETC}/certificat.conf").get("IA_CERT_DOMAINE")
+    if domaine and os.path.exists(f"{ETC}/public.crt"):
+        code, sortie = executer(["openssl", "x509", "-in", f"{ETC}/public.crt", "-noout", "-checkend", str(10 * 86400)], 10)
+        if code == 1 and "will expire" in sortie:
+            trouves.append(("certificat", "certificat", "alerte", f"Certificat HTTPS de {domaine} bientôt expiré",
+                            f"Le certificat reconnu de {domaine} expire dans moins de 10 jours : le renouvellement automatique a échoué. "
+                            "Console, onglet Sécurité & alertes, « Renouveler maintenant », ou « sudo ia-certificat renouveler »."))
 
     # Services d'IA-Station en echec
     _, sortie = executer(["systemctl", "list-units", "--failed", "--plain", "--no-legend"], 10)

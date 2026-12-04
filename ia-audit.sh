@@ -12,7 +12,7 @@ set -uo pipefail
 
 # Motifs (syntaxe des « case » du shell)
 SOCLE='cron.service|dbus.service|getty@*|serial-getty@*|ssh.service|ssh.socket|systemd-*|polkit.service|user@*|irqbalance.service|unattended-upgrades.service|dm-event.socket|dm-event.service|lvm2-*|uuidd.socket|dbus.socket|apt-daily.timer|apt-daily-upgrade.timer|dpkg-db-backup.timer|logrotate.timer|fstrim.timer|bolt.service'   # bolt : ports USB4/Thunderbolt des cartes meres recentes
-IA='docker.service|docker.socket|containerd.service|vllm.service|vllm2.service|wg-quick@wg-ia.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target|avahi-daemon.service|avahi-daemon.socket'   # avahi : nom <machine>.local
+IA='docker.service|docker.socket|containerd.service|vllm.service|vllm2.service|wg-quick@wg-ia.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target|avahi-daemon.service|avahi-daemon.socket|tailscaled.service|certbot.timer'   # avahi : nom <machine>.local ; tailscale, certbot : certificat reconnu
 
 conforme() { # conforme <unite> -> "socle", "ia" ou "" (a verifier)
   local u=$1
@@ -39,14 +39,14 @@ PORTS_OK=' 22 443 8080 8443 3000 3001 68 51820 '
 # Clients systeme dont le port local change a chaque requete (horloge NTP, DNS, DHCP)
 PROCESSUS_SOCLE=' systemd-timesyn systemd-resolve systemd-network '
 # avahi-daemon : nom <machine>.local (mDNS, port 5353 et un port de reponse qui change a chaque demarrage)
-PROCESSUS_IA=' avahi-daemon '
+PROCESSUS_IA=' avahi-daemon tailscaled '
 while read -r proto adresse processus; do
   port=${adresse##*:}; hote=${adresse%:*}
   case "$hote" in 127.*|"[::1]"|*%lo) continue ;; esac   # boucle locale : invisible du reseau
   nom=$(sed -n 's/^users:(("\([^"]*\)".*/\1/p' <<< "$processus")
   if [[ "$PORTS_OK" == *" $port "* ]]; then printf '   %-4s %-24s attendu (%s)\n' "$proto" "$adresse" "${nom:-?}"
   elif [ -n "$nom" ] && [[ "$PROCESSUS_IA" == *" $nom "* ]]; then
-    printf '   %-4s %-24s attendu (%s, nom .local)\n' "$proto" "$adresse" "$nom"
+    printf '   %-4s %-24s attendu (%s, service IA-Station)\n' "$proto" "$adresse" "$nom"
   elif [ -n "$nom" ] && [[ "$PROCESSUS_SOCLE" == *" $nom "* ]]; then
     printf '   %-4s %-24s client systeme (%s)\n' "$proto" "$adresse" "$nom"
   else printf '   %-4s %-24s A VERIFIER (%s)\n' "$proto" "$adresse" "${nom:-?}"; A_VERIFIER+=("port $proto $adresse (${nom:-?})"); fi

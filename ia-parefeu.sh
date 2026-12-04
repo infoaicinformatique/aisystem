@@ -83,6 +83,7 @@ ports_reseaux() { # ports ouverts aux seuls reseaux autorises
   local p; p="$(ports_ssh), $(port_console)"
   [ "${IA_WEBUI:-oui}" = oui ] && p="$p, 3000"
   [ "${IA_STATS:-non}" = oui ] && p="$p, 3001"
+  [ "${IA_IMAGES:-non}" = oui ] && [ "${IA_IMAGES_INTERFACE:-non}" = oui ] && p="$p, 8188"
   [ "$IA_PAREFEU_API_PARTOUT" = oui ] || p="$p$(ports_api)"
   echo "$p"
 }

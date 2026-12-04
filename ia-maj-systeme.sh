@@ -9,7 +9,7 @@
 #   ia-maj-systeme --sdk        SDK Python d'Anthropic (commande « ia »)
 #   ia-maj-systeme --stats      statistiques : Grafana, Prometheus (historique conserve)
 #   ia-maj-systeme --sglang     derniere version stable de SGLang (testee s'il est en service)
-#   ia-maj-systeme --services   services annexes : documents (embeddings, reranker) et voix
+#   ia-maj-systeme --services   services annexes : documents (embeddings, reranker), voix, images
 #   ia-maj-systeme --materiel   firmwares Linux, microcode AMD, micrologiciels des peripheriques (fwupd)
 #   ia-maj-systeme --outils [VERSION]  outils et console d'IA-Station (derniere version publiee),
 #                               sans reinstaller : ni le modele, ni vLLM, ni le pilote ne sont touches
@@ -121,6 +121,11 @@ maj_materiel() {
 maj_services() {
   etape "Services annexes (documents, voix)"
   "$BIN/ia-services" maj || echo "Services annexes : voir les messages ci-dessus."
+  # Images : ComfyUI a la version fixee par les outils d'IA-Station (reconstruit si elle a change)
+  if grep -q '^IA_IMAGES="oui"' /etc/ia/station.conf 2>/dev/null && [ -x "$BIN/ia-images" ]; then
+    etape "Images (ComfyUI)"
+    "$BIN/ia-images" appliquer || echo "Images : voir les messages ci-dessus."
+  fi
 }
 
 maj_sglang() {
@@ -142,10 +147,26 @@ maj_sglang() {
   fi
   fixer SGLANG_IMAGE_PRECEDENTE "$actuelle"; fixer SGLANG_IMAGE "$image"
   if [ "${VLLM_MOTEUR:-vllm}" = sglang ] && gpu_utilisable; then
-    if redemarrer_et_verifier; then echo "SGLang $version en service."
+    local avant="" apres="" raison=""
+    if [ "${VLLM_MAJ_CONTROLE:-oui}" = oui ] && curl -sf -m 5 "$VLLM_URL/health" >/dev/null; then
+      echo "Mesure de la version actuelle (débit et justesse des réponses)..."
+      avant=$(controle_moteur || true); echo "  avant : $(resume_controle "$avant")"
+    fi
+    if redemarrer_et_verifier; then
+      if [ -n "$avant" ]; then
+        apres=$(controle_moteur || true); echo "  après : $(resume_controle "$apres")"
+        raison=$(comparer_controles "$avant" "$apres" "${VLLM_MAJ_TOLERANCE:-10}") || true
+      fi
+    else
+      raison="modèle non chargé ou test raté"
+    fi
+    if [ -z "$raison" ]; then echo "SGLang $version en service."
     else
       fixer SGLANG_IMAGE "$actuelle"; redemarrer_et_verifier || true
-      echo "SGLang $version ne fonctionne pas avec ce modele : retour a ${actuelle##*:}."; return 1
+      echo "SGLang $version refusé ($raison) : retour a ${actuelle##*:}."
+      webhook maj.echec "Mise à jour de SGLang refusée" "SGLang $version refusé ($raison) : retour à ${actuelle##*:}." alerte
+      docker rmi "$image" >/dev/null 2>&1 || true
+      return 1
     fi
   else
     echo "SGLang $version pret (sera utilise des que vous choisirez ce moteur)."

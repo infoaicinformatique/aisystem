@@ -12,7 +12,10 @@
 #   - une version n'est installee qu'apres VLLM_MAJ_DELAI_JOURS jours de recul ;
 #   - la mise a jour est reportee si des requetes sont en cours ;
 #   - la nouvelle version doit charger le modele ET repondre a une question test,
-#     sinon retour automatique a l'ancienne, et la version est mise sur liste noire.
+#     sinon retour automatique a l'ancienne, et la version est mise sur liste noire ;
+#   - controle apres coup (VLLM_MAJ_CONTROLE=oui) : debit (1 flux, 8 en parallele) et questions a
+#     reponse connue, mesures avant et apres ; plus lente de VLLM_MAJ_TOLERANCE % (10 par defaut)
+#     ou moins juste : retour a l'ancienne version et liste noire.
 set -euo pipefail
 # shellcheck source=ia-commun.sh
 . "${IA_LIB:-/usr/local/lib/ia}/ia-commun.sh"
@@ -28,6 +31,8 @@ mkdir -p "$DOSSIER"
 . "$CONF"
 VLLM_MAJ_AUTO=${VLLM_MAJ_AUTO:-oui}
 VLLM_MAJ_DELAI_JOURS=${VLLM_MAJ_DELAI_JOURS:-2}
+VLLM_MAJ_CONTROLE=${VLLM_MAJ_CONTROLE:-oui}
+VLLM_MAJ_TOLERANCE=${VLLM_MAJ_TOLERANCE:-10}
 
 etat() { echo "$(date '+%F %H:%M') : $*" > "$ETAT"; journal "$*"; }
 basculer() { fixer VLLM_IMAGE "$1"; redemarrer_et_verifier; }   # basculer <image>
@@ -94,20 +99,36 @@ if ! docker pull -q "$DEPOT_IMAGE:$TAG" >/dev/null; then
 fi
 
 ANCIENNE=$VLLM_IMAGE
+AVANT=""; APRES=""; RAISON=""
+if [ "$VLLM_MAJ_CONTROLE" = oui ] && curl -sf -m 5 "$VLLM_URL/health" >/dev/null; then
+  journal "Mesure de la version actuelle ($ACTUELLE) avant la bascule"
+  AVANT=$(controle_moteur || true)
+  journal "Avant : $(resume_controle "$AVANT")"
+fi
 journal "Bascule de $ACTUELLE vers $TAG (vLLM indisponible quelques minutes ; « ia » passe par le cloud entre-temps)"
+OK=0
 if basculer "$DEPOT_IMAGE:$TAG"; then
+  OK=1
+  if [ -n "$AVANT" ]; then
+    APRES=$(controle_moteur || true)
+    journal "Après : $(resume_controle "$APRES")"
+    if ! RAISON=$(comparer_controles "$AVANT" "$APRES" "$VLLM_MAJ_TOLERANCE"); then OK=0; fi
+  fi
+fi
+if [ "$OK" = 1 ]; then
   fixer VLLM_IMAGE_PRECEDENTE "$ANCIENNE"
-  etat "mise à jour réussie : $ACTUELLE -> $TAG"
-  webhook maj.terminee "vLLM mis à jour" "vLLM $ACTUELLE -> $TAG : modèle rechargé et testé." retour
+  etat "mise à jour réussie : $ACTUELLE -> $TAG${APRES:+ ($(resume_controle "$APRES"))}"
+  webhook maj.terminee "vLLM mis à jour" "vLLM $ACTUELLE -> $TAG : modèle rechargé et testé${APRES:+ ; $(resume_controle "$APRES")}." retour
   # Garde seulement la version actuelle et la precedente (pour --retour)
   docker images --format '{{.Repository}}:{{.Tag}}' "$DEPOT_IMAGE" \
     | grep -vxF -e "$DEPOT_IMAGE:$TAG" -e "$ANCIENNE" | xargs -r docker rmi >/dev/null 2>&1 || true
 else
   echo "$TAG" >> "$REJETS"
-  journal "$TAG ne fonctionne pas avec ce modele : retour a $ACTUELLE"
+  CAUSE=${RAISON:-modèle non chargé ou test raté}
+  journal "$TAG refusée ($CAUSE) : retour a $ACTUELLE"
   if basculer "$ANCIENNE"; then
-    etat "ÉCHEC de $TAG (modèle non chargé ou test raté) : retour à $ACTUELLE réussi"
-    webhook maj.echec "Mise à jour de vLLM ratée" "$TAG ne fonctionne pas avec ce modèle : retour à $ACTUELLE réussi." alerte
+    etat "ÉCHEC de $TAG ($CAUSE) : retour à $ACTUELLE réussi"
+    webhook maj.echec "Mise à jour de vLLM ratée" "$TAG refusée ($CAUSE) : retour à $ACTUELLE réussi." alerte
   else
     etat "ECHEC de $TAG puis du retour a $ACTUELLE : intervention necessaire (journalctl -u vllm)"
     webhook maj.echec "Mise à jour de vLLM ratée" "Échec de $TAG puis du retour à $ACTUELLE : intervention nécessaire." critique

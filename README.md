@@ -19,10 +19,11 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | API distante | `https://<machine>/v1`, compatible OpenAI, protégée par clés (passerelle nginx). |
 | Statistiques Grafana | `https://<machine>:3001` : débit, latences, requêtes, cartes, système, sur 90 jours. |
 | Pare-feu | Console, API, Open WebUI, Grafana et SSH réservés aux réseaux privés ; tout le reste fermé. |
-| Alertes | Sur téléphone (ntfy, Telegram) ou par e-mail : panne du moteur d'inférence, carte absente ou trop chaude, disque plein, échecs. |
+| Alertes | Sur téléphone (ntfy, Telegram) ou par e-mail : panne du moteur d'inférence, carte absente ou trop chaude, disque plein, échecs ; rapport de la semaine le lundi. |
 | Routeur local | Une seule adresse (127.0.0.1:8100) pour les modèles et les services : choisit le modèle selon la requête, compte les tokens par clé et applique les quotas. |
 | Documents | Embeddings Qwen3 et reranker multilingue, sur le processeur : recherche dans les fichiers d'Open WebUI et `/v1/embeddings`, `/v1/rerank` dans l'API. |
 | Voix (option) | Dictée (Whisper) et lecture à voix haute (Kokoro, voix française) dans Open WebUI et l'API. |
+| Images (option) | ComfyUI sur la seconde carte : génération (Z-Image Turbo, Qwen-Image) et retouche (Qwen-Image-Edit) dans Open WebUI. |
 | Lecture des documents | Docling : tableaux, colonnes et PDF scannés (OCR en français) lus fidèlement par Open WebUI. |
 | Recherche web | SearXNG, moteur local sans pistage : le modèle cite des pages à jour. |
 | Exécution du code | Bac à sable Jupyter (Python, pandas, graphiques, Excel), sans accès au réseau ni à la machine. |
@@ -504,6 +505,28 @@ sudo ia-alertes tester
 sudo ia-alertes envoyer "Titre" "Message"
 ```
 
+### Rapport de la semaine
+
+Chaque lundi à 8 h, un résumé part sur les mêmes canaux, et vers les webhooks abonnés à `rapport.hebdomadaire`. Il contient :
+
+- les requêtes et les tokens de la semaine, par clé d'API ;
+- la disponibilité du moteur et sa pointe en tokens/s ;
+- l'énergie consommée par les cartes, et le coût estimé si le prix du kWh est renseigné ;
+- les mises à jour faites et celles en attente ;
+- la dernière sauvegarde, l'état des disques, l'espace libre ;
+- les alertes de la semaine.
+
+La disponibilité et la consommation viennent des statistiques Grafana : elles n'apparaissent que si les statistiques sont activées.
+
+Réglages : console, onglet « Sécurité & alertes », avec les boutons « Aperçu du rapport » et « Envoyer le rapport maintenant ». Les 12 derniers rapports sont gardés dans `/var/lib/ia/rapports`.
+
+```bash
+sudo ia-rapport apercu
+```
+```bash
+sudo ia-rapport envoyer
+```
+
 ## Webhooks
 
 Pour prévenir d'autres applications : automatisations (n8n, Make, Zapier, Home Assistant), messageries d'équipe (Slack, Discord, Mattermost, Google Chat) ou votre propre programme. À régler dans la console, onglet « Sécurité & alertes », carte « Webhooks » : nom, adresse, format, événements. Vingt webhooks au plus ; chacun peut être testé, coupé, supprimé, ou recevoir un nouveau secret.
@@ -676,6 +699,37 @@ sudo ia-deux-modeles activer Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8 code
 ```
 ```bash
 sudo ia-deux-modeles desactiver
+```
+
+## Images (ComfyUI)
+
+Option désactivée par défaut. ComfyUI génère et retouche des images sur la seconde carte, directement dans Open WebUI : bouton « Image » sous la zone de saisie, ou une simple demande (« dessine une affiche pour… »). Console, onglet « Modèle & inférence », carte « Images (ComfyUI) ».
+
+Modèles proposés, tous sous licence Apache 2.0 (utilisables commercialement) :
+
+| Modèle | Usage | Taille |
+|---|---|---|
+| Z-Image Turbo | Rapide (quelques secondes), photo-réaliste, texte dans l'image | 21 Go |
+| Qwen-Image 2512 | Le plus précis pour le texte, les affiches, les schémas (environ 30 s) | 30 Go |
+| Qwen-Image-Edit 2511 | Retouche d'une image envoyée dans la discussion | 30 Go |
+
+Deux places possibles :
+
+- **Seconde carte entière** (recommandé) : le modèle de texte passe sur la première carte, il doit donc y tenir (32 Go : profils `rapide`, `equilibre-4bits`, modèles MoE en 4 bits). Tous les modèles d'images sont utilisables.
+- **Partagée** : le modèle de texte garde les deux cartes mais laisse 14 Go libres sur chacune (`IA_IMAGES_MEMOIRE`), donc moins de contexte. Seul Z-Image Turbo, en version légère, est utilisable.
+
+Si le modèle de texte ne redémarre pas avec la nouvelle place, la configuration d'avant revient toute seule. Incompatible avec « Deux modèles en même temps », qui occupe aussi la seconde carte.
+
+ComfyUI est construit sur la machine (PyTorch officiel pour CUDA 13 et code de ComfyUI à la version fixée par IA-Station), sans image Docker tierce. Son interface peut être ouverte au réseau local (port 8188) pour composer vos propres chaînes de traitement : elle n'a pas de mot de passe et reste donc limitée aux réseaux autorisés du pare-feu, comme Open WebUI.
+
+```bash
+sudo ia-images activer --place carte --modeles z-image-turbo,qwen-image-edit
+```
+```bash
+sudo ia-images etat
+```
+```bash
+sudo ia-images desactiver
 ```
 
 ## Réglage automatique
@@ -860,9 +914,15 @@ Chaque nuit vers 4 h, la machine consulte la dernière version **stable** publi�
 - aucune requête n'est en cours ;
 - l'image Docker correspondante est publiée.
 
-Elle redémarre alors vLLM sur la nouvelle version et pose une question test. En cas d'échec, elle revient à l'ancienne version et ne retentera plus celle-ci. Pendant la bascule, de quelques minutes, `ia` passe par le cloud. Quand SGLang est le moteur en service, cette mise à jour attend qu'on revienne à vLLM.
+Elle redémarre alors vLLM sur la nouvelle version et pose une question test. Puis elle **contrôle** la nouvelle version : débit avec 1 flux et avec 8 en parallèle, et trois questions à réponse connue (calcul, connaissance, JSON). Les mêmes mesures sont prises sur l'ancienne version juste avant la bascule. La nouvelle version est refusée dans trois cas :
 
-SGLang se met à jour avec les autres composants (console, onglet « Mises à jour », ou `sudo ia-maj-systeme --sglang`) : dernière version stable, image CUDA 13, test et retour arrière s'il est en service.
+- elle ne charge pas le modèle ou rate la question test ;
+- elle est plus lente de plus de 10 % (réglable) ;
+- elle répond juste à moins de questions.
+
+Elle revient alors à l'ancienne version, ne retentera plus celle-ci et envoie une alerte avec la raison (par exemple « 1 flux : 247 tokens/s contre 490 (-49 %) »). Pendant la bascule, de quelques minutes, `ia` passe par le cloud. Quand SGLang est le moteur en service, cette mise à jour attend qu'on revienne à vLLM.
+
+SGLang se met à jour avec les autres composants (console, onglet « Mises à jour », ou `sudo ia-maj-systeme --sglang`) : dernière version stable, image CUDA 13, mêmes contrôles et retour arrière s'il est en service.
 
 À la main :
 ```bash

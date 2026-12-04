@@ -319,6 +319,8 @@ ACTIONS = {
     "comparer_moteurs": ("Comparaison de vLLM et SGLang", commande("ia-comparer")),
     "onduleur_detecter": ("Recherche d'un onduleur", commande("ia-onduleur", "detecter")),
     "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
+    "rapport_apercu": ("Rapport de la semaine (aperçu)", commande("ia-rapport", "apercu")),
+    "rapport_envoyer": ("Envoi du rapport de la semaine", commande("ia-rapport", "envoyer")),
 }
 
 
@@ -715,6 +717,7 @@ def configuration():
         "sauvegardes": json_outil("ia-sauvegarde", "liste", "--json") or [],
         "regler": json_outil("ia-regler", "--etat", "--json"),
         "deux_modeles": json_outil("ia-deux-modeles", "etat", "--json"),
+        "images": json_outil("ia-images", "etat", "--json", timeout=20),
         "services": json_outil("ia-services", "etat", "--json"),
         "sante": routeur("/sante", timeout=15),
         "conso_locale": consommation().get("local"),
@@ -880,6 +883,8 @@ def valider_maj(d):
     return {
         "VLLM_MAJ_AUTO": choix(d.get("maj_auto"), OUI_NON, "Mise à jour automatique"),
         "VLLM_MAJ_DELAI_JOURS": entier(d.get("maj_delai"), 0, 60, "Délai"),
+        "VLLM_MAJ_CONTROLE": choix(d.get("maj_controle", "oui"), OUI_NON, "Contrôle après mise à jour"),
+        "VLLM_MAJ_TOLERANCE": entier(d.get("maj_tolerance") or 10, 1, 50, "Baisse de débit tolérée"),
     }
 
 
@@ -985,6 +990,8 @@ def valider_alertes(d):
         "IA_ALERTES_SMTP_DE": exp, "IA_ALERTES_SMTP_A": dest,
         "IA_ALERTES_TEMP_MAX": str(entier(d.get("temp_max") or 85, 60, 100, "Température maximale")),
         "IA_ALERTES_DISQUE_MIN": str(entier(d.get("disque_min") or 10, 1, 50, "Disque libre minimal")),
+        "IA_RAPPORT_HEBDO": "oui" if d.get("rapport") else "non",
+        "IA_RAPPORT_PRIX_KWH": motif(str(d.get("prix_kwh") or "").strip().replace(",", "."), r"|[0-9]{1,2}(\.[0-9]{1,4})?", "Prix du kWh"),
     }
     # Secrets : vide = inchange, case « effacer » = supprime
     for cle, champ, valeur in (("IA_ALERTES_NTFY_JETON", "ntfy_jeton", texte_simple(d.get("ntfy_jeton"), "Jeton ntfy")),
@@ -1374,6 +1381,17 @@ class Console(http.server.BaseHTTPRequestHandler):
                                       commande("ia-deux-modeles", "activer", depot, nom, ctx, "--veille"))
                 return self.tache("deux_modeles", f"Deux modèles : {depot.split('/')[-1]} sur la seconde carte",
                                   commande("ia-deux-modeles", "activer", depot, nom, ctx))
+            if url.path == "/api/images":
+                if d.get("action") == "desactiver":
+                    return self.tache("images", "Désactivation des images", commande("ia-images", "desactiver"))
+                place = choix(d.get("place", "carte"), ("carte", "partage"), "Place sur les cartes")
+                modeles = d.get("modeles") or []
+                if not isinstance(modeles, list) or not modeles:
+                    raise Invalide("Choisissez au moins un modèle d'images.")
+                modeles = [choix(m, ("z-image-turbo", "qwen-image", "qwen-image-edit"), "Modèle d'images") for m in modeles]
+                interface = choix(d.get("interface", "non"), OUI_NON, "Interface ComfyUI")
+                return self.tache("images", "Images (ComfyUI)", commande("ia-images", "activer", "--place", place,
+                                                                         "--modeles", ",".join(modeles), "--interface", interface))
             if url.path.startswith("/api/reseau/"):
                 action = url.path.rsplit("/", 1)[1]
                 if action == "fixe":
@@ -1880,6 +1898,23 @@ PAGE = """<!doctype html>
         </form>
         <div class="boutons"><button type="button" id="deux-desactiver" hidden>Revenir à un seul modèle</button></div>
       </div>
+      <form class="carte" id="f-images">
+        <h2>Images (ComfyUI)</h2>
+        <p class="discret">Génération et retouche d'images sur la carte graphique, directement dans Open WebUI : bouton « Image » sous la zone de saisie, ou demandez simplement « dessine… ». Modèles libres (Apache 2.0), utilisables commercialement.</p>
+        <dl id="images-etat"></dl>
+        <label>Place sur les cartes
+          <select name="place">
+            <option value="carte">Seconde carte entière (recommandé)</option>
+            <option value="partage">Partagée avec le modèle de texte</option></select>
+          <small id="aide-images-place">Seconde carte : le modèle de texte passe sur la première carte (il doit tenir dans 32 Go) ; images en quelques secondes. Partagée : le modèle de texte garde les deux cartes mais avec moins de mémoire (contexte plus court) ; seul Z-Image Turbo (version légère) est possible.</small></label>
+        <fieldset id="images-modeles" class="champs"><legend>Modèles d'images</legend></fieldset>
+        <label class="case"><input type="checkbox" name="interface"> Ouvrir l'interface ComfyUI sur le réseau local (port 8188)
+          <small>Pour composer vos propres chaînes de traitement (workflows). Sans mot de passe : accessible seulement depuis les réseaux autorisés du pare-feu, comme Open WebUI.</small></label>
+        <div class="boutons"><button class="principal">Activer les images</button>
+          <button type="button" id="images-desactiver" hidden>Désactiver les images</button>
+          <a id="images-lien" class="bouton" target="_blank" rel="noopener" hidden>Ouvrir ComfyUI</a></div>
+        <small>Premier lancement : construction de ComfyUI (environ 10 Go) et téléchargement des modèles (20 à 30 Go chacun) : comptez 15 à 45 minutes selon la connexion. Le modèle de texte redémarre s'il change de place ; la configuration d'avant revient en cas d'échec.</small>
+      </form>
     </section>
 
     <section id="optim" class="onglet" hidden>
@@ -2077,6 +2112,8 @@ PAGE = """<!doctype html>
         <h2>Mise à jour automatique de vLLM</h2>
         <label class="case"><input type="checkbox" name="maj_auto"> Installer chaque nuit les nouvelles versions publiées sur github.com/vllm-project/vllm</label>
         <label>Jours de recul après la sortie d'une version<input name="maj_delai" type="number" min="0" max="60"></label>
+        <label class="case"><input type="checkbox" name="maj_controle"> Contrôler la nouvelle version de vLLM ou de SGLang : débit et réponses justes, mesurés avant et après ; retour automatique si elle fait moins bien</label>
+        <label>Baisse de débit tolérée (%)<input name="maj_tolerance" type="number" min="1" max="50"></label>
         <button class="principal">Enregistrer</button>
       </form>
     </section>
@@ -2334,9 +2371,17 @@ PAGE = """<!doctype html>
           <label>Température maximale d'une carte (°C)<input name="temp_max" type="number" min="60" max="100"></label>
           <label>Espace disque libre minimal (%)<input name="disque_min" type="number" min="1" max="50"></label>
         </div>
+        <h3>Rapport de la semaine</h3>
+        <p class="discret">Chaque lundi à 8 h, sur les mêmes canaux : requêtes et tokens par clé, disponibilité du moteur, consommation des cartes, mises à jour, sauvegarde, disques et alertes de la semaine.</p>
+        <div class="champs">
+          <label class="case"><input type="checkbox" name="rapport"> Envoyer le rapport de la semaine</label>
+          <label>Prix du kWh (€, facultatif, pour le coût estimé)<input name="prix_kwh" inputmode="decimal" placeholder="0,25"></label>
+        </div>
         <div class="boutons">
           <button class="principal">Enregistrer</button>
           <button type="button" data-action="alertes_tester">Envoyer un essai</button>
+          <button type="button" data-action="rapport_apercu">Aperçu du rapport</button>
+          <button type="button" data-action="rapport_envoyer">Envoyer le rapport maintenant</button>
         </div>
       </form>
       <div class="carte" id="carte-webhooks">
@@ -2458,7 +2503,7 @@ input.moyen{max-width:11em}
 .note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
 .liste{margin:0 0 16px;padding-left:20px;color:var(--discret)}
 a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}
-a.bouton:hover{border-color:var(--accent)}a.bouton.principal{background:var(--accent);border-color:var(--accent);color:var(--accent-texte)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
+fieldset.champs{border:0;padding:0;margin:0;min-width:0}fieldset.champs legend{font-weight:600;margin-bottom:4px}a.bouton:hover{border-color:var(--accent)}a.bouton.principal{background:var(--accent);border-color:var(--accent);color:var(--accent-texte)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
 .cle{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--bord)}
 .cle:last-child{border-bottom:0}.carte h3{margin-top:20px}
 .mesures{width:100%;border-collapse:collapse;font-size:13.5px;margin:8px 0;font-variant-numeric:tabular-nums}
@@ -2697,6 +2742,7 @@ async function chargerConfig() {
   fs.swap_off.checked = (s.IA_SWAP || 'non') === 'non'; fs.alleger.checked = (s.IA_ALLEGER || 'oui') === 'oui';
   fs.tuned.value = s.IA_TUNED_PROFIL || 'accelerator-performance'; fs.mitigations_off.checked = s.IA_MITIGATIONS === 'non';
   const fm = $('#f-maj'); fm.maj_auto.checked = (v.VLLM_MAJ_AUTO || 'oui') === 'oui'; fm.maj_delai.value = v.VLLM_MAJ_DELAI_JOURS || 2;
+  fm.maj_controle.checked = (v.VLLM_MAJ_CONTROLE || 'oui') === 'oui'; fm.maj_tolerance.value = v.VLLM_MAJ_TOLERANCE || 10;
   const fr = $('#f-routage'), ia = c.ia;
   const options = (sel, liste, vide) => sel.replaceChildren(...(vide ? [[ '', vide ]] : []).concat(liste.map(m => [m, m]))
     .map(([valeur, texte]) => { const o = document.createElement('option'); o.value = valeur; o.textContent = texte; return o; }));
@@ -2706,7 +2752,7 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
-  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes, c.sante); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes, c.sante); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
@@ -2775,7 +2821,8 @@ function afficherMesures(liste) {
 formulaire('#f-station', '/api/config/station', f => ({limite_w: val(f, 'limite_w'), noyau_opti: ouiNon(val(f, 'noyau_opti')),
   swap: ouiNon(!val(f, 'swap_off')), alleger: ouiNon(val(f, 'alleger')), tuned: val(f, 'tuned'),
   mitigations: ouiNon(!val(f, 'mitigations_off'))}));
-formulaire('#f-maj', '/api/config/maj', f => ({maj_auto: ouiNon(val(f, 'maj_auto')), maj_delai: val(f, 'maj_delai')}));
+formulaire('#f-maj', '/api/config/maj', f => ({maj_auto: ouiNon(val(f, 'maj_auto')), maj_delai: val(f, 'maj_delai'),
+  maj_controle: ouiNon(val(f, 'maj_controle')), maj_tolerance: val(f, 'maj_tolerance')}));
 formulaire('#f-routage', '/api/config/routage', f => ({reflexion: ouiNon(val(f, 'reflexion')), juge: val(f, 'juge'), seuil: val(f, 'seuil'),
   modele_cloud: val(f, 'modele_cloud'), effort: val(f, 'effort'), modele_juge: val(f, 'modele_juge')}));
 $('#f-cloud').addEventListener('submit', async e => { e.preventDefault();
@@ -2891,6 +2938,7 @@ function afficherSecurite(c) {
   fa.smtp_serveur.value = a.IA_ALERTES_SMTP_SERVEUR || ''; fa.smtp_port.value = a.IA_ALERTES_SMTP_PORT || 587;
   fa.smtp_utilisateur.value = a.IA_ALERTES_SMTP_UTILISATEUR || ''; fa.smtp_de.value = a.IA_ALERTES_SMTP_DE || '';
   fa.smtp_a.value = a.IA_ALERTES_SMTP_A || ''; fa.temp_max.value = a.IA_ALERTES_TEMP_MAX || 85; fa.disque_min.value = a.IA_ALERTES_DISQUE_MIN || 10;
+  fa.rapport.checked = (a.IA_RAPPORT_HEBDO || 'oui') === 'oui'; fa.prix_kwh.value = (a.IA_RAPPORT_PRIX_KWH || '').replace('.', ',');
   for (const [champ, cle] of [['ntfy_jeton', 'IA_ALERTES_NTFY_JETON'], ['telegram_jeton', 'IA_ALERTES_TELEGRAM_JETON'], ['smtp_mdp', 'IA_ALERTES_SMTP_MDP']]) {
     fa[champ].value = ''; fa[champ].placeholder = a[cle] ? 'enregistré (laisser vide pour le garder)' : '';
     const etat = $('#etat-' + champ); etat.replaceChildren();
@@ -3142,6 +3190,46 @@ document.querySelectorAll('#f-deux [name=mode]').forEach(r => r.onchange = () =>
 $('#deux-desactiver').onclick = () => {
   if (!confirm('Revenir à un seul modèle réparti sur les deux cartes ?')) return;
   lancerTache(api('/api/deux-modeles', {action: 'desactiver'})); };
+
+// ---------------------------------------------------------------- images (ComfyUI)
+function afficherImages(d) {
+  const f = $('#f-images'), carte = f.closest('.carte') || f;
+  if (!d) { $('#images-etat').innerHTML = ''; return; }
+  const actif = d.actif;
+  f.place.value = d.place || 'carte'; f.interface.checked = !!d.interface;
+  const texte = {absent: 'arrêté', running: d.pret ? 'prêt' : 'démarrage…', exited: 'arrêté (erreur)', restarting: 'redémarre en boucle'};
+  dl($('#images-etat'), actif ? [
+    ['État', `ComfyUI ${d.version} · ${texte[d.conteneur] || d.conteneur}`, d.pret ? 'etat-ok' : 'etat-att'],
+    ['Place', d.place === 'partage' ? `partagée (${d.memoire} Go laissés sur chaque carte)` : 'seconde carte entière'],
+    ['Modèles', d.modeles.filter(m => m.choisi).map(m => m.titre + (m.installe ? '' : ' (à télécharger)')).join(', ') || 'aucun']]
+    : [['État', d.deux_modeles ? 'désactivé (la seconde carte sert au second modèle de texte)' : 'désactivé']]);
+  const zone = $('#images-modeles'), coches = new Set([...zone.querySelectorAll('input:checked')].map(x => x.value));
+  const premier = !zone.querySelector('input');
+  zone.replaceChildren(zone.querySelector('legend') || Object.assign(document.createElement('legend'), {textContent: 'Modèles d\'images'}),
+    ...d.modeles.map(m => {
+      const l = document.createElement('label'); l.className = 'case';
+      const c = document.createElement('input'); c.type = 'checkbox'; c.name = 'modele'; c.value = m.nom;
+      c.checked = premier ? m.choisi : coches.has(m.nom);
+      const s = document.createElement('small');
+      s.textContent = `${m.description} ${m.taille_go} Go${m.installe ? ', installé' : ''}${m.retouche ? ' — retouche d\'une image envoyée' : ''}.`;
+      l.append(c, ` ${m.titre}`, s); return l; }));
+  $('#images-desactiver').hidden = !actif;
+  f.querySelector('button.principal').textContent = actif ? 'Appliquer' : 'Activer les images';
+  f.querySelector('button.principal').disabled = !!d.deux_modeles && !actif;
+  const lien = $('#images-lien');
+  lien.hidden = !(actif && d.interface && d.pret);
+  lien.href = `http://${location.hostname}:${d.port || 8188}/`;
+}
+$('#f-images').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  const modeles = [...f.querySelectorAll('input[name=modele]:checked')].map(x => x.value);
+  if (!modeles.length) { message('Choisissez au moins un modèle d\'images.', true); return; }
+  if (f.place.value === 'partage' && modeles.some(m => m !== 'z-image-turbo')) {
+    message('En place partagée, seul Z-Image Turbo est possible : décochez les modèles Qwen ou choisissez la seconde carte.', true); return; }
+  if (!confirm('Installer et démarrer la génération d\'images ? Le modèle de texte peut redémarrer (quelques minutes).')) return;
+  lancerTache(api('/api/images', {action: 'activer', place: f.place.value, modeles, interface: f.interface.checked ? 'oui' : 'non'})); });
+$('#images-desactiver').onclick = () => {
+  if (!confirm('Désactiver les images ? Le modèle de texte reprend toute la place (redémarrage de quelques minutes).')) return;
+  lancerTache(api('/api/images', {action: 'desactiver'})); };
 
 // ---------------------------------------------------------------- documents et voix
 function afficherServices(c) {

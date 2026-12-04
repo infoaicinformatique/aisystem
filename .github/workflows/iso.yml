@@ -30,8 +30,10 @@ jobs:
 
       - name: Version
         id: version
+        env:
+          VERSION_DEMANDEE: ${{ github.event.inputs.version }}
         run: |
-          v="${{ github.event.inputs.version }}"
+          v="$VERSION_DEMANDEE"
           [ "${{ github.event_name }}" = push ] && v="${GITHUB_REF_NAME}"
           [ -n "$v" ] || v="v$(date +%Y.%m.%d)"
           [[ "$v" =~ ^v[0-9A-Za-z._-]+$ ]] || { echo "Version invalide : $v"; exit 1; }
@@ -69,18 +71,22 @@ jobs:
         working-directory: /mnt/version
         run: |
           v="${{ steps.version.outputs.version }}"
+          # Nombre de morceaux selon la taille de l'ISO (2 ou 3)
+          NB=$(ls ia-station-24.04.5.iso.part? | wc -l)
+          MORCEAUX=$(ls ia-station-24.04.5.iso.part? | sed 's/.*\.//; s/^/`./; s/$/`/' | paste -sd, - | sed 's/,/, /g')
+          COPIE=$(ls ia-station-24.04.5.iso.part? | paste -sd+ - | sed 's/+/ + /g')
           cat > notes.md <<EOF
           ISO d'installation d'IA-Station (Ubuntu Server 24.04.5, 2 × RTX 5090), construite depuis \`${GITHUB_SHA:0:7}\`.
 
           ## Recoller l'ISO
 
-          GitHub limite chaque fichier à 2 Go : l'ISO est en 3 morceaux.
+          GitHub limite chaque fichier à 2 Go : l'ISO est en $NB morceaux.
 
-          **Windows, le plus simple** : téléchargez les 3 morceaux (\`.part0\`, \`.part1\`, \`.part2\`), le fichier \`.sha256\` et \`recoller-iso.bat\` dans un même dossier, puis double-cliquez sur \`recoller-iso.bat\` : il produit \`ia-station-24.04.5.iso\` et vérifie son empreinte.
+          **Windows, le plus simple** : téléchargez les $NB morceaux ($MORCEAUX), le fichier \`.sha256\` et \`recoller-iso.bat\` dans un même dossier, puis double-cliquez sur \`recoller-iso.bat\` : il produit \`ia-station-24.04.5.iso\` et vérifie son empreinte.
 
           **Windows, à la main** (Invite de commandes \`cmd\`, dans le dossier des fichiers téléchargés) :
           \`\`\`
-          copy /b ia-station-24.04.5.iso.part0 + ia-station-24.04.5.iso.part1 + ia-station-24.04.5.iso.part2 ia-station-24.04.5.iso
+          copy /b $COPIE ia-station-24.04.5.iso
           certutil -hashfile ia-station-24.04.5.iso SHA256
           \`\`\`
 

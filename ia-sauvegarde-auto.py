@@ -21,6 +21,7 @@ import fcntl
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -261,7 +262,10 @@ def lancer():
         distants = {f["nom"]: f["octets"] for f in liste_distante(c)}
         if distants.get(nom) != taille:
             raise SystemExit("La sauvegarde envoyée n'a pas la bonne taille à la destination : envoi incomplet.")
-        gardes, a_supprimer = a_garder(distants, int(c.get("IA_SAUV_JOURS") or 7), int(c.get("IA_SAUV_SEMAINES") or 4),
+        # Rotation limitee aux sauvegardes de cette machine : une destination partagee par plusieurs
+        # stations ne voit jamais l'une effacer celles d'une autre
+        de_la_machine = re.compile(rf"^ia-station-{re.escape(socket.gethostname())}-\d{{8}}-\d{{6}}-auto\.sauvegarde$")
+        gardes, a_supprimer = a_garder([n for n in distants if de_la_machine.match(n)], int(c.get("IA_SAUV_JOURS") or 7), int(c.get("IA_SAUV_SEMAINES") or 4),
                                        int(c.get("IA_SAUV_MOIS") or 6))
         for n in sorted(a_supprimer):
             rclone("deletefile", f"{dest}/{n}", timeout=300)

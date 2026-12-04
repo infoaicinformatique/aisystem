@@ -56,7 +56,25 @@ else
   echo "Profil inconnu : $1 (profils : rapide, equilibre, equilibre-4bits, qualite, code)" >&2; exit 1
 fi
 
+# Le mode « deux modeles » et la place « carte » des images reduisent le modele a une carte : ces profils,
+# calcules pour deux cartes, n'y tiendraient pas
+STATION=$(dirname "$CONF")/station.conf
+if grep -q '^IA_DEUX_MODELES="oui"' "$STATION" 2>/dev/null || grep -q '^VLLM_IMAGES_AVANT="[^"]' "$CONF"; then
+  echo "Le modele n'a qu'une carte (deux modeles ou images actifs) : choisissez-le dans la console (ia-prereglages), qui en tient compte." >&2
+  exit 1
+fi
+# La nouvelle configuration est preparee a part, puis appliquee avec verification (ancienne remise si echec)
+REEL=$CONF
+if [ -z "${IA_VLLM_CONF:-}" ] && systemctl is-enabled vllm >/dev/null 2>&1; then
+  CONF=$(mktemp /tmp/vllm-modele-XXXXXX.conf); cat "$REEL" > "$CONF"
+fi
 fixer VLLM_MODELE "$depot"
+# Reglages fins du modele precedent (repartition, lots, adaptateurs LoRA) : remis aux valeurs sures
+fixer VLLM_REPARTITION tp
+fixer VLLM_MAX_SEQS ""
+fixer VLLM_MAX_BATCH_TOKENS ""
+fixer VLLM_LORA ""
+fixer VLLM_LORA_MODELE ""
 fixer VLLM_MAX_LEN "$ctx"
 fixer VLLM_KV_DTYPE "$kv"
 fixer VLLM_ARGS_SUP "$opts"
@@ -67,8 +85,8 @@ fixer VLLM_SPEC_BROUILLON "$brouillon"
 fixer VLLM_SPECULATIF "${spec:-non}"
 case "${spec:-non}" in dflash) fixer VLLM_SPEC_TOKENS 7 ;; *) fixer VLLM_SPEC_TOKENS 3 ;; esac
 echo "Modele : $depot (contexte $ctx tokens, cache KV $kv)"
-if [ -z "${IA_VLLM_CONF:-}" ] && systemctl is-enabled vllm >/dev/null 2>&1; then
-  systemctl restart vllm
-  echo "vLLM redemarre. Premier lancement d'un modele : telechargement puis chargement (plusieurs minutes)."
+if [ "$CONF" != "$REEL" ]; then
+  echo "vLLM redemarre et se verifie. Premier lancement d'un modele : telechargement puis chargement (plusieurs minutes)."
   echo "Suivi : journalctl -u vllm -f      Etat : ia statut"
+  exec /usr/local/bin/ia-appliquer-vllm "$CONF"
 fi

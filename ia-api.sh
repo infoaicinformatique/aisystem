@@ -28,6 +28,7 @@
 #   IA_API_PORT    port HTTPS  (defaut : 443)
 #   IA_API_HTTP    oui | non   ecoute aussi en HTTP non chiffre sur le port 8080 (defaut : non)
 set -euo pipefail
+umask 077   # cles d'API et fichiers temporaires : root seulement (droits plus larges poses explicitement)
 ETC=${IA_ETC:-/etc/ia}
 SITE=${IA_NGINX_SITE:-/etc/nginx/conf.d/ia-station-api.conf}
 CLES=$ETC/api-cles.tsv
@@ -39,8 +40,10 @@ IA_API_PORT=${IA_API_PORT:-443}
 IA_API_HTTP=${IA_API_HTTP:-non}
 
 recharger_nginx() {
-  if [ -n "${IA_NGINX_TEST:-}" ]; then "$IA_NGINX_TEST"; sleep 1; return; fi   # utilise par les tests
-  nginx -t -q && systemctl reload nginx 2>/dev/null || systemctl restart nginx
+  if [ -n "${IA_NGINX_TEST:-}" ]; then "$IA_NGINX_TEST" || return 1; sleep 1; return 0; fi   # utilise par les tests
+  # Configuration refusee : nginx garde l'ancienne en service (un redemarrage l'arreterait)
+  nginx -t -q 2>/dev/null || { echo "Configuration nginx refusee (nginx -t)." >&2; return 1; }
+  systemctl reload nginx 2>/dev/null || systemctl restart nginx
   sleep 1   # le rechargement est asynchrone : la cle creee ou revoquee est effective au retour
 }
 
@@ -168,7 +171,7 @@ appliquer() {
   fi
   local http=""
   [ "$IA_API_HTTP" = oui ] && http="    listen 8080;"
-  umask 022
+  [ -f "$SITE" ] && cp -p "$SITE" "$SITE.precedent"
   cat > "$SITE" <<EOF
 # IA-Station : passerelle API (genere par ia-api, ne pas modifier a la main)
 # Les cles (« Bearer sk-ia-... », 53 caracteres) depassent la taille par defaut de la table
@@ -192,7 +195,12 @@ $(corps_serveur)
 $(bloc_public)
 EOF
   if grep -q 'location = /mcp' "$SITE"; then chmod 600 "$SITE"; else chmod 644 "$SITE"; fi
-  recharger_nginx
+  if ! recharger_nginx; then
+    # La configuration d'avant est remise sur le disque (sinon nginx ne redemarrerait plus)
+    if [ -f "$SITE.precedent" ]; then mv "$SITE.precedent" "$SITE"; else rm -f "$SITE"; fi
+    return 1
+  fi
+  rm -f "$SITE.precedent"
   parefeu
   echo "API distante active : https://<adresse>:$IA_API_PORT/v1$( [ "$IA_API_HTTP" = oui ] && echo " (et http://<adresse>:8080/v1)")"
 }
@@ -235,7 +243,7 @@ case "${1:-}" in
     EXPIRE=jamais LIMITE=illimitee QJ=aucun QM=aucun; options_cle "${@:3}"
     if [ -f "$CLES" ] && cut -f1 "$CLES" | grep -qxF "$2"; then echo "Une cle porte deja ce nom." >&2; exit 1; fi
     cle="sk-ia-$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 40)"
-    umask 077; printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$cle" "$(date '+%F %H:%M')" "$EXPIRE" "$LIMITE" "$QJ" "$QM" >> "$CLES"
+    umask 077; printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$cle" "$(date '+%F %H:%M')" "$EXPIRE" "$LIMITE" "$QJ" "$QM" >> "$CLES"; chmod 600 "$CLES"
     if ! appliquer >/dev/null; then
       # nginx a refuse la configuration : la cle est annulee (la passerelle reste fermee)
       awk -F'\t' -v n="$2" '$1 != n' "$CLES" > "$CLES.tmp" && cat "$CLES.tmp" > "$CLES" && rm -f "$CLES.tmp"

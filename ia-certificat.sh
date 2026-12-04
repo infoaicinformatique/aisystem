@@ -3,7 +3,7 @@
 # certificat auto-signe qui reste utilise pour l'adresse IP et le nom <machine>.local.
 #
 #   ia-certificat etat [--json]
-#   ia-certificat tailscale [--cle-auth <cle>]
+#   ia-certificat tailscale [--cle-auth <cle> | --cle-auth-fichier <fichier>]
 #        installe Tailscale (reseau prive : acces a distance sans ouvrir de port) et obtient un
 #        certificat pour <machine>.<reseau>.ts.net ; sans cle d'authentification, affiche le lien de
 #        connexion a ouvrir, puis relancer la commande une fois connecte
@@ -74,13 +74,22 @@ statut_ts() { tailscale status --json 2>/dev/null || echo '{}'; }
 
 cmd_tailscale() {
   racine
-  local cle="" etat domaine lien tmp
-  [ "${1:-}" = --cle-auth ] && cle=${2:?cle d\'authentification manquante}
+  local cle="" fichier_cle="" etat domaine lien tmp
+  # La cle ne passe jamais en argument de tailscale (visible par tous dans « ps ») : par un fichier
+  # root seulement, detruit a la fin. --cle-auth-fichier : fichier ecrit par la console.
+  case "${1:-}" in
+    --cle-auth) cle=${2:?cle d\'authentification manquante} ;;
+    --cle-auth-fichier) fichier_cle=${2:?fichier manquant}; cle=x ;;
+  esac
+  if [ -n "$cle" ] && [ -z "$fichier_cle" ]; then
+    fichier_cle=$(mktemp); chmod 600 "$fichier_cle"; printf '%s' "$cle" > "$fichier_cle"
+  fi
+  [ -n "$fichier_cle" ] && trap 'rm -f "$fichier_cle"' EXIT
   installer_tailscale
   etat=$(statut_ts | jq -r '.BackendState // "?"')
   if [ "$etat" != Running ]; then
     if [ -n "$cle" ]; then
-      tailscale up --authkey "$cle" --hostname "$(hostname)" --timeout 60s >/dev/null
+      tailscale up --authkey "file:$fichier_cle" --hostname "$(hostname)" --timeout 60s >/dev/null
     else
       # Connexion interactive : le lien s'affiche dans l'etat de Tailscale
       timeout 15 tailscale up --hostname "$(hostname)" --timeout 10s >/dev/null 2>&1 || true
@@ -93,6 +102,7 @@ cmd_tailscale() {
       fi
     fi
   fi
+  [ -n "$fichier_cle" ] && rm -f "$fichier_cle"   # connexion faite : la cle n'a plus a rester sur le disque
   domaine=$(statut_ts | jq -r '.Self.DNSName // empty' | sed 's/\.$//')
   [ -n "$domaine" ] || { echo "Nom Tailscale introuvable (MagicDNS desactive ?)." >&2; exit 1; }
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT

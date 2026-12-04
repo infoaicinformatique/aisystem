@@ -20,6 +20,7 @@ depend de la machine (image vLLM, nombre de cartes, utilisateur), refuse un pare
 couperait votre acces, puis reapplique tout et redemarre les services concernes.
 """
 import getpass
+import glob
 import json
 import os
 import pwd
@@ -46,6 +47,12 @@ NOM = re.compile(r"^[A-Za-z0-9._-]{1,120}\.sauvegarde$")
 # Reglages propres a la machine : jamais remplaces par ceux d'une sauvegarde
 PROPRES_VLLM = ("VLLM_IMAGE", "VLLM_IMAGE_PRECEDENTE", "VLLM_TP")
 PROPRES_STATION = ("IA_UTILISATEUR",)
+# Place des modeles sur les cartes (deux modeles, images) : celle de la machine, pas celle de la
+# sauvegarde (sinon « device=0 » d'une sauvegarde irait avec 2 cartes ici, et le moteur ne demarrerait plus)
+PLACE_VLLM = ("VLLM_GPUS", "VLLM_TP_AVANT", "VLLM_REPARTITION_AVANT", "VLLM_KV_RAM_AVANT", "VLLM_IMAGES_AVANT",
+              "VLLM_VEILLE", "VLLM_GPU_MEM")
+PLACE_STATION = ("IA_DEUX_MODELES", "IA_DEUX_MODELES_MODE", "IA_IMAGES", "IA_IMAGES_PLACE")
+LORA = os.environ.get("IA_LORA_ADAPTATEURS", "/opt/ia/lora/adaptateurs")
 CLES_PAREFEU = ("IA_PAREFEU", "IA_PAREFEU_RESEAUX", "IA_PAREFEU_API_PARTOUT")
 
 
@@ -155,7 +162,12 @@ def fr(x):
 # ================================================================ creation
 
 def creer(mdp, conversations=True, libelle="", tourner=True):
+    os.umask(0o077)   # copies de travail en clair : root seulement, des le debut
     os.makedirs(DOSSIER, mode=0o700, exist_ok=True)
+    # Copies de travail en clair laissees par une sauvegarde interrompue (delai depasse, coupure)
+    for f in glob.glob(f"{DOSSIER}/.prep-*"):
+        if time.time() - os.path.getmtime(f) > 6 * 3600:
+            shutil.rmtree(f, ignore_errors=True) if os.path.isdir(f) else os.remove(f)
     date = time.strftime("%Y%m%d-%H%M%S")
     nom = f"ia-station-{socket.gethostname()}-{date}{('-' + libelle) if libelle else ''}{SUFFIXE}"
     with tempfile.TemporaryDirectory(dir=DOSSIER, prefix=".prep-") as prep:
@@ -182,6 +194,10 @@ def creer(mdp, conversations=True, libelle="", tourner=True):
             os.makedirs(f"{prep}/grafana", exist_ok=True)
             copier_arbre(f"{DONNEES}/grafana", f"{prep}/grafana", exclure=("plugins", "csv", "png", "pdf"))
             contenu.append("tableaux Grafana")
+        # Adaptateurs LoRA : resultat d'un entrainement (pas retelechargeable), quelques centaines de Mo
+        if os.path.isdir(LORA) and os.listdir(LORA):
+            copier_arbre(LORA, f"{prep}/lora")
+            contenu.append("adaptateurs LoRA")
         vol = volume_webui() if conversations else None
         if vol and os.path.isdir(vol):
             copier_arbre(vol, f"{prep}/open-webui", exclure=("cache",))
@@ -209,9 +225,13 @@ def creer(mdp, conversations=True, libelle="", tourner=True):
 
 
 def rotation():
+    """Les 10 plus recentes faites a la main (ou avant une restauration) et les 3 plus recentes automatiques,
+    comptees a part : des envois automatiques en echec n'evincent jamais les autres."""
     fichiers = sorted((f for f in os.listdir(DOSSIER) if f.endswith(SUFFIXE)),
                       key=lambda f: os.path.getmtime(f"{DOSSIER}/{f}"), reverse=True)
-    for f in fichiers[GARDER:]:
+    auto = [f for f in fichiers if f.endswith("-auto" + SUFFIXE)]
+    autres = [f for f in fichiers if f not in auto]
+    for f in autres[GARDER:] + auto[3:]:
         os.remove(f"{DOSSIER}/{f}")
 
 
@@ -257,6 +277,7 @@ def restaurer(chemin, mdp, conversations=True, client=None):
 
         avant_vllm = lire_conf(f"{ETC}/vllm.conf")
         avant_station = lire_conf(f"{ETC}/station.conf")
+        avant_vllm2 = open(f"{ETC}/vllm2.conf", encoding="utf-8").read() if os.path.exists(f"{ETC}/vllm2.conf") else None
         etapes = []
         # 1. Reglages
         if os.path.isdir(f"{base}/etc-ia"):
@@ -265,8 +286,15 @@ def restaurer(chemin, mdp, conversations=True, client=None):
                 os.makedirs(os.path.join(ETC, rel), exist_ok=True)
                 for f in fichiers:
                     shutil.copy2(os.path.join(racine, f), os.path.join(ETC, rel, f))
-            fixer_conf(f"{ETC}/vllm.conf", {k: avant_vllm[k] for k in PROPRES_VLLM if k in avant_vllm})
-            fixer_conf(f"{ETC}/station.conf", {k: avant_station[k] for k in PROPRES_STATION if k in avant_station})
+            fixer_conf(f"{ETC}/vllm.conf", {k: avant_vllm.get(k, "") for k in PROPRES_VLLM + PLACE_VLLM
+                                            if k in avant_vllm or k in lire_conf(f"{ETC}/vllm.conf")})
+            fixer_conf(f"{ETC}/station.conf", {k: avant_station.get(k, "") for k in PROPRES_STATION + PLACE_STATION
+                                               if k in avant_station or k in lire_conf(f"{ETC}/station.conf")})
+            if avant_vllm2 is not None:   # second modele de la machine (s'il y en a un), pas celui de la sauvegarde
+                with open(f"{ETC}/vllm2.conf", "w", encoding="utf-8") as f:
+                    f.write(avant_vllm2)
+            elif os.path.exists(f"{ETC}/vllm2.conf") and avant_station.get("IA_DEUX_MODELES") != "oui":
+                os.remove(f"{ETC}/vllm2.conf")
             etapes.append("réglages")
         # 2. Cle du cloud de l'utilisateur de la machine
         if os.path.isdir(f"{base}/utilisateur"):
@@ -292,6 +320,16 @@ def restaurer(chemin, mdp, conversations=True, client=None):
             copier_arbre(f"{base}/open-webui", vol)
             lancer(["docker", "start", "open-webui"], timeout=60)
             etapes.append("conversations")
+            # Base d'Open WebUI remplacee : la connexion des outils MCP y est a recreer
+            try:
+                os.remove(f"{ETAT}/mcp/webui.sig")
+            except OSError:
+                pass
+        # 4 bis. Adaptateurs LoRA (ceux de la machine sont gardes, ceux de la sauvegarde ajoutes)
+        if os.path.isdir(f"{base}/lora"):
+            os.makedirs(LORA, exist_ok=True)
+            copier_arbre(f"{base}/lora", LORA)
+            etapes.append("adaptateurs LoRA")
         # 5. Grafana
         if os.path.isfile(f"{base}/grafana/grafana.db"):
             lancer(["docker", "stop", "ia-grafana"], timeout=60)
@@ -324,6 +362,10 @@ def restaurer(chemin, mdp, conversations=True, client=None):
               else "VPN : à réactiver (console, Sécurité & alertes).")
     if os.path.exists(f"{BIN}/ia-sauvegarde-auto"):
         print(lancer([f"{BIN}/ia-sauvegarde-auto", "appliquer"], timeout=120).stdout.strip())
+    if os.path.exists(f"{ETC}/mcp.json") and os.path.exists(f"{BIN}/ia-mcp"):
+        # Jeton et dossiers restaures : le conteneur des outils repart avec eux (sinon 401 sur /mcp)
+        r = lancer([f"{BIN}/ia-mcp", "appliquer"], timeout=900)
+        print("Outils MCP réappliqués." if r.returncode == 0 else "Outils MCP : à réappliquer (sudo ia-mcp appliquer).")
     if os.path.exists(f"{BIN}/ia-services"):
         # Services annexes (documents, voix, recherche, code) : en arriere-plan, telechargements possibles
         lancer(["systemd-run", "--quiet", "--unit=ia-services-apres-restauration", f"{BIN}/ia-services", "appliquer"])

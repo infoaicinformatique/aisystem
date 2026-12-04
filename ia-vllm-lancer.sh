@@ -114,6 +114,17 @@ if [ "${VLLM_VEILLE:-non}" = oui ]; then
   OPTS+=(--enable-sleep-mode)
   VEILLE_ENV=(-e VLLM_SERVER_DEV_MODE=1)
   AUTRE=8001; [ "$PORT_HOTE" = 8001 ] && AUTRE=8000
+  # Le second modele suit chaque redemarrage du principal (PartOf) et demarrerait en meme temps que lui :
+  # il attend que le principal reponde (ou s'arrete) pour l'endormir, sinon les deux chargeraient
+  # leurs poids sur les memes cartes
+  if [ -n "${IA_VLLM_INSTANCE:-}" ]; then
+    # (au plus 1 h ; le conteneur du principal peut mettre quelques secondes a apparaitre)
+    for i in $(seq 1 720); do
+      curl -sf -m 5 "http://127.0.0.1:$AUTRE/health" >/dev/null 2>&1 && break
+      [ "$i" -gt 12 ] && [ "$(docker inspect -f '{{.State.Running}}' vllm 2>/dev/null)" != true ] && break
+      sleep 5
+    done
+  fi
   if curl -sf -m 5 "http://127.0.0.1:$AUTRE/is_sleeping" 2>/dev/null | grep -q '"is_sleeping": *false'; then
     curl -sf -m 180 -X POST "http://127.0.0.1:$AUTRE/sleep?level=1" >/dev/null 2>&1 || true
   fi
@@ -127,7 +138,10 @@ fi
 # Adaptateurs LoRA (ia-lora) : servis a cote du modele, chacun sous son nom (model: "<nom>"), sans
 # second chargement du modele. Modele principal seulement ; un adaptateur absent est ignore.
 LORA_VOL=()
-if [ -z "${IA_VLLM_INSTANCE:-}" ] && [ -n "${VLLM_LORA:-}" ]; then
+if [ -z "${IA_VLLM_INSTANCE:-}" ] && [ -n "${VLLM_LORA:-}" ] && [ "${VLLM_LORA_MODELE:-$VLLM_MODELE}" != "$VLLM_MODELE" ]; then
+  # Un adaptateur ne sert qu'au modele sur lequel il a ete entraine : apres un changement de modele, ignore
+  echo "Adaptateurs LoRA ignores : entraines pour $VLLM_LORA_MODELE (reactivez-les avec ce modele : ia-lora)." >&2
+elif [ -z "${IA_VLLM_INSTANCE:-}" ] && [ -n "${VLLM_LORA:-}" ]; then
   MODULES=()
   IFS=, read -ra NOMS_LORA <<< "$VLLM_LORA"
   for n in "${NOMS_LORA[@]}"; do

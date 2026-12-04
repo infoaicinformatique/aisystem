@@ -72,6 +72,7 @@ un_seul_modele() { # retour a la configuration d'origine (un modele sur toutes l
   fixer VLLM_GPUS all
   fixer VLLM_TP "$(valeur VLLM_TP_AVANT "$CONF")"
   fixer VLLM_REPARTITION "$(valeur VLLM_REPARTITION_AVANT "$CONF")"
+  local kv; kv=$(valeur VLLM_KV_RAM_AVANT "$CONF"); fixer VLLM_KV_RAM "${kv:-auto}"
 }
 
 case "${1:-}" in
@@ -88,10 +89,10 @@ case "${1:-}" in
     if [ -z "$NOM" ]; then NOM=$(tr '[:upper:]' '[:lower:]' <<< "${DEPOT##*/}" | tr -c 'a-z0-9._\n-' '-'); fi
     [[ "$NOM" =~ ^[a-z0-9][a-z0-9._-]{0,40}$ ]] && [ "$NOM" != local ] || { echo "Nom invalide (lettres minuscules, chiffres, . _ -, pas « local »)." >&2; exit 1; }
     verrou_moteur || { echo "Une autre operation sur le moteur est en cours." >&2; exit 1; }
-    CARTES=${IA_NB_CARTES:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU' || echo 0)}
+    CARTES=${IA_NB_CARTES:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU' || true)}
     [ "$CARTES" -ge 2 ] || [ "$VEILLE" = oui ] || { echo "Il faut deux cartes graphiques (ou la bascule : --veille)." >&2; exit 1; }
-    if [ "$VEILLE" != oui ] && grep -q '^IA_IMAGES="oui"' "$STATION" 2>/dev/null; then
-      echo "La generation d'images occupe deja la seconde carte : desactivez-la d'abord (ia-images desactiver)." >&2; exit 1
+    if grep -q '^IA_IMAGES="oui"' "$STATION" 2>/dev/null; then
+      echo "La generation d'images occupe deja une carte : desactivez-la d'abord (ia-images desactiver)." >&2; exit 1
     fi
     # shellcheck source=/dev/null
     . "$CONF"
@@ -111,7 +112,7 @@ case "${1:-}" in
       grep -q '^UNE_CARTE=oui' <<< "$SECOND" || { echo "$DEPOT ne tient pas sur une carte (32 Go) : choisissez une version plus petite ou en 4 bits, ou la bascule (--veille)." >&2; exit 1; }
     fi
 
-    actif || { fixer VLLM_TP_AVANT "${VLLM_TP:-2}"; fixer VLLM_REPARTITION_AVANT "${VLLM_REPARTITION:-tp}"; }
+    actif || { fixer VLLM_TP_AVANT "${VLLM_TP:-2}"; fixer VLLM_REPARTITION_AVANT "${VLLM_REPARTITION:-tp}"; fixer VLLM_KV_RAM_AVANT "${VLLM_KV_RAM:-auto}"; }
     TP_ORIGINE=$(valeur VLLM_TP_AVANT "$CONF"); TP_ORIGINE=${TP_ORIGINE:-$CARTES}
     cp "$CONF" "$CONF.avant-deux-modeles"
     umask 022
@@ -143,11 +144,13 @@ VLLM_SPEC_TOKENS="$(s VLLM_SPEC_TOKENS)"
 VLLM_MAX_BATCH_TOKENS="$(s VLLM_MAX_BATCH_TOKENS)"
 EOF
     if [ "$VEILLE" = oui ]; then
-      fixer VLLM_GPUS all; fixer VLLM_TP "$TP_ORIGINE"; fixer VLLM_REPARTITION tp; fixer VLLM_VEILLE oui
+      # La memoire vive garde les poids du modele endormi : pas de cache KV deporte en plus
+      fixer VLLM_GPUS all; fixer VLLM_TP "$TP_ORIGINE"; fixer VLLM_REPARTITION tp; fixer VLLM_VEILLE oui; fixer VLLM_KV_RAM non
       fixer IA_DEUX_MODELES_MODE veille "$STATION"
       journal "Bascule : ${VLLM_MODELE##*/} (« local ») et ${DEPOT##*/} (« $NOM »), sur toutes les cartes, un seul eveille a la fois. Demarrage (quelques minutes)..."
     else
       fixer VLLM_GPUS "device=0"; fixer VLLM_TP 1; fixer VLLM_REPARTITION tp; fixer VLLM_VEILLE non
+      fixer VLLM_KV_RAM "$(valeur VLLM_KV_RAM_AVANT "$CONF")"
       fixer IA_DEUX_MODELES_MODE cartes "$STATION"
       journal "Deux modeles : ${VLLM_MODELE##*/} (« local », carte 1) et ${DEPOT##*/} (« $NOM », carte 2). Demarrage (quelques minutes)..."
     fi
@@ -161,12 +164,14 @@ EOF
          && curl -sf -m 180 -X POST "$URL2/sleep?level=1" >/dev/null \
          && curl -sf -m 300 -X POST "$VLLM_URL/wake_up" >/dev/null && tester; then
         DEBUT=$(date +%s%N)
-        curl -sf -m 180 -X POST "$VLLM_URL/sleep?level=1" >/dev/null && curl -sf -m 300 -X POST "$URL2/wake_up" >/dev/null
-        MILIEU=$(date +%s%N)
-        curl -sf -m 180 -X POST "$URL2/sleep?level=1" >/dev/null && curl -sf -m 300 -X POST "$VLLM_URL/wake_up" >/dev/null
+        if curl -sf -m 180 -X POST "$VLLM_URL/sleep?level=1" >/dev/null && curl -sf -m 300 -X POST "$URL2/wake_up" >/dev/null \
+           && MILIEU=$(date +%s%N) \
+           && curl -sf -m 180 -X POST "$URL2/sleep?level=1" >/dev/null && curl -sf -m 300 -X POST "$VLLM_URL/wake_up" >/dev/null; then
         journal "OK : « local » et « $NOM » prets. Bascule mesuree : $(( (MILIEU - DEBUT) / 1000000 )) ms dans un sens, $(( ($(date +%s%N) - MILIEU) / 1000000 )) ms dans l'autre."
         journal "Dans Open WebUI et l'API, choisir l'un ou l'autre suffit : le routeur reveille le bon modele."
         exit 0
+        fi
+        journal "La bascule d'un modele a l'autre echoue."
       fi
     elif redemarrer_et_verifier && systemctl start vllm2 && attendre_second; then
       journal "OK : les deux modeles repondent. Dans Open WebUI et l'API : « local » et « $NOM »."

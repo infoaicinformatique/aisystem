@@ -453,6 +453,9 @@ def entrainer(nom, jeu, base=None, epoques=2, rang=16, contexte=2048, taux=2e-4)
     def sur_signal(*_):
         arrete["oui"] = True
         executer("docker", "stop", "-t", "20", CONTENEUR, check=False)
+        # Telechargement du modele de base en cours : son conteneur ne doit pas continuer seul
+        if etat.get("etat") == "telechargement":
+            executer("docker", "kill", "ia-telechargement", check=False)
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, sur_signal)
@@ -601,6 +604,9 @@ def activer(nom, actif=True):
         if meta["base"] != attendu:
             raise Erreur(f"« {nom} » a été entraîné sur {meta['base']} ; le modèle en service ({conf.get('VLLM_MODELE')}) "
                          f"vient de {attendu}. Remettez le modèle d'origine ou entraînez un nouvel adaptateur.")
+        second = lire_conf(os.path.join(os.path.dirname(CONF), "vllm2.conf")).get("VLLM_NOM_SERVI", "")
+        if nom == second:
+            raise Erreur(f"« {nom} » est déjà le nom du second modèle : l'adaptateur serait injoignable.")
         if nom in noms:
             dire(f"« {nom} » est déjà servi.")
             return
@@ -612,7 +618,9 @@ def activer(nom, actif=True):
         noms.remove(nom)
     rangs = [lire_json(f"{ADAPTATEURS}/{n}/ia-lora.json", {}).get("rang", 16) for n in noms]
     rang = next((r for r in (8, 16, 32, 64, 128, 256) if r >= max(rangs or [16])), 64)
-    appliquer_conf({"VLLM_LORA": ",".join(noms), "VLLM_LORA_RANG": str(rang)},
+    # Modele pour lequel les adaptateurs sont servis : le lanceur les ignore si le modele change ensuite
+    appliquer_conf({"VLLM_LORA": ",".join(noms), "VLLM_LORA_RANG": str(rang),
+                    "VLLM_LORA_MODELE": conf.get("VLLM_MODELE", "") if noms else ""},
                    f"{'Activation' if actif else 'Retrait'} de « {nom} » : redémarrage et vérification du moteur (quelques minutes)...")
     dire(f"OK : modèle « {nom} » disponible dans Open WebUI et l'API (model: \"{nom}\")." if actif else f"« {nom} » n'est plus servi.")
 

@@ -134,6 +134,14 @@ case "${1:-}" in
     [ -f "$DOSSIER/boot.tar" ] || { echo "Sauvegarde de /boot introuvable." >&2; exit 1; }
     tar -tf "$DOSSIER/boot.tar" >/dev/null || { echo "Sauvegarde de /boot illisible." >&2; exit 1; }
     DATE=$(info date); LIBELLE=$(info libelle)
+    # D'abord la fusion (programmee pour le prochain demarrage) : si elle est refusee, rien n'a change.
+    # /boot ensuite, sinon l'ancien noyau irait avec la partition systeme recente.
+    if ! SORTIE=$(lvconvert -q --merge "$SNAP" 2>&1); then
+      echo "$SORTIE" >&2
+      echo "Retour impossible : la fusion du point de retour est refusee. Rien n'a ete change." >&2
+      exit 1
+    fi
+    grep -v -i -e "delaying merge" -e "will occur on next activation" <<< "$SORTIE" || true
     echo "Restauration de /boot (noyau $(info noyau))..."
     find /boot -xdev -mindepth 1 -maxdepth 1 ! -name efi -exec rm -rf {} +
     tar -C /boot -xpf "$DOSSIER/boot.tar"
@@ -144,8 +152,6 @@ case "${1:-}" in
     # Le marqueur est sur /boot (hors LVM) : il survit au retour de la partition systeme
     echo "$(date '+%F %H:%M') vers l'etat du $DATE ($LIBELLE)" > "$MARQUEUR"
     sync
-    # La fusion se fait au prochain demarrage (la partition systeme est en cours d'utilisation)
-    lvconvert -q --merge "$SNAP" 2>&1 | grep -v -i -e "delaying merge" -e "will occur on next activation" || true
     reboot_requis "retour a l'etat du $DATE"
     echo "Retour programme vers l'etat du $DATE. REDEMARREZ pour le terminer."
     ;;

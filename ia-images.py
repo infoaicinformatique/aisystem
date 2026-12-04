@@ -724,7 +724,7 @@ def activer(args):
         return 1
     if r["interface"]:
         executer(f"{BIN}/ia-parefeu", "appliquer", check=False)
-    dire(f"OK : images pretes. Dans Open WebUI, bouton « Image » sous la zone de saisie"
+    dire("OK : images pretes. Dans Open WebUI, bouton « Image » sous la zone de saisie"
          + (f" ; interface ComfyUI : http://{os.uname().nodename}.local:{PORT}" if r["interface"] else "") + ".")
     v.close()
     return 0
@@ -751,6 +751,15 @@ def desactiver():
 def appliquer():
     racine()
     r = reglages()
+    # Pas pendant un entrainement LoRA ou un reglage du moteur : ComfyUI reprendrait la carte
+    v = verrou()
+    try:
+        return _appliquer(r)
+    finally:
+        v.close()
+
+
+def _appliquer(r):
     if not r["actif"]:
         executer("docker", "rm", "-f", CONTENEUR, check=False)
         regler_webui(r)
@@ -794,12 +803,19 @@ def interface(args):
     racine()
     if not args or args[0] not in ("oui", "non"):
         raise Erreur("Usage : ia-images interface oui|non")
-    fixer(STATION, {"IA_IMAGES_INTERFACE": args[0]})
-    r = reglages()
-    if r["actif"]:
-        lancer_conteneur(r)
-        attendre_pret()
-    executer(f"{BIN}/ia-parefeu", "appliquer", check=False)
+    v = verrou()
+    try:
+        fixer(STATION, {"IA_IMAGES_INTERFACE": args[0]})
+        r = reglages()
+        if r["actif"]:
+            lancer_conteneur(r)
+            attendre_pret()
+    finally:
+        v.close()
+    pf = subprocess.run([f"{BIN}/ia-parefeu", "appliquer"], capture_output=True, text=True)
+    if pf.returncode:
+        dire("ATTENTION : pare-feu non mis a jour (" + ((pf.stderr or pf.stdout).strip().splitlines() or ["?"])[0]
+             + ") : console, Securite, « Appliquer le pare-feu ».")
     dire("Interface ComfyUI " + (f"ouverte au reseau local : http://{os.uname().nodename}.local:{PORT} (sans mot de passe : "
                                   "reservee aux reseaux autorises du pare-feu)" if args[0] == "oui" else "fermee (Open WebUI seulement)."))
     return 0
@@ -810,10 +826,14 @@ def maj():
     r = reglages()
     construire(forcer=True)
     if r["actif"]:
-        executer("docker", "rm", "-f", CONTENEUR, check=False)
-        lancer_conteneur(r)
-        attendre_pret()
-        essai_generation(r["modeles"][0], r["place"])
+        v = verrou()   # relance de ComfyUI : pas pendant un entrainement LoRA ou un reglage du moteur
+        try:
+            executer("docker", "rm", "-f", CONTENEUR, check=False)
+            lancer_conteneur(r)
+            attendre_pret()
+            essai_generation(r["modeles"][0], r["place"])
+        finally:
+            v.close()
     dire(f"ComfyUI {COMFYUI_VERSION} reconstruit.")
     return 0
 

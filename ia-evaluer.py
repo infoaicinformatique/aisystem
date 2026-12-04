@@ -29,6 +29,18 @@ ETC = os.environ.get("IA_ETC", "/etc/ia")
 ETAT = os.environ.get("IA_ETAT_DIR", "/var/lib/ia")
 DOSSIER = f"{ETAT}/evaluations"
 URL = os.environ.get("IA_VLLM", "http://127.0.0.1:8000")
+ROUTEUR = os.environ.get("IA_ROUTEUR", "http://127.0.0.1:8100")
+
+
+def url_questions():
+    """Mode bascule (deux modeles, un seul eveille) : par le routeur, qui reveille le modele « local »."""
+    try:
+        with open(f"{ETC}/station.conf", encoding="utf-8") as f:
+            if 'IA_DEUX_MODELES_MODE="veille"' in f.read():
+                return ROUTEUR
+    except OSError:
+        pass
+    return URL
 BAC = os.environ.get("IA_BAC_A_SABLE", "ia-code")
 OUVREUR = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # tout est local
 
@@ -175,7 +187,7 @@ def demander(messages, reflexion, outils=None, max_tokens=1024):
     if outils:
         corps["tools"] = outils
         corps["tool_choice"] = "auto"
-    req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(corps).encode(),
+    req = urllib.request.Request(url_questions() + "/v1/chat/completions", data=json.dumps(corps).encode(),
                                  headers={"Content-Type": "application/json"})
     with OUVREUR.open(req, timeout=600) as r:
         d = json.load(r)
@@ -290,13 +302,17 @@ def evaluer(reflexion):
 def historique(en_json):
     liste = []
     try:
-        for f in sorted(os.listdir(DOSSIER), reverse=True)[:20]:
+        fichiers = sorted(os.listdir(DOSSIER), reverse=True)[:20]
+    except OSError:
+        fichiers = []
+    for f in fichiers:
+        try:   # un resultat tronque (evaluation interrompue) est ignore, pas les autres
             with open(f"{DOSSIER}/{f}", encoding="utf-8") as fh:
                 r = json.load(fh)
             r["echecs"] = [x for x in r.pop("resultats") if not x["ok"]]
-            liste.append(r)
-    except OSError:
-        pass
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        liste.append(r)
     if en_json:
         print(json.dumps(liste, ensure_ascii=False))
     else:

@@ -28,6 +28,7 @@ import tempfile
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from http import cookies
@@ -71,6 +72,13 @@ def lire_conf(chemin):
     return valeurs
 
 
+def ouvrir_secret(chemin):
+    """Fichier ouvert en ecriture, lisible par root seulement des sa creation."""
+    f = os.fdopen(os.open(chemin, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
+    os.chmod(chemin, 0o600)   # fichier .tmp laisse par une ecriture interrompue
+    return f
+
+
 def ecrire_conf(chemin, modifs, destination=None, mode=0o644):
     """Met a jour des cles en conservant commentaires et ordre ; ecriture atomique."""
     try:
@@ -87,7 +95,7 @@ def ecrire_conf(chemin, modifs, destination=None, mode=0o644):
     destination = destination or chemin
     os.makedirs(os.path.dirname(destination), exist_ok=True)
     tmp = f"{destination}.tmp{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w", encoding="utf-8") as f:
         f.write("\n".join(lignes) + "\n")
     os.chmod(tmp, mode)
     os.replace(tmp, destination)
@@ -221,7 +229,9 @@ class Taches:
         with self.verrou:
             if self.courante and self.courante["code"] is None:
                 return False
-            journal = open(self.fichier, "w", encoding="utf-8")
+            # Root seulement : les commandes et leurs sorties peuvent contenir des secrets
+            journal = os.fdopen(os.open(self.fichier, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
+            os.chmod(self.fichier, 0o600)   # fichier cree avant ce reglage
             journal.write(f"$ {' '.join(cmd)}\n")
             journal.flush()
             try:
@@ -559,10 +569,10 @@ def config_alertes():
     return {k: (bool(v) if k in SECRETS_ALERTES else v) for k, v in c.items()}
 
 
-def lancer_outil(*cmd, timeout=90):
-    """Lance un outil d'IA-Station ; renvoie (code, sortie, erreurs)."""
+def lancer_outil(*cmd, timeout=90, entree=None):
+    """Lance un outil d'IA-Station ; renvoie (code, sortie, erreurs). entree : envoye sur l'entree standard."""
     try:
-        r = subprocess.run(commande(*cmd), capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(commande(*cmd), capture_output=True, text=True, timeout=timeout, input=entree)
         return r.returncode, r.stdout.strip(), r.stderr.strip()
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
@@ -1087,6 +1097,26 @@ class Console(http.server.BaseHTTPRequestHandler):
 
     # ---- routes
     def do_GET(self):
+        self.sans_plantage(self.traiter_get)
+
+    def do_POST(self):
+        self.sans_plantage(self.traiter_post)
+
+    def sans_plantage(self, traiter):
+        """Une erreur imprevue (donnee illisible d'un outil, en-tete invalide) renvoie une reponse claire
+        au navigateur au lieu de couper la connexion (« Failed to fetch »)."""
+        try:
+            traiter()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:   # noqa: BLE001 - dernier recours, la trace va dans le journal du service
+            traceback.print_exc()
+            try:
+                self.json({"erreur": "Erreur inattendue de la console (détails : journalctl -u ia-console)."}, 500)
+            except OSError:
+                pass
+
+    def traiter_get(self):
         url = urlparse(self.path)
         statiques = {"/": (PAGE, "text/html; charset=utf-8"), "/app.css": (CSS, "text/css; charset=utf-8"),
                      "/app.js": (JS, "application/javascript; charset=utf-8")}
@@ -1170,7 +1200,7 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.json({"texte": executer(cmds[source]) or "(journal vide ou indisponible)"})
         self.json({"erreur": "introuvable"}, 404)
 
-    def do_POST(self):
+    def traiter_post(self):
         url = urlparse(self.path)
         # Protection CSRF : en-tete personnalise (impossible a ajouter depuis un autre site)
         # en plus du cookie SameSite=Strict.
@@ -1311,7 +1341,7 @@ class Console(http.server.BaseHTTPRequestHandler):
                         lignes = [l.rstrip("\n") for l in f if not re.match(r"\s*HF_TOKEN=", l)]
                 if jeton:
                     lignes.append(f"HF_TOKEN={jeton}")
-                with open(fichier + ".tmp", "w", encoding="utf-8") as f:
+                with ouvrir_secret(fichier + ".tmp") as f:
                     f.write("\n".join(lignes) + "\n")
                 os.chmod(fichier + ".tmp", 0o600)
                 os.replace(fichier + ".tmp", fichier)
@@ -1332,19 +1362,30 @@ class Console(http.server.BaseHTTPRequestHandler):
                 mdp = str(d.get("mdp", ""))
                 if not 8 <= len(mdp) <= 200 or "\n" in mdp:
                     raise Invalide("Mot de passe de la sauvegarde : 8 caractères au moins.")
+                creer = url.path.endswith("creer")
+                nom = None if creer else motif(d.get("nom"), NOM_SAUVEGARDE, "Sauvegarde")   # valide avant d'ecrire le mot de passe
                 os.makedirs(DOSSIER_SAUVEGARDES, mode=0o700, exist_ok=True)
                 fd, fichier_mdp = tempfile.mkstemp(dir=DOSSIER_SAUVEGARDES, prefix=".mdp-")
                 with os.fdopen(fd, "w", encoding="utf-8") as f:   # lu puis detruit par ia-sauvegarde
                     f.write(mdp)
                 options = [] if d.get("conversations", "oui") == "oui" else ["--sans-conversations"]
-                if url.path.endswith("creer"):
-                    return self.tache("sauvegarde", "Sauvegarde de la configuration",
-                                      commande("ia-sauvegarde", "creer", "--mot-de-passe-fichier", fichier_mdp, *options))
-                nom = motif(d.get("nom"), NOM_SAUVEGARDE, "Sauvegarde")
-                r = self.tache("restauration", "Restauration d'une sauvegarde",
-                               commande("ia-sauvegarde", "restaurer", nom, "--mot-de-passe-fichier", fichier_mdp,
-                                        "--client", self.client_address[0], *options))
-                return r
+                if creer:
+                    titre, cmd = "Sauvegarde de la configuration", commande(
+                        "ia-sauvegarde", "creer", "--mot-de-passe-fichier", fichier_mdp, *options)
+                else:
+                    titre, cmd = "Restauration d'une sauvegarde", commande(
+                        "ia-sauvegarde", "restaurer", nom, "--mot-de-passe-fichier", fichier_mdp,
+                        "--client", self.client_address[0], *options)
+                lancee = TACHES.lancer(titre, cmd)
+                if not lancee or TACHES.courante.get("code") == 127:
+                    # Tache refusee (une autre en cours) ou impossible a lancer : le mot de passe ne reste pas sur le disque
+                    try:
+                        os.remove(fichier_mdp)
+                    except OSError:
+                        pass
+                if not lancee:
+                    return self.json({"erreur": "Une autre opération est en cours. Attendez sa fin."}, 409)
+                return self.json({"message": f"{titre} : lancé.", "tache": "sauvegarde" if creer else "restauration"})
             if url.path == "/api/sauvegarde/supprimer":
                 nom = motif(d.get("nom"), NOM_SAUVEGARDE, "Sauvegarde")
                 code, sortie, erreurs = lancer_outil("ia-sauvegarde", "supprimer", nom)
@@ -1447,8 +1488,7 @@ class Console(http.server.BaseHTTPRequestHandler):
                 if mdp:
                     if not 8 <= len(mdp) <= 200 or "\n" in mdp:
                         raise Invalide("Mot de passe de chiffrement : 8 caractères au moins.")
-                    with open(F_SAUV_SECRET + ".tmp", "w", encoding="utf-8") as f:
-                        os.chmod(F_SAUV_SECRET + ".tmp", 0o600)
+                    with ouvrir_secret(F_SAUV_SECRET + ".tmp") as f:
                         f.write(mdp + "\n")
                     os.replace(F_SAUV_SECRET + ".tmp", F_SAUV_SECRET)
                 elif modifs["IA_SAUV_AUTO"] == "oui" and not os.path.exists(F_SAUV_SECRET):
@@ -1457,12 +1497,12 @@ class Console(http.server.BaseHTTPRequestHandler):
                 code, sortie, erreurs = lancer_outil("ia-sauvegarde-auto", "appliquer", timeout=60)
                 return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie or "Enregistré."})
             if url.path == "/api/sauvegarde-auto/tester":
-                code, sortie, erreurs = lancer_outil("ia-sauvegarde-auto", "tester", timeout=240)
+                code, sortie, erreurs = lancer_outil("ia-sauvegarde-auto", "tester", timeout=330)
                 return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
             if url.path == "/api/sauvegarde-auto/lancer":
                 return self.tache("sauvegarde_auto", "Sauvegarde automatique (maintenant)", commande("ia-sauvegarde-auto", "lancer"))
             if url.path == "/api/sauvegarde-auto/liste":
-                code, sortie, erreurs = lancer_outil("ia-sauvegarde-auto", "liste", "--json", timeout=240)
+                code, sortie, erreurs = lancer_outil("ia-sauvegarde-auto", "liste", "--json", timeout=330)
                 if code:
                     return self.json({"erreur": erreurs or sortie}, 400)
                 return self.json({"liste": json.loads(sortie or "[]")})
@@ -1562,8 +1602,19 @@ class Console(http.server.BaseHTTPRequestHandler):
                     return self.tache("certificat", "Renouvellement du certificat", commande("ia-certificat", "renouveler"))
                 if action == "tailscale":
                     cle_auth = str(d.get("cle_auth") or "").strip()
-                    args = ["--cle-auth", motif(cle_auth, r"tskey-[A-Za-z0-9_-]{10,200}", "Clé d'authentification Tailscale")] if cle_auth else []
-                    return self.tache("certificat", "Certificat Tailscale", commande("ia-certificat", "tailscale", *args))
+                    args, fichier_cle = [], None
+                    if cle_auth:
+                        # Par un fichier root seulement (detruit par ia-certificat), jamais en argument
+                        motif(cle_auth, r"tskey-[A-Za-z0-9_-]{10,200}", "Clé d'authentification Tailscale")
+                        fd, fichier_cle = tempfile.mkstemp(prefix="ia-tailscale-")
+                        with os.fdopen(fd, "w", encoding="utf-8") as f:
+                            f.write(cle_auth)
+                        args = ["--cle-auth-fichier", fichier_cle]
+                    if not TACHES.lancer("Certificat Tailscale", commande("ia-certificat", "tailscale", *args)):
+                        if fichier_cle:
+                            os.remove(fichier_cle)
+                        return self.json({"erreur": "Une autre opération est en cours. Attendez sa fin."}, 409)
+                    return self.json({"message": "Certificat Tailscale : lancé.", "tache": "certificat"})
                 domaine = motif(str(d.get("domaine") or "").lower(), r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", "Domaine")
                 email = motif(d.get("email"), r"[^@\s]+@[^@\s]+\.[^@\s]+", "Adresse e-mail")
                 dns = choix(d.get("dns"), ("cloudflare", "ovh"), "Fournisseur DNS")
@@ -1795,8 +1846,9 @@ class Console(http.server.BaseHTTPRequestHandler):
             evs = [motif(e, r"\*|[a-z_]+(\.[a-z_*]+)?", "Événement") for e in evs]
             fmt = d.get("format") if d.get("format") in ("json", "slack", "discord") else "json"
             code, sortie, erreurs = lancer_outil("ia-webhooks", "ajouter", "--nom", texte_simple(d.get("nom"), "Nom")[:60] or "webhook",
-                                                 "--url", str(d.get("url", "")).strip(), "--format", fmt,
-                                                 "--evenements", ",".join(evs), "--json", timeout=15)
+                                                 "--url", "-", "--format", fmt,   # adresse secrete : par l'entree standard
+                                                 "--evenements", ",".join(evs), "--json", timeout=15,
+                                                 entree=str(d.get("url", "")).strip().replace("\n", "") + "\n")
             if code:
                 return self.json({"erreur": erreurs or sortie or "échec"}, 400)
             h = json.loads(sortie)

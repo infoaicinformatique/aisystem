@@ -91,6 +91,12 @@ def sauver(conf):
     os.replace(tmp, F_CONF)
 
 
+def url_stdin(o):
+    """« --url - » : adresse lue sur l'entree standard (elle contient souvent un secret : pas en argument)."""
+    if o.get("--url") == "-":
+        o["--url"] = sys.stdin.readline().strip()
+
+
 def verifier_url(url):
     p = urlsplit(url or "")
     if p.scheme not in ("http", "https") or not p.hostname or len(url) > 2000 or any(c in url for c in " \n\r\t"):
@@ -288,6 +294,7 @@ def main():
             return 0
         if cmd == "ajouter":
             o, _ = options(args, {"--nom": 1, "--url": 1, "--format": 1, "--evenements": 1})
+            url_stdin(o)
             fmt = o.get("--format", "json")
             if fmt not in FORMATS:
                 raise ValueError(f"Format inconnu : {fmt} ({', '.join(FORMATS)})")
@@ -305,6 +312,7 @@ def main():
         if cmd == "modifier" and args:
             ident = args.pop(0)
             o, _ = options(args, {"--nom": 1, "--url": 1, "--format": 1, "--evenements": 1, "--actif": 1})
+            url_stdin(o)
             conf = charger()
             h = trouver(conf, ident)
             if "--nom" in o:

@@ -365,7 +365,12 @@ def _executer_sql(base, requete, params=()):
     c = connexion(base)
     try:
         cur = c.cursor()
-        cur.execute(requete, params)
+        # Sans parametres, la requete part telle quelle : un tuple vide ferait interpreter les % de
+        # LIKE '%x%' ou DATE_FORMAT(d, '%Y') comme des marqueurs (psycopg, pymysql)
+        if params:
+            cur.execute(requete, params)
+        else:
+            cur.execute(requete)
         if cur.description is None:
             return [], []
         colonnes = [d[0] for d in cur.description]

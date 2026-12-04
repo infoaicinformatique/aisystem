@@ -108,14 +108,17 @@ rm -f "$SORTIE"
 # Sur une ISO IA-Station existante, l'ancien dossier /ia-station est d'abord vide
 REMPLACER=()
 xorriso -indev "$SOURCE" -ls /ia-station >/dev/null 2>&1 && REMPLACER=(-rm_r /ia-station --)
-xorriso -indev "$SOURCE" -outdev "$SORTIE" "${REMPLACER[@]}" \
+# -return_with FAILURE : les avertissements habituels de l'ISO d'Ubuntu (gravite SORRY, code 32) ne
+# comptent pas comme un echec ; une vraie erreur, si, et l'ecriture doit avoir abouti
+xorriso -return_with FAILURE 32 -indev "$SOURCE" -outdev "$SORTIE" "${REMPLACER[@]}" \
   -map "$TRAVAIL/grub.cfg" /boot/grub/grub.cfg \
   -map "$TRAVAIL/md5sum.txt" /md5sum.txt \
   -map "$TRAVAIL/autoinstall.yaml" /autoinstall.yaml \
   -map "$TRAVAIL/ia-station" /ia-station \
   -boot_image any replay > "$TRAVAIL/xorriso.log" 2>&1 || { tail -20 "$TRAVAIL/xorriso.log" >&2; rm -f "$SORTIE"; echo "Echec de l'ecriture de l'ISO." >&2; exit 1; }
 grep -E "^xorriso : (UPDATE|NOTE|FAILURE|WARNING).*(Writing|written|FAIL|WARN)" "$TRAVAIL/xorriso.log" || true
-[ -s "$SORTIE" ] || { echo "Echec de l'ecriture de l'ISO." >&2; exit 1; }
+grep -q "completed successfully" "$TRAVAIL/xorriso.log" && [ -s "$SORTIE" ] \
+  || { tail -20 "$TRAVAIL/xorriso.log" >&2; rm -f "$SORTIE"; echo "Echec de l'ecriture de l'ISO." >&2; exit 1; }
 ( cd "$(dirname "$SORTIE")" && sha256sum "$(basename "$SORTIE")" > "$(basename "$SORTIE").sha256" )
 echo "== Termine : $SORTIE ($(du -h "$SORTIE" | cut -f1))"
 echo "   Empreinte : $(cut -d' ' -f1 "$SORTIE.sha256")"

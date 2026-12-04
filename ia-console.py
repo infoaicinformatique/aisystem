@@ -880,6 +880,8 @@ def valider_maj(d):
     return {
         "VLLM_MAJ_AUTO": choix(d.get("maj_auto"), OUI_NON, "Mise à jour automatique"),
         "VLLM_MAJ_DELAI_JOURS": entier(d.get("maj_delai"), 0, 60, "Délai"),
+        "VLLM_MAJ_CONTROLE": choix(d.get("maj_controle", "oui"), OUI_NON, "Contrôle après mise à jour"),
+        "VLLM_MAJ_TOLERANCE": entier(d.get("maj_tolerance") or 10, 1, 50, "Baisse de débit tolérée"),
     }
 
 
@@ -2070,6 +2072,8 @@ PAGE = """<!doctype html>
         <h2>Mise à jour automatique de vLLM</h2>
         <label class="case"><input type="checkbox" name="maj_auto"> Installer chaque nuit les nouvelles versions publiées sur github.com/vllm-project/vllm</label>
         <label>Jours de recul après la sortie d'une version<input name="maj_delai" type="number" min="0" max="60"></label>
+        <label class="case"><input type="checkbox" name="maj_controle"> Contrôler la nouvelle version de vLLM ou de SGLang : débit et réponses justes, mesurés avant et après ; retour automatique si elle fait moins bien</label>
+        <label>Baisse de débit tolérée (%)<input name="maj_tolerance" type="number" min="1" max="50"></label>
         <button class="principal">Enregistrer</button>
       </form>
     </section>
@@ -2689,6 +2693,7 @@ async function chargerConfig() {
   fs.swap_off.checked = (s.IA_SWAP || 'non') === 'non'; fs.alleger.checked = (s.IA_ALLEGER || 'oui') === 'oui';
   fs.tuned.value = s.IA_TUNED_PROFIL || 'accelerator-performance'; fs.mitigations_off.checked = s.IA_MITIGATIONS === 'non';
   const fm = $('#f-maj'); fm.maj_auto.checked = (v.VLLM_MAJ_AUTO || 'oui') === 'oui'; fm.maj_delai.value = v.VLLM_MAJ_DELAI_JOURS || 2;
+  fm.maj_controle.checked = (v.VLLM_MAJ_CONTROLE || 'oui') === 'oui'; fm.maj_tolerance.value = v.VLLM_MAJ_TOLERANCE || 10;
   const fr = $('#f-routage'), ia = c.ia;
   const options = (sel, liste, vide) => sel.replaceChildren(...(vide ? [[ '', vide ]] : []).concat(liste.map(m => [m, m]))
     .map(([valeur, texte]) => { const o = document.createElement('option'); o.value = valeur; o.textContent = texte; return o; }));
@@ -2767,7 +2772,8 @@ function afficherMesures(liste) {
 formulaire('#f-station', '/api/config/station', f => ({limite_w: val(f, 'limite_w'), noyau_opti: ouiNon(val(f, 'noyau_opti')),
   swap: ouiNon(!val(f, 'swap_off')), alleger: ouiNon(val(f, 'alleger')), tuned: val(f, 'tuned'),
   mitigations: ouiNon(!val(f, 'mitigations_off'))}));
-formulaire('#f-maj', '/api/config/maj', f => ({maj_auto: ouiNon(val(f, 'maj_auto')), maj_delai: val(f, 'maj_delai')}));
+formulaire('#f-maj', '/api/config/maj', f => ({maj_auto: ouiNon(val(f, 'maj_auto')), maj_delai: val(f, 'maj_delai'),
+  maj_controle: ouiNon(val(f, 'maj_controle')), maj_tolerance: val(f, 'maj_tolerance')}));
 formulaire('#f-routage', '/api/config/routage', f => ({reflexion: ouiNon(val(f, 'reflexion')), juge: val(f, 'juge'), seuil: val(f, 'seuil'),
   modele_cloud: val(f, 'modele_cloud'), effort: val(f, 'effort'), modele_juge: val(f, 'modele_juge')}));
 $('#f-cloud').addEventListener('submit', async e => { e.preventDefault();

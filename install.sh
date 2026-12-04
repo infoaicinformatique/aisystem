@@ -466,6 +466,9 @@ VLLM_GPU_MEM="0.92"
 VLLM_MAJ_AUTO="oui"
 # Jours de recul apres la sortie d'une version avant de l'installer
 VLLM_MAJ_DELAI_JOURS="2"
+# Controle de la nouvelle version (debit, reponses justes) ; retour si elle fait moins bien
+VLLM_MAJ_CONTROLE="oui"
+VLLM_MAJ_TOLERANCE="10"
 EOF
   ecrire /etc/ia/vllm.env 600 <<'EOF'
 # Jeton Hugging Face, necessaire seulement pour les modeles a acces restreint (Llama...)

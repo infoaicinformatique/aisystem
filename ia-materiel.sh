@@ -227,8 +227,8 @@ maj() { # maj [tout | firmwares microcode peripheriques nvidia noyau...] [--inst
         if command -v fwupdmgr >/dev/null; then
           # Sans le bruit de progression (« Idle?: 0% »...) ni l'avertissement ESP du greffon UEFI
           # (les mises a jour du BIOS passent par Instant Flash, pas par fwupd)
-          sortie=$(fwupd_temporaire sh -c 'fwupdmgr refresh --force >/dev/null 2>&1; fwupdmgr update -y --no-reboot-check 2>&1' \
-            | grep -vE "^(Downloading|Decompressing|Authenticating|Waiting|Idle|Loading|Writing|Verifying|Restarting|Scheduling)|ESP partition|esp-not-found|^[[:space:]]*$" | tail -15) || true
+          sortie=$(fwupd_temporaire sh -c 'fwupdmgr refresh --force >/dev/null 2>&1; LC_ALL=C.UTF-8 fwupdmgr update -y --no-reboot-check 2>&1' \
+            | grep -vE "^(Downloading|Decompressing|Authenticating|Waiting|Idle|Loading|Writing|Verifying|Restarting|Scheduling)|ESP partition|esp-not-found|^[[:space:]]*$" | sed -e 's/•/-/g' -e 's/^ ? / - /' | tail -15) || true
           echo "${sortie:-Aucune mise a jour de micrologiciel.}"
           # Redemarrage seulement si un micrologiciel a vraiment ete installe
           if grep -qiE "successfully installed|installed successfully|requires a reboot|restart" <<< "$sortie"; then redemarrer=1; fi
@@ -242,8 +242,12 @@ maj() { # maj [tout | firmwares microcode peripheriques nvidia noyau...] [--inst
         # Changement de branche : ia-maj-systeme fait le point de retour s'il n'y en a pas encore
         POINT_FAIT=$point IA_SANS_POINT=1 "$BIN/ia-maj-systeme" --pilote
         # Redemarrage seulement si cette mise a jour l'a demande (pas un ancien avis)
-        [ "$(stat -c %Y /var/run/reboot-required 2>/dev/null || echo 0)" != "$rr_avant" ] && redemarrer=1
-        echo "Pilote en service : ${avant:-aucun} (le nouveau s'active au redemarrage)" ;;
+        if [ "$(stat -c %Y /var/run/reboot-required 2>/dev/null || echo 0)" != "$rr_avant" ]; then
+          redemarrer=1
+          echo "Pilote en service : ${avant:-aucun} (le nouveau s'active au redemarrage)"
+        else
+          echo "Pilote en service : ${avant:-aucun}"
+        fi ;;
       noyau)
         echo "== Noyau HWE (prise en charge des cartes meres, processeurs et reseaux recents)"
         avant=$(paquet linux-generic-hwe-24.04)

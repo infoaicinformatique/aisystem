@@ -72,7 +72,7 @@ maj_systeme() {
 
 maj_pilote() {
   etape "Pilote NVIDIA"
-  apt-get update -q
+  apt-get update -qq
   local actuel dispo; actuel=$(pilote_installe); dispo=$(pilote_dispo)
   echo "Installe : ${actuel:-aucun}   Plus recent disponible : ${dispo:-aucun}"
   if [ -n "$dispo" ] && [ "$(branche "$dispo")" -gt "$(branche "$actuel")" ]; then

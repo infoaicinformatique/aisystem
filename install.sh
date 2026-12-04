@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-disques.py)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-disques.py)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -185,7 +185,14 @@ IA_ALERTES_NTFY_SERVEUR="https://ntfy.sh"
 IA_ALERTES_NTFY_SUJET=""
 IA_ALERTES_TEMP_MAX="85"
 IA_ALERTES_DISQUE_MIN="10"
+# Rapport de la semaine, le lundi a 8 h, sur les memes canaux ; prix du kWh pour estimer le cout (ex. 0.25)
+IA_RAPPORT_HEBDO="oui"
+IA_RAPPORT_PRIX_KWH=""
 EOF
+fi
+if [ "$DRY" = 0 ] && [ -f /etc/ia/alertes.conf ] && ! grep -q '^IA_RAPPORT_HEBDO=' /etc/ia/alertes.conf; then
+  printf '%s\n' '# Rapport de la semaine, le lundi a 8 h, sur les memes canaux ; prix du kWh pour estimer le cout (ex. 0.25)' \
+    'IA_RAPPORT_HEBDO="oui"' 'IA_RAPPORT_PRIX_KWH=""' >> /etc/ia/alertes.conf
 fi
 
 # ------------------------------------------------------------------ outils et console (tot)
@@ -210,6 +217,7 @@ run install -m 755 /opt/ia-station/ia-sauvegarde-auto.py /usr/local/bin/ia-sauve
 run install -m 755 /opt/ia-station/ia-evaluer.py /usr/local/bin/ia-evaluer
 run install -m 755 /opt/ia-station/ia-webhooks.py /usr/local/bin/ia-webhooks
 run install -m 755 /opt/ia-station/ia-reseau.py /usr/local/bin/ia-reseau
+run install -m 755 /opt/ia-station/ia-rapport.py /usr/local/bin/ia-rapport
 run install -m 755 /opt/ia-station/ia-disques.py /usr/local/bin/ia-disques
 if [ ! -f /etc/ia/console.crt ]; then
   # Certificat auto-signe (nom et adresses IP de la machine), partage par la console et l'API
@@ -250,8 +258,32 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
+# Rapport de la semaine (ici : la mise a jour des outils seule le met aussi en place)
+ecrire /etc/systemd/system/ia-rapport.service <<'EOF'
+[Unit]
+Description=IA-Station : rapport de la semaine
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-rapport envoyer --si-active
+TimeoutStartSec=10min
+EOF
+ecrire /etc/systemd/system/ia-rapport.timer <<'EOF'
+[Unit]
+Description=IA-Station : rapport de la semaine, le lundi a 8 h
+
+[Timer]
+OnCalendar=Mon *-*-* 08:00:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+EOF
 run systemctl daemon-reload
 run systemctl enable ia-console
+run systemctl enable --now ia-rapport.timer
 # Redemarree seulement si elle a change (sinon les personnes connectees seraient deconnectees)
 if [ "${IA_CONSOLE_RELANCE:-oui}" = oui ] && { [ "$CONSOLE_CHANGEE" = 1 ] || ! systemctl is-active -q ia-console; }; then
   run systemctl restart ia-console
@@ -472,6 +504,9 @@ VLLM_GPU_MEM="0.92"
 VLLM_MAJ_AUTO="oui"
 # Jours de recul apres la sortie d'une version avant de l'installer
 VLLM_MAJ_DELAI_JOURS="2"
+# Controle de la nouvelle version (debit, reponses justes) ; retour si elle fait moins bien
+VLLM_MAJ_CONTROLE="oui"
+VLLM_MAJ_TOLERANCE="10"
 EOF
   ecrire /etc/ia/vllm.env 600 <<'EOF'
 # Jeton Hugging Face, necessaire seulement pour les modeles a acces restreint (Llama...)

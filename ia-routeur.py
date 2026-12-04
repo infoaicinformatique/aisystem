@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -82,6 +83,27 @@ def conf_shell(texte):
             k, val = ligne.split("=", 1)
             v[k.strip()] = val.strip().strip('"')
     return v
+
+
+QUOTAS_SIGNALES = set()
+
+
+def signaler_quota(cle, periode, depuis, quota):
+    """Webhook « api.quota », une fois par cle et par periode."""
+    if (cle, depuis) in QUOTAS_SIGNALES:
+        return
+    QUOTAS_SIGNALES.add((cle, depuis))
+    outil = os.environ.get("IA_WEBHOOKS", "/usr/local/bin/ia-webhooks")
+    if os.access(outil, os.X_OK):
+        try:
+            subprocess.Popen([outil, "emettre", "api.quota", f"Quota {periode} atteint : clé « {cle} »",
+                              f"La clé « {cle} » a utilisé ses {quota} tokens {periode} : ses requêtes sont refusées "
+                              "jusqu'à la période suivante (quota modifiable dans la console, onglet API distante).",
+                              "--gravite", "alerte", "--donnees",
+                              json.dumps({"cle": cle, "periode": periode, "quota": quota})],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
 
 
 def quotas(texte):
@@ -332,6 +354,7 @@ class Routeur(BaseHTTPRequestHandler):
             qj, qm = FICHIERS.lire(f"{ETC}/api-cles.tsv", quotas).get(cle, (None, None))
             for quota, depuis, periode in ((qj, time.strftime("%Y-%m-%d"), "du jour"), (qm, time.strftime("%Y-%m-01"), "du mois")):
                 if quota and CONSO.total(cle, depuis) >= quota:
+                    signaler_quota(cle, periode, depuis, quota)
                     return self.envoyer(429, erreur_json(f"Quota de tokens {periode} atteint pour cette clé ({quota} tokens).",
                                                          "quota_exceeded", "insufficient_quota"))
         cible, corps_dest, modele, flux = ("principal", corps, "local", False)

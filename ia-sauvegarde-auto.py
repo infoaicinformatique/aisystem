@@ -169,6 +169,17 @@ def lire_etat():
         return {}
 
 
+def webhook(evenement, titre, texte, gravite, donnees):
+    outil = os.environ.get("IA_WEBHOOKS", "/usr/local/bin/ia-webhooks")
+    if os.access(outil, os.X_OK):
+        try:
+            subprocess.run([outil, "emettre", evenement, titre, texte, "--gravite", gravite,
+                            "--donnees", json.dumps(donnees, ensure_ascii=False)], timeout=15,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 def journal(texte):
     print(f"{time.strftime('%F %T')} {texte}", flush=True)
 
@@ -264,14 +275,18 @@ def lancer():
                     horodatage_reussite=int(time.time()), message=message, nom=nom, octets=taille,
                     conservees=len(gardes), destination=libelle(c))
         journal(message)
+        webhook("sauvegarde.reussie", "Sauvegarde envoyée", message, "info",
+                {"nom": nom, "octets": taille, "destination": libelle(c)})
         return 0
     except SystemExit as e:
         ecrire_etat(en_cours=False, ok=False, derniere=time.strftime("%Y-%m-%d %H:%M"), message=str(e.code),
                     destination=libelle(c))
+        webhook("sauvegarde.echec", "Sauvegarde en échec", str(e.code), "alerte", {"destination": libelle(c)})
         raise
     except Exception as e:   # erreur imprevue : elle doit apparaitre dans l'etat (alerte)
         ecrire_etat(en_cours=False, ok=False, derniere=time.strftime("%Y-%m-%d %H:%M"), message=f"Erreur : {e}",
                     destination=libelle(c))
+        webhook("sauvegarde.echec", "Sauvegarde en échec", f"Erreur : {e}", "alerte", {"destination": libelle(c)})
         raise
 
 

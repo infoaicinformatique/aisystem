@@ -14,7 +14,10 @@ Il :
   - compte les tokens consommes par cle d'API (en-tete X-IA-Cle pose par nginx ; « local » pour les
     appels depuis la machine) dans /var/lib/ia/consommation.db, et les expose a Prometheus (/metrics) ;
   - applique les quotas de tokens par jour et par mois de chaque cle (api-cles.tsv, colonnes 6 et 7) :
-    au-dela, erreur 429 « quota_exceeded » jusqu'au jour (ou au mois) suivant.
+    au-dela, erreur 429 « quota_exceeded » jusqu'au jour (ou au mois) suivant ;
+  - en mode bascule (deux modeles sur toutes les cartes, un seul eveille), reveille le modele demande :
+    il attend la fin des requetes en cours sur l'autre, l'endort (poids en memoire vive) et reveille
+    celui-ci, en quelques secondes. Les requetes arrivees entre-temps attendent leur tour.
 Routes internes (jamais exposees par nginx) : /metrics, /sante, /conso.
 """
 import http.client
@@ -130,11 +133,110 @@ def services():
     second = FICHIERS.lire(f"{ETC}/vllm2.conf", conf_shell) if s.get("IA_DEUX_MODELES") == "oui" else {}
     return {"rag": s.get("IA_RAG", "oui") == "oui", "voix": s.get("IA_VOIX", "non") == "oui",
             "second": second.get("VLLM_NOM_SERVI") or ("second" if second else None),
-            "second_depot": second.get("VLLM_MODELE", "")}
+            "second_depot": second.get("VLLM_MODELE", ""),
+            "veille": bool(second) and s.get("IA_DEUX_MODELES_MODE") == "veille"}
 
 
 def court(depot):
     return depot.rsplit("/", 1)[-1].lower()
+
+
+# ================================================================ bascule (mode veille)
+
+class Commutateur:
+    """Un seul des deux modeles eveille a la fois (vLLM « sleep mode », niveau 1 : poids en memoire vive).
+    prendre(cible) bloque jusqu'a ce que cible soit eveille et compte la requete ; rendre(cible) la decompte.
+    Une bascule n'a lieu que quand l'autre modele n'a plus de requete en cours ; tant qu'une requete attend
+    l'autre modele, les nouvelles requetes pour le modele eveille attendent aussi (chacun son tour)."""
+    AUTRE = {"principal": "second", "second": "principal"}
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.actif = None
+        self.en_cours = {"principal": 0, "second": 0}
+        self.attente = {"principal": 0, "second": 0}
+        self.droit = 0         # requetes attendant le modele reveille, admises avant toute nouvelle bascule
+        self.bascules = 0
+        self.derniere = None   # {"vers", "duree_s", "date"}
+
+    @staticmethod
+    def appeler(nom, methode, chemin, timeout):
+        c = http.client.HTTPConnection(HOTE, PORTS[nom], timeout=timeout)
+        try:
+            c.request(methode, chemin)
+            r = c.getresponse()
+            corps = r.read()
+            if r.status >= 400:
+                raise OSError(f"{chemin} : HTTP {r.status}")
+            return corps
+        finally:
+            c.close()
+
+    def endormi(self, nom):
+        try:
+            return bool(json.loads(self.appeler(nom, "GET", "/is_sleeping", 5)).get("is_sleeping"))
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+
+    def basculer(self, cible):
+        autre, debut = self.AUTRE[cible], time.time()
+        try:
+            if self.endormi(autre) is False:
+                self.appeler(autre, "POST", "/sleep?level=1", 180)
+            if self.endormi(cible) is not False:
+                self.appeler(cible, "POST", "/wake_up", 300)
+        except Exception:
+            self.actif = None   # etat inconnu : relu a la prochaine requete
+            raise
+        self.actif = cible
+        self.bascules += 1
+        self.derniere = {"vers": cible, "duree_s": round(time.time() - debut, 1), "date": time.strftime("%Y-%m-%d %H:%M:%S")}
+        print(f"bascule vers {cible} en {self.derniere['duree_s']} s", flush=True)
+
+    def prendre(self, cible, delai=600):
+        """True quand cible est eveille (requete comptee) ; False si l'attente depasse delai secondes.
+        Chacun son tour : quand des requetes attendent l'autre modele, les nouvelles requetes pour le modele
+        eveille attendent aussi ; apres une bascule, celles qui attendaient le modele reveille passent
+        toutes (droit) avant qu'une nouvelle bascule soit possible."""
+        autre, fin, admise = self.AUTRE[cible], time.time() + delai, False
+        with self.cond:
+            self.attente[cible] += 1
+            try:
+                while True:
+                    if self.actif == cible and (self.droit > 0 or not self.attente[autre]):
+                        # Premiere requete apres un temps calme : l'etat reel a pu changer (redemarrage)
+                        if self.en_cours[cible] or self.endormi(cible) is False:
+                            self.en_cours[cible] += 1
+                            self.droit = max(0, self.droit - 1)
+                            admise = True
+                            return True
+                        self.actif, self.droit = None, 0
+                    if self.actif != cible and self.droit == 0 and not self.en_cours.get(self.actif or autre, 0):
+                        self.basculer(cible)
+                        self.droit = self.attente[cible]
+                        self.cond.notify_all()
+                        continue
+                    reste = fin - time.time()
+                    if reste <= 0:
+                        return False
+                    self.cond.wait(min(reste, 5))
+            finally:
+                self.attente[cible] -= 1
+                if not admise and self.actif == cible and self.droit > 0:
+                    self.droit -= 1
+                    self.cond.notify_all()
+
+    def rendre(self, cible):
+        with self.cond:
+            self.en_cours[cible] = max(0, self.en_cours[cible] - 1)
+            self.cond.notify_all()
+
+    def etat(self):
+        return {"eveille": self.actif, "en_cours": dict(self.en_cours), "en_attente": dict(self.attente),
+                "bascules": self.bascules, "derniere": self.derniere}
+
+
+COMMUTATEUR = Commutateur()
 
 
 # ================================================================ consommation
@@ -364,6 +466,22 @@ class Routeur(BaseHTTPRequestHandler):
                 return self.envoyer(404, erreur_json(corps_dest, "service_disabled"))
         if chemin in ("/v1/rerank", "/rerank", "/v2/rerank"):
             return self.reranker(cle, corps)
+        bascule = self.command == "POST" and cible in ("principal", "second") and services()["veille"]
+        if bascule:
+            try:
+                pret = COMMUTATEUR.prendre(cible)
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                return self.envoyer(503, erreur_json(f"Le modèle demandé n'a pas pu être réveillé ({e}).", "service_unavailable", "server_error"))
+            if not pret:
+                return self.envoyer(503, erreur_json("L'autre modèle est occupé depuis trop longtemps : réessayez dans un moment.",
+                                                     "service_unavailable", "server_error"))
+        try:
+            return self.relayer_vers(cible, corps_dest, modele, flux, cle, comptee)
+        finally:
+            if bascule:
+                COMMUTATEUR.rendre(cible)
+
+    def relayer_vers(self, cible, corps_dest, modele, flux, cle, comptee):
         entetes = {k: v for k, v in self.headers.items() if k.lower() not in ENTETES_SAUT and k.lower() != "authorization"}
         try:
             amont = http.client.HTTPConnection(HOTE, PORTS[cible], timeout=3600)
@@ -469,6 +587,8 @@ def sante():
             res[nom] = "ok" if c.getresponse().status == 200 else "erreur"
         except (OSError, http.client.HTTPException):
             res[nom] = "injoignable"
+    if sv["veille"]:
+        res["bascule"] = COMMUTATEUR.etat()
     return res
 
 

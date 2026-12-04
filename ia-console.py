@@ -1378,6 +1378,9 @@ class Console(http.server.BaseHTTPRequestHandler):
                 if nom == "local":
                     raise Invalide("Nom du modèle : « local » désigne déjà le modèle principal.")
                 ctx = str(entier(d.get("contexte", 32768), 2048, 1048576, "Contexte"))
+                if d.get("mode") == "veille":
+                    return self.tache("deux_modeles", f"Bascule rapide : {depot.split('/')[-1]} en veille",
+                                      commande("ia-deux-modeles", "activer", depot, nom, ctx, "--veille"))
                 return self.tache("deux_modeles", f"Deux modèles : {depot.split('/')[-1]} sur la seconde carte",
                                   commande("ia-deux-modeles", "activer", depot, nom, ctx))
             if url.path == "/api/images":
@@ -1884,11 +1887,15 @@ PAGE = """<!doctype html>
         <div id="evaluations"></div>
       </div>
       <div class="carte" id="carte-deux">
-        <h2>Deux modèles en même temps</h2>
-        <p class="discret">Une carte par modèle : par exemple la discussion (« local ») sur la carte 1 et un modèle de code sur la carte 2. Open WebUI les propose tous les deux et l'API distante les accepte par leur nom. Chaque modèle doit tenir dans 32 Go (versions 4 bits, MoE).</p>
+        <h2>Deux modèles</h2>
+        <p class="discret">Un second modèle à côté du principal (« local »), par exemple un modèle de code. Open WebUI les propose tous les deux et l'API distante les accepte par leur nom.</p>
         <div id="deux-etat"></div>
         <form id="f-deux" class="champs">
-          <label>Second modèle (carte 2)<select name="depot"></select>
+          <fieldset class="champs"><legend>Fonctionnement</legend>
+            <label class="case"><input type="radio" name="mode" value="veille" checked> Bascule rapide : chaque modèle a toutes les cartes, un seul est éveillé ; l'autre attend en mémoire vive et se réveille en quelques secondes quand on le choisit. N'importe quel modèle installé.</label>
+            <label class="case"><input type="radio" name="mode" value="cartes"> Une carte chacun : les deux répondent en même temps ; chacun doit tenir dans 32 Go (versions 4 bits, MoE).</label>
+          </fieldset>
+          <label>Second modèle<select name="depot"></select>
             <small id="aide-deux">Seuls les modèles installés qui tiennent sur une carte sont proposés.</small></label>
           <label>Nom du modèle dans les outils<input name="nom" placeholder="ex. code" pattern="[a-z0-9][a-z0-9._\\-]{0,40}"></label>
           <label>Contexte maximal (tokens)<input name="contexte" type="number" min="2048" step="1024" value="32768"></label>
@@ -2448,6 +2455,7 @@ PAGE = """<!doctype html>
 
 CSS = """
 [hidden]{display:none!important}
+fieldset.champs{border:0;padding:0;margin:0;min-width:0}fieldset.champs legend{font-weight:600;margin-bottom:4px}
 :root{--fond:#f4f5f7;--carte:#fff;--texte:#1d2330;--discret:#667085;--bord:#e2e5ea;--accent:#2f6fde;
 --accent-texte:#fff;--danger:#c4372d;--ok:#1f8a4c;--attention:#b7791f;--journal:#0f1420;--journal-texte:#d6dbe4}
 @media (prefers-color-scheme:dark){:root{--fond:#0f1218;--carte:#171b23;--texte:#e6e8ec;--discret:#98a1b2;
@@ -2749,8 +2757,8 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
-  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau);
-  afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel); afficherDisques(c.disques);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes, c.sante); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau);
+  afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
   $('#f-onduleur').delai.value = c.station.IA_ONDULEUR_DELAI || 5;
@@ -3143,16 +3151,26 @@ $('#regler-annuler').onclick = async () => {
   try { message((await api('/api/regler', {action: 'annuler'})).message); chargerConfig(); } catch (err) { message(err.message, true); } };
 
 // ---------------------------------------------------------------- deux modeles
-function afficherDeux(d, inv) {
+let DEUX_DERNIER = [null, null, null];
+function afficherDeux(d, inv, sante) {
+  DEUX_DERNIER = [d, inv, sante];
   const f = $('#f-deux'), etat = $('#deux-etat'), actif = d && d.actif;
   $('#deux-desactiver').hidden = !actif;
+  const veille = f.mode.value === 'veille';
   const candidats = ((inv && inv.modeles) || []).filter(m => !m.actuel &&
-    (m.prereglages || []).some(p => (p.reglages || {}).VLLM_REPARTITION === 'dp'));
+    (veille || (m.prereglages || []).some(p => (p.reglages || {}).VLLM_REPARTITION === 'dp')));
   const sel = f.depot, avant = sel.value;
   sel.replaceChildren(...candidats.map(m => { const o = document.createElement('option'); o.value = m.depot;
     o.textContent = `${m.depot} (${m.taille_go} Go)`; return o; }));
   if (avant) sel.value = avant;
-  if (actif) {
+  if (actif && d.mode === 'veille') {
+    const b = ((sante || {}).bascule || {}).derniere;
+    dl(etat, [['Mode', 'bascule rapide (toutes les cartes, un modèle éveillé à la fois)'],
+              ['Principal', `${(d.principal || '').split('/').pop()} · nom « local »${d.eveille === 'local' ? ' · éveillé' : ' · en veille'}`, d.eveille === 'local' ? 'etat-ok' : ''],
+              ['Second', `${d.modele.split('/').pop()} · nom « ${d.nom} »${d.eveille === d.nom ? ' · éveillé' : ' · en veille'}`, d.eveille === d.nom ? 'etat-ok' : ''],
+              ...(b ? [['Dernière bascule', `vers ${b.vers === 'principal' ? '« local »' : '« ' + d.nom + ' »'} en ${String(b.duree_s).replace('.', ',')} s (${b.date})`]] : [])]);
+    f.querySelector('button').textContent = 'Changer le second modèle';
+  } else if (actif) {
     dl(etat, [['Carte 1', `${(d.principal || '').split('/').pop()} · nom « local »`],
               ['Carte 2', `${d.modele.split('/').pop()} · nom « ${d.nom} » · ${d.pret ? 'prêt' : 'pas encore prêt'}`, d.pret ? 'etat-ok' : 'etat-att']]);
     f.querySelector('button').textContent = 'Changer le second modèle';
@@ -3161,14 +3179,19 @@ function afficherDeux(d, inv) {
     f.querySelector('button').textContent = 'Activer les deux modèles';
   }
   const principalUneCarte = ((inv && inv.modeles) || []).some(m => m.actuel && (m.prereglages || []).some(p => (p.reglages || {}).VLLM_REPARTITION === 'dp'));
-  $('#aide-deux').textContent = !principalUneCarte && !actif ? 'Le modèle principal ne tient pas sur une carte : choisissez d\'abord un profil 4 bits (Rapide ou Équilibre 4 bits).'
+  $('#aide-deux').textContent = veille ? (candidats.length ? 'Il faut assez de mémoire vive pour garder le plus gros des deux modèles en veille (sa taille + 16 Go).'
+      : 'Aucun autre modèle installé : téléchargez-en un (Gestion des modèles).')
+    : !principalUneCarte && !actif ? 'Le modèle principal ne tient pas sur une carte : choisissez d\'abord un profil 4 bits (Rapide ou Équilibre 4 bits), ou la bascule rapide.'
     : candidats.length ? 'Seuls les modèles installés qui tiennent sur une carte sont proposés.'
     : 'Aucun autre modèle installé ne tient sur une carte : téléchargez-en un (Gestion des modèles), par exemple Gemma 4 26B-A4B ou gpt-oss-20b.';
-  f.querySelector('button').disabled = !candidats.length || (!principalUneCarte && !actif);
+  f.querySelector('button').disabled = !candidats.length || (!veille && !principalUneCarte && !actif);
 }
 $('#f-deux').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
-  if (!confirm('Placer un modèle par carte ? Les deux moteurs redémarrent (quelques minutes) ; la configuration actuelle revient si l\'un ne démarre pas.')) return;
-  lancerTache(api('/api/deux-modeles', {action: 'activer', depot: f.depot.value, nom: f.nom.value, contexte: f.contexte.value})); });
+  const texte = f.mode.value === 'veille' ? 'Charger le second modèle en veille ? Les deux moteurs redémarrent (quelques minutes) ; ensuite, choisir l\'un ou l\'autre dans Open WebUI ou l\'API le réveille en quelques secondes.'
+    : 'Placer un modèle par carte ? Les deux moteurs redémarrent (quelques minutes) ; la configuration actuelle revient si l\'un ne démarre pas.';
+  if (!confirm(texte)) return;
+  lancerTache(api('/api/deux-modeles', {action: 'activer', mode: f.mode.value, depot: f.depot.value, nom: f.nom.value, contexte: f.contexte.value})); });
+document.querySelectorAll('#f-deux [name=mode]').forEach(r => r.onchange = () => afficherDeux(...DEUX_DERNIER));
 $('#deux-desactiver').onclick = () => {
   if (!confirm('Revenir à un seul modèle réparti sur les deux cartes ?')) return;
   lancerTache(api('/api/deux-modeles', {action: 'desactiver'})); };

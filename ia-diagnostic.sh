@@ -127,6 +127,7 @@ cmd "Redemarrage necessaire" sh -c 'cat /var/run/reboot-required 2>/dev/null || 
 cmd "Points de retour" "$BIN/ia-instantane" liste
 cmd "Materiel et pilotes" "$BIN/ia-materiel" etat
 cmd "Prise en main a distance (Claude)" "$BIN/ia-claude-distance" etat
+cmd "Reseau (adresse, mode, nom .local)" "$BIN/ia-reseau" etat
 cmd "Webhooks" "$BIN/ia-webhooks" liste
 cmd "Webhooks : derniers envois" "$BIN/ia-webhooks" journal -n 15
 cmd "Sauvegarde automatique" "$BIN/ia-sauvegarde-auto" etat

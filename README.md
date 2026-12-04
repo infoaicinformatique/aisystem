@@ -61,6 +61,10 @@ Un seul fichier est nécessaire : **`ia-station-24.04.5.iso`**. Il contient Ubun
    sudo ia-console --definir-mot-de-passe
    ```
 
+### Suivre l'installation
+
+La console web démarre dès les premières minutes de l'installation : `https://<adresse>:8443` (adresse et mot de passe initial affichés sur l'écran de la machine). Le tableau de bord montre l'étape en cours, la fin du journal, le redémarrage pour le pilote NVIDIA puis la reprise. Ensuite, la carte « Moteur » suit le démarrage du modèle phase par phase : chargement en mémoire graphique (avec pourcentage), compilation, cache KV, réglage fin, graphes CUDA ; une erreur (mémoire insuffisante...) y est affichée.
+
 ### Modifier IA-Station
 Les fichiers sources sont dans l'ISO (dossier `/ia-station`) et, sur la machine installée, dans `/opt/ia-station`. Pour reconstruire l'ISO après une modification, sous Linux ou WSL avec `xorriso`, et à partir de l'ISO officielle d'Ubuntu Server 24.04 (releases.ubuntu.com/24.04) :
 ```bash
@@ -323,6 +327,30 @@ Le tableau de bord « IA-Station » s'ouvre directement, en français, actualis�
 - **tableaux personnels** : vous pouvez en créer d'autres dans Grafana ; ils sont conservés lors des mises à jour.
 
 Mise à jour : console, onglet « Mises à jour », carte « Statistiques ». Les statistiques se désactivent depuis la console ou à l'installation (`--sans-stats`) : elles consomment environ 300 Mo de mémoire vive et presque pas de processeur.
+
+## Adresse sur le réseau
+
+La machine répond à son nom sur le réseau local : `https://<nom>.local:8443` (par exemple `https://aistation.local:8443`), depuis Windows, macOS, Linux, iPhone et Android, même si son adresse change (avahi, protocole mDNS).
+
+Pour que la console, l'API et Open WebUI restent toujours à la même adresse, fixez-la dans la console, onglet « Sécurité & alertes », carte « Adresse sur le réseau » (adresse actuelle proposée). Choisissez une adresse hors de la plage distribuée par la box, ou réservez-la dans la box. Après le changement, rouvrez la console à la nouvelle adresse et cliquez sur « Confirmer » : sans confirmation, l'ancien réglage revient tout seul au bout de 5 minutes, donc une erreur ne coupe jamais la machine du réseau pour de bon.
+
+```bash
+sudo ia-reseau etat
+```
+```bash
+sudo ia-reseau fixe 192.168.1.50/24 --passerelle 192.168.1.1
+```
+```bash
+sudo ia-reseau confirmer
+```
+
+Le réglage est dans `/etc/netplan/90-ia-station.yaml` ; `sudo ia-reseau dhcp` revient à l'adresse donnée par la box.
+
+## Open WebUI
+
+Prêt à l'emploi dès l'installation : branché sur le modèle local (choisi d'office), avec les documents, la recherche web et l'exécution du code. Un compte administrateur est créé à l'installation (`admin@ia-station.local`) ; son mot de passe est affiché dans la console (onglet « Optimisation », carte « Open WebUI ») et dans `/etc/ia/webui-admin`. Changez-le après la première connexion, puis créez les comptes de vos utilisateurs (Administration, Utilisateurs).
+
+Les inscriptions libres sont fermées : personne sur le réseau ne peut se créer un compte. Une case de la console les ouvre, chaque nouveau compte restant alors en attente de validation par l'administrateur.
 
 ## Pare-feu
 
@@ -790,6 +818,22 @@ Résultat mesuré sur une installation réelle de l'ISO, avec optimisations, pui
 
 ### Diagnostic
 Le tableau de bord affiche la **liaison PCIe** de chaque carte. Une carte branchée en x4 ou moins est signalée en rouge, car elle ralentit nettement le partage du modèle entre les deux cartes. Sur la plupart des cartes mères grand public, deux cartes fonctionnent en x8/x8, ce qui est normal.
+
+## Mettre à jour les outils d'IA-Station
+
+Les nouvelles versions d'IA-Station (console, alertes, webhooks, réglages...) s'installent sans réinstaller la machine : console, onglet « Mises à jour », carte « Outils d'IA-Station », bouton « Mettre à jour ». La dernière version publiée est téléchargée, chaque fichier est vérifié avant d'installer quoi que ce soit, et les outils actuels sont gardés de côté. Le modèle, vLLM, le pilote, Docker et les réglages ne sont pas touchés ; seuls le routeur local et la console redémarrent (quelques secondes, il faut se reconnecter). Le bouton « Revenir à la version précédente » annule la dernière mise à jour.
+
+```bash
+sudo ia-maj-systeme --outils
+```
+```bash
+sudo ia-maj-systeme --outils-retour
+```
+
+Une machine installée avant cette fonction se met à niveau une fois à la main (remplacez `vAAAA.MM.JJ` par la dernière version publiée) :
+```bash
+curl -sL https://codeload.github.com/infoaicinformatique/aisystem/tar.gz/vAAAA.MM.JJ | tar xz -C /tmp && sudo bash /tmp/aisystem-*/install.sh --outils
+```
 
 ## Mise à jour automatique de vLLM
 

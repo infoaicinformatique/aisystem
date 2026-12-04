@@ -42,6 +42,7 @@ FLAG_REDEMARRAGE = os.environ.get("IA_REBOOT_FLAG", "/var/run/reboot-required")
 
 F_VLLM = f"{ETC}/vllm.conf"
 F_STATION = f"{ETC}/station.conf"
+F_WEBUI_ADMIN = f"{ETC}/webui-admin"
 F_IA = f"{ETC}/ia.conf"
 F_CONSOLE = f"{ETC}/console.conf"
 F_ALERTES = f"{ETC}/alertes.conf"
@@ -305,6 +306,8 @@ ACTIONS = {
     "alertes_tester": ("Envoi d'une alerte d'essai", commande("ia-alertes", "tester")),
     "maj_stats": ("Mise à jour des statistiques (Grafana)", commande("ia-maj-systeme", "--stats")),
     "maj_sglang": ("Mise à jour de SGLang", commande("ia-maj-systeme", "--sglang")),
+    "maj_outils": ("Mise à jour des outils d'IA-Station", commande("ia-maj-systeme", "--outils")),
+    "outils_retour": ("Retour à la version précédente des outils d'IA-Station", commande("ia-maj-systeme", "--outils-retour")),
     "materiel_verifier": ("Recherche des mises à jour du matériel", commande("ia-materiel", "verifier")),
     "materiel_maj": ("Mise à jour de tout le matériel", commande("ia-materiel", "maj", "tout")),
     "materiel_installer": ("Installation des pilotes du matériel", commande("ia-materiel", "installer")),
@@ -373,6 +376,9 @@ def etat_vllm():
     moteur = lire_conf(F_VLLM).get("VLLM_MOTEUR") or "vllm"
     e = {"service": actif, "pret": pret, "moteur": moteur}
     if not pret:
+        if actif in ("active", "activating"):
+            e["demarrage"] = phase_demarrage(executer(
+                ["journalctl", "-u", "vllm", "-b", "-n", "600", "-o", "cat", "--no-pager"], timeout=10))
         return e
     try:
         e["version"] = json.loads(http_local("/get_server_info" if moteur == "sglang" else "/version") or "{}").get("version")
@@ -399,6 +405,66 @@ def etat_vllm():
     # Taux d'occupation : moyenne des copies du modele (une par carte en « une copie par carte »)
     kv = next((n for n in ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "sglang:token_usage") if n in valeurs), None)
     e["cache_kv"] = valeurs[kv] / comptes[kv] if kv else None
+    return e
+
+
+# Phases du demarrage du moteur, reconnues dans son journal (vLLM puis SGLang) : (motif, phase, libelle)
+PHASES_MOTEUR = [
+    (r"Started vllm|Starting vLLM|vLLM API server version|server_args=|Initializing a V1 LLM engine", 1, "Démarrage du moteur"),
+    (r"Starting to load model|Loading model from|Loading safetensors checkpoint shards|Load weight begin|Loading weights", 2, "Chargement du modèle en mémoire graphique"),
+    (r"Loading weights took|Model loading took|Load weight end", 3, "Modèle chargé"),
+    (r"torch\.compile|Dynamo bytecode transform|Compiling a graph|Compiling model", 4, "Compilation pour les cartes (la première fois : plusieurs minutes)"),
+    (r"Available KV cache memory|GPU KV cache size|KV Cache is allocated|Memory pool end", 5, "Réservation du cache KV"),
+    (r"[Aa]utotun|warm ?up|Warming up", 6, "Réglage fin des calculs (autotune)"),
+    (r"Capturing CUDA graph|Capture cuda graph|CUDA graph", 7, "Préparation des graphes CUDA"),
+    (r"Application startup complete|The server is fired up|Uvicorn running", 8, "Prêt dans un instant"),
+]
+ERREURS_MOTEUR = r"CUDA out of memory|OutOfMemoryError|RuntimeError|ValueError: |Engine core initialization failed|Traceback \(most recent"
+
+
+def phase_demarrage(journal):
+    """Ou en est le demarrage du moteur : phase (1 a 8), libelle, pourcentage, derniere ligne, erreur."""
+    lignes = [l for l in journal.replace("\r", "\n").splitlines() if l.strip()]
+    debut = max((i for i, l in enumerate(lignes) if re.search(r"^Started |Starting vLLM|Started vllm", l)), default=0)
+    lignes = lignes[debut:]
+    phase, libelle, pct, erreur = 0, "En attente du moteur", None, ""
+    for l in lignes:
+        for motif_, n, texte in PHASES_MOTEUR:
+            if n >= phase and re.search(motif_, l):
+                phase, libelle = n, texte
+        if re.search(ERREURS_MOTEUR, l):
+            erreur = l.strip()[-300:]
+    # Pourcentage de la derniere barre de progression (chargement des poids, graphes CUDA)
+    for l in reversed(lignes[-40:]):
+        m = re.search(r"(\d{1,3})%\|", l) or re.search(r"\b(\d{1,3})%", l)
+        if m and phase in (2, 7):
+            pct = min(100, int(m.group(1)))
+            break
+    derniere = re.sub(r"\x1b\[[0-9;]*m", "", lignes[-1]).strip()[-200:] if lignes else ""
+    return {"phase": phase, "phases": 8, "libelle": libelle, "pourcentage": pct, "ligne": derniere,
+            "erreur": erreur if phase < 8 else ""}
+
+
+F_INSTALLATION = f"{ETAT}/installation.json"
+JOURNAL_INSTALLATION = os.environ.get("IA_JOURNAL_INSTALLATION", "/var/log/ia-station.log")
+
+
+def etat_installation():
+    """Avancement de l'installation (ecrit par install.sh) ; rien une fois terminee depuis une heure."""
+    try:
+        with open(F_INSTALLATION, encoding="utf-8") as f:
+            e = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if e.get("statut") == "termine" and time.time() - e.get("maj", 0) > 3600:
+        return None
+    try:
+        with open(JOURNAL_INSTALLATION, "rb") as f:
+            f.seek(max(0, os.path.getsize(JOURNAL_INSTALLATION) - 6000))
+            texte = f.read().decode("utf-8", "replace")
+        e["journal"] = [re.sub(r"\x1b\[[0-9;]*m", "", l)[-200:] for l in texte.replace("\r", "\n").splitlines() if l.strip()][-12:]
+    except OSError:
+        e["journal"] = []
     return e
 
 
@@ -661,6 +727,8 @@ def configuration():
         "vpn_appareils": json_outil("ia-vpn", "liste", "--json", timeout=20) or [],
         "deux_facteurs": bool(secret_2fa()),
         "hf_compte": lire_texte(f"{ETAT}/hf-compte"),
+        "webui_admin": lire_conf(F_WEBUI_ADMIN),
+        "reseau": json_outil("ia-reseau", "etat", "--json", timeout=15),
         "webhooks": json_outil("ia-webhooks", "liste", "--json", timeout=15) or [],
         "webhooks_evenements": json_outil("ia-webhooks", "evenements", "--json", timeout=15) or [],
         "webhooks_journal": json_outil("ia-webhooks", "journal", "--json", "-n", "20", timeout=15) or [],
@@ -1004,6 +1072,7 @@ class Console(http.server.BaseHTTPRequestHandler):
         if url.path == "/api/etat":
             return self.json({"gpus": etat_gpus(), "vllm": etat_vllm(), "systeme": etat_systeme(),
                               "maj": etat_maj(), "recette": etat_recette(), "instantane": etat_instantane(),
+                              "installation": etat_installation(),
                               "alertes": etat_alertes(), "telechargements": etat_telechargements(),
                               "onduleur": json_outil("ia-onduleur", "etat", "--json", timeout=15),
                               **TACHES.etat(10 ** 9)})
@@ -1302,6 +1371,23 @@ class Console(http.server.BaseHTTPRequestHandler):
                 ctx = str(entier(d.get("contexte", 32768), 2048, 1048576, "Contexte"))
                 return self.tache("deux_modeles", f"Deux modèles : {depot.split('/')[-1]} sur la seconde carte",
                                   commande("ia-deux-modeles", "activer", depot, nom, ctx))
+            if url.path.startswith("/api/reseau/"):
+                action = url.path.rsplit("/", 1)[1]
+                if action == "fixe":
+                    args = [motif(d.get("adresse"), r"[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}", "Adresse (ex. 192.168.1.50/24)"),
+                            "--passerelle", motif(d.get("passerelle"), r"[0-9]{1,3}(\.[0-9]{1,3}){3}", "Passerelle")]
+                    serveurs = str(d.get("dns") or "").replace(" ", "")
+                    if serveurs:
+                        args += ["--dns", motif(serveurs, r"[0-9.,]{7,47}", "DNS")]
+                elif action in ("dhcp", "confirmer", "retour"):
+                    args = []
+                else:
+                    raise Invalide("Action inconnue.")
+                code, sortie, erreurs = lancer_outil("ia-reseau", action, *args, timeout=60)
+                return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+            if url.path == "/api/webui/inscriptions":
+                ecrire_conf(F_STATION, {"IA_WEBUI_INSCRIPTIONS": choix(d.get("inscriptions"), OUI_NON, "Inscriptions")})
+                return self.tache("services", "Réglage d'Open WebUI", commande("ia-services", "webui"))
             if url.path == "/api/config/services":
                 ecrire_conf(F_STATION, {"IA_RAG": choix(d.get("rag"), OUI_NON, "Documents"),
                                         "IA_VOIX": choix(d.get("voix"), OUI_NON, "Voix"),
@@ -1592,9 +1678,19 @@ PAGE = """<!doctype html>
   </div>
   <main>
     <section id="tableau" class="onglet">
+      <div class="carte" id="carte-installation" hidden>
+        <h2 id="titre-installation">Installation en cours</h2>
+        <p id="texte-installation" class="discret"></p>
+        <div class="jauge"><i id="jauge-installation"></i></div>
+        <pre id="journal-installation" class="journal-court"></pre>
+      </div>
       <div class="grille" id="cartes-gpu"></div>
       <div class="grille">
         <div class="carte"><h2 id="titre-moteur">Moteur d'inférence</h2><dl id="vllm"></dl>
+          <div id="demarrage-moteur" hidden>
+            <div class="jauge"><i id="jauge-moteur"></i></div>
+            <small id="ligne-moteur" class="discret"></small>
+          </div>
           <div class="boutons">
             <button data-action="redemarrer_vllm">Redémarrer vLLM</button>
             <button data-action="bench">Mesurer les performances</button>
@@ -1644,7 +1740,7 @@ PAGE = """<!doctype html>
       </div>
       <div class="carte">
         <h2>Modèles installés : préréglages</h2>
-        <div class="boutons" style="margin:0 0 10px">
+        <div class="boutons serre">
           <span class="discret">Préréglages pour :</span>
           <button type="button" class="petit choix-moteur" data-moteur="vllm">vLLM</button>
           <button type="button" class="petit choix-moteur" data-moteur="sglang">SGLang</button>
@@ -1810,6 +1906,14 @@ PAGE = """<!doctype html>
         <div class="boutons"><button class="principal">Appliquer</button></div>
         <small>Le premier démarrage télécharge les modèles (3 à 6 Go) : quelques minutes.</small>
       </form>
+      <form id="f-webui" class="carte">
+        <h2>Open WebUI</h2>
+        <p class="discret">L'interface de conversation, prête à l'emploi : le modèle local est choisi d'office. Connectez-vous avec le compte administrateur ci-dessous, puis créez les comptes de vos utilisateurs (Administration, Utilisateurs) et changez ce mot de passe (Réglages, Compte).</p>
+        <dl id="etat-webui"></dl>
+        <label class="case"><input type="checkbox" name="inscriptions"> Laisser les visiteurs créer leur compte
+          <small>Chaque nouveau compte reste en attente jusqu'à ce que l'administrateur le valide (Administration, Utilisateurs). Décoché : seul l'administrateur crée les comptes.</small></label>
+        <div class="boutons"><button class="principal">Appliquer</button></div>
+      </form>
     </section>
 
     <section id="maj" class="onglet" hidden>
@@ -1900,9 +2004,9 @@ PAGE = """<!doctype html>
           <label>Mot de passe de chiffrement<input name="mot_de_passe" type="password" minlength="8" autocomplete="new-password">
             <small id="aide-mdp-chiffrement">8 caractères au moins.</small></label>
           <label>Garder (jours / semaines / mois)
-            <span class="barre"><input name="jours" type="number" min="1" max="60" style="max-width:5em">
-              <input name="semaines" type="number" min="0" max="52" style="max-width:5em">
-              <input name="mois" type="number" min="0" max="60" style="max-width:5em"></span>
+            <span class="barre"><input name="jours" type="number" min="1" max="60" class="court">
+              <input name="semaines" type="number" min="0" max="52" class="court">
+              <input name="mois" type="number" min="0" max="60" class="court"></span>
             <small>Une sauvegarde par jour sur 7 jours, une par semaine sur 4 semaines, une par mois sur 6 mois.</small></label>
         </div>
         <label class="case"><input type="checkbox" name="conversations"> Inclure les conversations et documents d'Open WebUI</label>
@@ -1927,6 +2031,10 @@ PAGE = """<!doctype html>
         <div class="carte"><h3>vLLM</h3><p class="discret">Dernière version stable, testée avec votre modèle, retour arrière automatique en cas d'échec.</p>
           <button data-action="maj_vllm">Mettre à jour</button>
           <button data-action="vllm_retour" data-confirmer="Revenir à la version précédente de vLLM ?">Version précédente</button></div>
+        <div class="carte"><h3>Outils d'IA-Station</h3><p class="discret">Console, alertes, webhooks, réglages : dernière version publiée, sans réinstaller. Le modèle, vLLM et le pilote ne sont pas touchés ; la console redémarre (reconnectez-vous).</p>
+          <dl id="etat-outils"></dl>
+          <div class="boutons"><button data-action="maj_outils">Mettre à jour</button>
+            <button data-action="outils_retour" id="btn-outils-retour" hidden data-confirmer="Revenir à la version précédente des outils d'IA-Station ?">Revenir à la version précédente</button></div></div>
         <div class="carte"><h3>Open WebUI</h3><p class="discret">Interface de discussion. Les conversations sont conservées.</p>
           <button data-action="maj_webui">Mettre à jour</button></div>
         <div class="carte"><h3>SGLang</h3><p class="discret">Second moteur d'inférence (version stable pour les RTX 50xx). Testé avant d'être gardé s'il est en service.</p>
@@ -1991,8 +2099,8 @@ PAGE = """<!doctype html>
           <select name="expire" title="Durée de validité">
             <option value="jamais">N'expire pas</option><option value="7">7 jours</option><option value="30">30 jours</option>
             <option value="90">90 jours</option><option value="365">1 an</option></select>
-          <input name="quota_jour" type="number" min="0" step="1000" placeholder="quota tokens/jour" title="Tokens par jour (vide : sans quota)" style="max-width:11em">
-          <input name="quota_mois" type="number" min="0" step="10000" placeholder="quota tokens/mois" title="Tokens par mois (vide : sans quota)" style="max-width:11em">
+          <input name="quota_jour" type="number" min="0" step="1000" placeholder="quota tokens/jour" title="Tokens par jour (vide : sans quota)" class="moyen">
+          <input name="quota_mois" type="number" min="0" step="10000" placeholder="quota tokens/mois" title="Tokens par mois (vide : sans quota)" class="moyen">
           <button class="principal">Créer une clé</button>
         </form>
         <div id="nouvelle-cle" class="note" hidden>
@@ -2014,6 +2122,24 @@ PAGE = """<!doctype html>
     </section>
 
     <section id="securite" class="onglet" hidden>
+      <form id="f-reseau" class="carte">
+        <h2>Adresse sur le réseau</h2>
+        <p class="discret">Avec une adresse fixe, la console, l'API et Open WebUI restent toujours au même endroit. Le nom <code id="nom-local">machine.local</code> fonctionne aussi depuis les ordinateurs et téléphones du même réseau, même si l'adresse change.</p>
+        <dl id="etat-reseau"></dl>
+        <div id="reseau-confirmer" class="note" hidden>
+          Nouveau réglage appliqué : s'il fonctionne (vous voyez cette page), confirmez-le, sinon l'ancien revient tout seul dans les 5 minutes.
+          <div class="boutons"><button type="button" class="principal" id="btn-reseau-confirmer">Confirmer</button>
+            <button type="button" id="btn-reseau-retour">Revenir au réglage d'avant</button></div>
+        </div>
+        <div class="grille">
+          <label>Adresse fixe<input name="adresse" placeholder="192.168.1.50/24"></label>
+          <label>Passerelle (box)<input name="passerelle" placeholder="192.168.1.1"></label>
+          <label>DNS (facultatif)<input name="dns" placeholder="la box"></label>
+        </div>
+        <div class="boutons"><button class="principal">Fixer cette adresse</button>
+          <button type="button" id="btn-reseau-dhcp">Adresse automatique (box)</button></div>
+        <small>Choisissez une adresse hors de la plage distribuée par la box, ou réservez l'adresse actuelle dans la box (bail DHCP statique) : deux appareils ne doivent jamais avoir la même. Si l'adresse change, rouvrez la console à la nouvelle adresse pour confirmer.</small>
+      </form>
       <form id="f-parefeu" class="carte">
         <h2>Pare-feu</h2>
         <p class="discret">Ferme tous les ports de la machine, sauf SSH, la console, l'API et Open WebUI pour les réseaux autorisés. vLLM n'est jamais exposé directement.</p>
@@ -2191,7 +2317,7 @@ PAGE = """<!doctype html>
               </select></label>
           </div>
           <h3>Événements</h3>
-          <div class="boutons" style="margin:0 0 8px">
+          <div class="boutons serre">
             <button type="button" class="petit" data-choix-evenements="admin">Administrateur</button>
             <button type="button" class="petit" data-choix-evenements="utilisateurs">Utilisateurs</button>
             <button type="button" class="petit" data-choix-evenements="tous">Tous</button>
@@ -2283,6 +2409,12 @@ label.en-ligne{display:flex;align-items:center;gap:8px;margin:0;font-weight:400;
 .profil .applique{color:var(--ok);font-weight:600}.installe .lien{padding:0;font-size:13px;text-decoration:underline;cursor:pointer}
 .jauge{height:8px;border-radius:4px;background:var(--fond);overflow:hidden;margin:4px 0 10px}.jauge i{display:block;height:100%;background:var(--accent)}
 .gpu dl{margin-top:6px}.etat-ok{color:var(--ok);font-weight:600}.etat-ko{color:var(--danger);font-weight:600}.etat-att{color:var(--attention);font-weight:600}
+.journal-court{background:#0f172a;color:#cbd5e1;font-size:12px;padding:10px;border-radius:8px;overflow-x:auto;white-space:pre-wrap;max-height:220px;margin:10px 0 0}
+#demarrage-moteur{margin-top:10px}
+#demarrage-moteur small{display:block;margin-top:6px;overflow-wrap:anywhere}
+.boutons.serre{margin:0 0 8px}
+input.court{max-width:5em}
+input.moyen{max-width:11em}
 .note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
 .liste{margin:0 0 16px;padding-left:20px;color:var(--discret)}
 a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}
@@ -2378,11 +2510,19 @@ async function rafraichir() {
            ['Pilote', x.pilote]]);
     c.append(h, j, d); return c;
   }));
-  const v = e.vllm;
+  const v = e.vllm, dm = v.demarrage;
   $('#titre-moteur').textContent = 'Moteur ' + (v.moteur === 'sglang' ? 'SGLang' : 'vLLM');
+  afficherInstallation(e.installation);
+  $('#demarrage-moteur').hidden = !dm;
+  if (dm) {
+    $('#jauge-moteur').style.width = Math.round(100 * ((dm.phase - 1) + (dm.pourcentage || 0) / 100) / dm.phases) + '%';
+    $('#ligne-moteur').textContent = dm.erreur ? 'Erreur : ' + dm.erreur : dm.ligne;
+    $('#ligne-moteur').className = dm.erreur ? 'etat-ko' : 'discret';
+  }
   dl($('#vllm'), [
-    ['État', v.pret ? 'Prêt' : (v.service === 'active' ? 'Chargement du modèle…' : 'Arrêté (' + v.service + ')'),
-      v.pret ? 'etat-ok' : (v.service === 'active' ? 'etat-att' : 'etat-ko')],
+    ['État', v.pret ? 'Prêt' : (dm ? `Démarrage ${Math.max(dm.phase, 1)}/${dm.phases} : ${dm.libelle}` + (dm.pourcentage != null ? ` (${dm.pourcentage} %)` : '')
+      : (v.service === 'active' ? 'Chargement du modèle…' : 'Arrêté (' + v.service + ')')),
+      v.pret ? 'etat-ok' : (dm && dm.erreur ? 'etat-ko' : (v.service === 'active' || dm ? 'etat-att' : 'etat-ko'))],
     ['Version', v.version], ['Modèle', v.modele], ['Contexte', v.contexte ? v.contexte + ' tokens' : null],
     ['Requêtes', v.en_cours != null ? `${v.en_cours} en cours, ${v.en_attente} en attente` : null],
     ['Cache KV', v.cache_kv != null ? Math.round(v.cache_kv * 100) + ' %' : null]]);
@@ -2401,12 +2541,33 @@ async function rafraichir() {
     ['Pilote NVIDIA', dispo ? dispo.pilote.installe + (dispo.pilote.nouvelle_branche ? ' -> ' + dispo.pilote.disponible + ' disponible' : ' (à jour)') : null],
     ['Dernière recherche', dispo ? dispo.date : 'jamais']];
   dl($('#resume-maj'), lignesMaj);
+  const o = dispo && dispo.outils;
+  dl($('#etat-outils'), [['Installée', o ? o.installe : '?'],
+    ['Publiée', o ? o.disponible + (o.disponible !== 'inconnue' && o.disponible !== o.installe ? ' (nouvelle)' : '') : 'non vérifié',
+      o && o.disponible !== 'inconnue' && o.disponible !== o.installe ? 'etat-att' : '']]);
+  $('#btn-outils-retour').hidden = !(o && o.precedent);
   dl($('#detail-maj'), [...lignesMaj, ['vLLM (nouvelle version)', dispo ? dispo.vllm : null]]);
   afficherRecette(e.recette); afficherInstantane(e.instantane); afficherAlertes(e.alertes);
   afficherTelechargements(e.telechargements); afficherOnduleur(e.onduleur);
   $('#bandeau').hidden = !s.redemarrage;
   $('#bandeau-texte').textContent = 'Redémarrage nécessaire' + (s.raisons.length ? ' : ' + s.raisons.join(', ') : '') + '.';
   if (e.tache && e.tache.code === null && !suiviTache) suivreTache(e.tache.nom);
+}
+
+function afficherInstallation(i) {
+  const c = $('#carte-installation'); c.hidden = !i; if (!i) return;
+  const titres = {en_cours: 'Installation en cours', redemarrage: 'Installation : redémarrage de la machine',
+    termine: 'Installation terminée', echec: "L'installation s'est arrêtée"};
+  $('#titre-installation').textContent = `${titres[i.statut] || 'Installation'} (étape ${i.numero}/${i.total})`;
+  $('#titre-installation').className = i.statut === 'echec' ? 'etat-ko' : (i.statut === 'termine' ? 'etat-ok' : '');
+  $('#texte-installation').textContent = {
+    en_cours: `${i.etape}. La console reste utilisable ; certaines fonctions n'apparaîtront qu'à la fin.`,
+    redemarrage: "La machine redémarre pour activer le pilote NVIDIA ; l'installation reprendra toute seule. Rechargez cette page dans 2 à 3 minutes.",
+    termine: 'Le modèle se charge : suivez son démarrage dans la carte « Moteur » ci-dessous.',
+    echec: `Arrêt à l'étape « ${i.etape} ». Nouvel essai au prochain démarrage, ou : sudo /opt/ia-station/install.sh. Envoyez le rapport de diagnostic si cela se reproduit.`}[i.statut] || i.etape;
+  $('#jauge-installation').style.width = Math.round(100 * (i.statut === 'termine' ? 1 : (i.numero - 1) / i.total)) + '%';
+  $('#journal-installation').textContent = (i.journal || []).join('\n');
+  $('#journal-installation').hidden = i.statut === 'termine';
 }
 
 function afficherRecette(r) {
@@ -2505,7 +2666,7 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
-  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
@@ -2949,6 +3110,38 @@ function afficherServices(c) {
   $('#modeles-api').replaceChildren(...modeles.flatMap((m, i) => { const code = document.createElement('code'); code.textContent = m;
     return i ? [document.createTextNode(', '), code] : [code]; }));
 }
+function afficherReseau(r) {
+  const f = $('#f-reseau'); if (!r) { f.hidden = true; return; }
+  $('#nom-local').textContent = r.nom_local;
+  dl($('#etat-reseau'), [['Adresse', `${r.adresse || '?'} (${r.mode === 'fixe' ? 'fixe' : 'automatique, donnée par la box'})`],
+    ['Nom local', `${r.nom_local}${r.mdns ? '' : ' (indisponible : avahi-daemon arrêté)'}`, r.mdns ? 'etat-ok' : 'etat-att'],
+    ['Passerelle', r.passerelle], ['DNS', (r.dns || []).join(', ') || '-'], ['Interface', r.interface]]);
+  $('#reseau-confirmer').hidden = !r.a_confirmer;
+  if (document.activeElement && f.contains(document.activeElement)) return;
+  f.adresse.value = r.adresse || ''; f.passerelle.value = r.passerelle || ''; f.dns.value = (r.dns || []).join(', ');
+}
+async function actionReseau(action, corps, question) {
+  if (question && !confirm(question)) return;
+  try { const d = await api('/api/reseau/' + action, corps || {}); message(d.message); }
+  catch (e) { message(e.message, true); }
+  setTimeout(chargerConfig, 4000);
+}
+$('#f-reseau').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  actionReseau('fixe', {adresse: f.adresse.value.trim(), passerelle: f.passerelle.value.trim(), dns: f.dns.value.trim()},
+    `Fixer l'adresse ${f.adresse.value} ? La connexion peut être coupée quelques secondes ; confirmez ensuite le réglage dans les 5 minutes.`); });
+$('#btn-reseau-dhcp').onclick = () => actionReseau('dhcp', {}, "Revenir à une adresse donnée par la box ? Elle peut changer : rouvrez ensuite la console par son nom .local et confirmez dans les 5 minutes.");
+$('#btn-reseau-confirmer').onclick = () => actionReseau('confirmer');
+$('#btn-reseau-retour').onclick = () => actionReseau('retour', {}, "Revenir au réglage réseau d'avant ?");
+
+function afficherWebui(c) {
+  const a = c.webui_admin || {}, f = $('#f-webui'), adresse = `http://${location.hostname}:3000`;
+  f.hidden = (c.station.IA_WEBUI || 'oui') !== 'oui';
+  f.inscriptions.checked = c.station.IA_WEBUI_INSCRIPTIONS === 'oui';
+  dl($('#etat-webui'), [['Adresse', adresse],
+    ['Identifiant', a.IDENTIFIANT || 'premier compte créé dans Open WebUI'],
+    ['Mot de passe', a.MOT_DE_PASSE ? a.MOT_DE_PASSE + ' (à changer après la première connexion)' : '—']]);
+}
+formulaire('#f-webui', '/api/webui/inscriptions', f => ({inscriptions: ouiNon(f.inscriptions.checked)}));
 formulaire('#f-services', '/api/config/services', f => ({rag: ouiNon(f.rag.checked), voix: ouiNon(f.voix.checked),
   docling: ouiNon(f.docling.checked), recherche: ouiNon(f.recherche.checked), code: ouiNon(f.code.checked)}));
 

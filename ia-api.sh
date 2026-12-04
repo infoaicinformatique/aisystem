@@ -248,7 +248,7 @@ for cle, r in sorted(d.items()):
     echo "Cle « $2 » revoquee." ;;
   certificat)
     # Valable pour le nom de la machine, localhost et toutes ses adresses IP actuelles
-    san="DNS:$(hostname),DNS:localhost,IP:127.0.0.1"
+    san="DNS:$(hostname),DNS:$(hostname).local,DNS:localhost,IP:127.0.0.1"
     for ip in $(hostname -I 2>/dev/null); do [[ "$ip" == *:* ]] || san="$san,IP:$ip"; done
     openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=$(hostname)" \
       -addext "subjectAltName=$san" -keyout "$ETC/console.key" -out "$ETC/console.crt" 2>/dev/null

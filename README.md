@@ -19,7 +19,7 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | API distante | `https://<machine>/v1`, compatible OpenAI, protégée par clés (passerelle nginx). |
 | Statistiques Grafana | `https://<machine>:3001` : débit, latences, requêtes, cartes, système, sur 90 jours. |
 | Pare-feu | Console, API, Open WebUI, Grafana et SSH réservés aux réseaux privés ; tout le reste fermé. |
-| Alertes | Sur téléphone (ntfy, Telegram) ou par e-mail : panne du moteur d'inférence, carte absente ou trop chaude, disque plein, échecs. |
+| Alertes | Sur téléphone (ntfy, Telegram) ou par e-mail : panne du moteur d'inférence, carte absente ou trop chaude, disque plein, échecs ; rapport de la semaine le lundi. |
 | Routeur local | Une seule adresse (127.0.0.1:8100) pour les modèles et les services : choisit le modèle selon la requête, compte les tokens par clé et applique les quotas. |
 | Documents | Embeddings Qwen3 et reranker multilingue, sur le processeur : recherche dans les fichiers d'Open WebUI et `/v1/embeddings`, `/v1/rerank` dans l'API. |
 | Voix (option) | Dictée (Whisper) et lecture à voix haute (Kokoro, voix française) dans Open WebUI et l'API. |
@@ -502,6 +502,28 @@ sudo ia-alertes tester
 ```
 ```bash
 sudo ia-alertes envoyer "Titre" "Message"
+```
+
+### Rapport de la semaine
+
+Chaque lundi à 8 h, un résumé part sur les mêmes canaux, et vers les webhooks abonnés à `rapport.hebdomadaire`. Il contient :
+
+- les requêtes et les tokens de la semaine, par clé d'API ;
+- la disponibilité du moteur et sa pointe en tokens/s ;
+- l'énergie consommée par les cartes, et le coût estimé si le prix du kWh est renseigné ;
+- les mises à jour faites et celles en attente ;
+- la dernière sauvegarde, l'état des disques, l'espace libre ;
+- les alertes de la semaine.
+
+La disponibilité et la consommation viennent des statistiques Grafana : elles n'apparaissent que si les statistiques sont activées.
+
+Réglages : console, onglet « Sécurité & alertes », avec les boutons « Aperçu du rapport » et « Envoyer le rapport maintenant ». Les 12 derniers rapports sont gardés dans `/var/lib/ia/rapports`.
+
+```bash
+sudo ia-rapport apercu
+```
+```bash
+sudo ia-rapport envoyer
 ```
 
 ## Webhooks

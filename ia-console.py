@@ -42,6 +42,7 @@ FLAG_REDEMARRAGE = os.environ.get("IA_REBOOT_FLAG", "/var/run/reboot-required")
 
 F_VLLM = f"{ETC}/vllm.conf"
 F_STATION = f"{ETC}/station.conf"
+F_WEBUI_ADMIN = f"{ETC}/webui-admin"
 F_IA = f"{ETC}/ia.conf"
 F_CONSOLE = f"{ETC}/console.conf"
 F_ALERTES = f"{ETC}/alertes.conf"
@@ -661,6 +662,7 @@ def configuration():
         "vpn_appareils": json_outil("ia-vpn", "liste", "--json", timeout=20) or [],
         "deux_facteurs": bool(secret_2fa()),
         "hf_compte": lire_texte(f"{ETAT}/hf-compte"),
+        "webui_admin": lire_conf(F_WEBUI_ADMIN),
         "webhooks": json_outil("ia-webhooks", "liste", "--json", timeout=15) or [],
         "webhooks_evenements": json_outil("ia-webhooks", "evenements", "--json", timeout=15) or [],
         "webhooks_journal": json_outil("ia-webhooks", "journal", "--json", "-n", "20", timeout=15) or [],
@@ -1302,6 +1304,9 @@ class Console(http.server.BaseHTTPRequestHandler):
                 ctx = str(entier(d.get("contexte", 32768), 2048, 1048576, "Contexte"))
                 return self.tache("deux_modeles", f"Deux modèles : {depot.split('/')[-1]} sur la seconde carte",
                                   commande("ia-deux-modeles", "activer", depot, nom, ctx))
+            if url.path == "/api/webui/inscriptions":
+                ecrire_conf(F_STATION, {"IA_WEBUI_INSCRIPTIONS": choix(d.get("inscriptions"), OUI_NON, "Inscriptions")})
+                return self.tache("services", "Réglage d'Open WebUI", commande("ia-services", "webui"))
             if url.path == "/api/config/services":
                 ecrire_conf(F_STATION, {"IA_RAG": choix(d.get("rag"), OUI_NON, "Documents"),
                                         "IA_VOIX": choix(d.get("voix"), OUI_NON, "Voix"),
@@ -1809,6 +1814,14 @@ PAGE = """<!doctype html>
         <dl id="etat-services"></dl>
         <div class="boutons"><button class="principal">Appliquer</button></div>
         <small>Le premier démarrage télécharge les modèles (3 à 6 Go) : quelques minutes.</small>
+      </form>
+      <form id="f-webui" class="carte">
+        <h2>Open WebUI</h2>
+        <p class="discret">L'interface de conversation, prête à l'emploi : le modèle local est choisi d'office. Connectez-vous avec le compte administrateur ci-dessous, puis créez les comptes de vos utilisateurs (Administration, Utilisateurs) et changez ce mot de passe (Réglages, Compte).</p>
+        <dl id="etat-webui"></dl>
+        <label class="case"><input type="checkbox" name="inscriptions"> Laisser les visiteurs créer leur compte
+          <small>Chaque nouveau compte reste en attente jusqu'à ce que l'administrateur le valide (Administration, Utilisateurs). Décoché : seul l'administrateur crée les comptes.</small></label>
+        <div class="boutons"><button class="principal">Appliquer</button></div>
       </form>
     </section>
 
@@ -2505,7 +2518,7 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
-  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c); afficherWebui(c);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
@@ -2949,6 +2962,15 @@ function afficherServices(c) {
   $('#modeles-api').replaceChildren(...modeles.flatMap((m, i) => { const code = document.createElement('code'); code.textContent = m;
     return i ? [document.createTextNode(', '), code] : [code]; }));
 }
+function afficherWebui(c) {
+  const a = c.webui_admin || {}, f = $('#f-webui'), adresse = `http://${location.hostname}:3000`;
+  f.hidden = (c.station.IA_WEBUI || 'oui') !== 'oui';
+  f.inscriptions.checked = c.station.IA_WEBUI_INSCRIPTIONS === 'oui';
+  dl($('#etat-webui'), [['Adresse', adresse],
+    ['Identifiant', a.IDENTIFIANT || 'premier compte créé dans Open WebUI'],
+    ['Mot de passe', a.MOT_DE_PASSE ? a.MOT_DE_PASSE + ' (à changer après la première connexion)' : '—']]);
+}
+formulaire('#f-webui', '/api/webui/inscriptions', f => ({inscriptions: ouiNon(f.inscriptions.checked)}));
 formulaire('#f-services', '/api/config/services', f => ({rag: ouiNon(f.rag.checked), voix: ouiNon(f.voix.checked),
   docling: ouiNon(f.docling.checked), recherche: ouiNon(f.recherche.checked), code: ouiNon(f.code.checked)}));
 

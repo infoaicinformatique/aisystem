@@ -11,6 +11,7 @@
 #
 #   ia-services appliquer        demarre ou arrete selon /etc/ia/station.conf (IA_RAG, IA_VOIX,
 #                                IA_DOCLING, IA_RECHERCHE_WEB, IA_CODE), puis regle Open WebUI
+#   ia-services webui            regle seulement Open WebUI (compte administrateur, inscriptions...)
 #   ia-services pare-feu         regles d'isolement du bac a sable (au demarrage de la machine)
 #   ia-services etat [--json]    etat des services
 #   ia-services maj              met a jour les images, puis appliquer
@@ -28,6 +29,8 @@ IA_DOCLING=${IA_DOCLING:-oui}
 IA_RECHERCHE_WEB=${IA_RECHERCHE_WEB:-oui}
 IA_CODE=${IA_CODE:-oui}
 IA_WEBUI=${IA_WEBUI:-oui}
+IA_WEBUI_INSCRIPTIONS=${IA_WEBUI_INSCRIPTIONS:-non}
+ADMIN_WEBUI=$ETC/webui-admin
 IMAGE_TEI=${IA_IMAGE_TEI:-ghcr.io/huggingface/text-embeddings-inference:cpu-1.9}
 IMAGE_VOIX=${IA_IMAGE_VOIX:-ghcr.io/speaches-ai/speaches:0.8.3-cpu}
 IMAGE_DOCLING=${IA_IMAGE_DOCLING:-ghcr.io/docling-project/docling-serve-cpu:v1.38.2}
@@ -138,18 +141,38 @@ EOF
 
 # Reglages d'Open WebUI ecrits dans sa base (ses variables d'environnement ne comptent qu'au tout
 # premier demarrage), avec son propre code, puis redemarrage pour qu'il les relise.
+# Premier demarrage d'Open WebUI : aucun compte. Le premier inscrit devient administrateur ; on le cree
+# nous-memes (sinon n'importe qui sur le reseau pourrait le devenir) et on garde ses identifiants
+# dans $ADMIN_WEBUI (root seulement), affiches dans la console.
+creer_admin_webui() {
+  curl -sf -m 5 http://127.0.0.1:3000/api/config | jq -e '.onboarding == true' >/dev/null 2>&1 || return 0
+  local courriel="admin@ia-station.local" mdp corps
+  mdp=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)
+  corps=$(jq -nc --arg e "$courriel" --arg m "$mdp" '{name: "Administrateur", email: $e, password: $m}')
+  if curl -sf -m 30 -H 'Content-Type: application/json' -d "$corps" \
+       http://127.0.0.1:3000/api/v1/auths/signup >/dev/null; then
+    (umask 077; printf 'IDENTIFIANT="%s"\nMOT_DE_PASSE="%s"\n' "$courriel" "$mdp" > "$ADMIN_WEBUI")
+    echo "  Open WebUI : compte administrateur cree ($courriel, mot de passe dans $ADMIN_WEBUI et dans la console)."
+  else
+    echo "  Open WebUI : compte administrateur non cree ; le premier qui s'inscrit le deviendra."
+  fi
+}
+
 regler_webui() {
   [ "$IA_WEBUI" = oui ] || return 0
   [ "$(etat_conteneur open-webui)" = running ] || { echo "  Open WebUI n'est pas demarre : reglages appliques a son prochain demarrage (ia-services appliquer)."; return 0; }
   local json memo="$ETAT/webui-services.json"
   # Premier demarrage : Open WebUI cree sa base avant de repondre ; on attend qu'il soit pret
   for _ in $(seq 1 60); do curl -sf -m 3 http://127.0.0.1:3000/health >/dev/null && break; sleep 5; done
+  creer_admin_webui
   local jeton=""; [ -f "$JETON_CODE" ] && jeton=$(cat "$JETON_CODE")
-  json=$(python3 - "$IA_RAG" "$IA_VOIX" "$IA_DOCLING" "$IA_RECHERCHE_WEB" "$IA_CODE" "$jeton" <<EOF
+  json=$(python3 - "$IA_RAG" "$IA_VOIX" "$IA_DOCLING" "$IA_RECHERCHE_WEB" "$IA_CODE" "$jeton" "$IA_WEBUI_INSCRIPTIONS" <<EOF
 import json, sys
 rag, voix, docling, recherche, code = (x == "oui" for x in sys.argv[1:6])
 jeton = sys.argv[6]
-r = {}
+# Pret a l'emploi : modele local choisi d'office ; inscriptions fermees (l'administrateur cree les
+# comptes) sauf si IA_WEBUI_INSCRIPTIONS=oui (nouveaux comptes en attente de validation)
+r = {"ui.default_models": "local", "ui.enable_signup": sys.argv[7] == "oui", "ui.default_user_role": "pending"}
 if docling:
     # Lecture des documents par Docling : tableaux, colonnes, OCR des scans (francais puis anglais)
     r.update({"rag.content_extraction_engine": "docling", "rag.docling_server_url": "http://127.0.0.1:5001",
@@ -230,7 +253,7 @@ EOF
   then
     echo "$json" > "$memo"
     docker restart open-webui >/dev/null
-    echo "  Open WebUI regle (documents : $IA_RAG, lecture Docling : $IA_DOCLING, recherche web : $IA_RECHERCHE_WEB, code : $IA_CODE, voix : $IA_VOIX)."
+    echo "  Open WebUI regle (inscriptions : $IA_WEBUI_INSCRIPTIONS, documents : $IA_RAG, lecture Docling : $IA_DOCLING, recherche web : $IA_RECHERCHE_WEB, code : $IA_CODE, voix : $IA_VOIX)."
   else
     echo "  ATTENTION : Open WebUI n'a pas pu etre regle automatiquement (version differente ?)."
     echo "  A regler a la main dans Open WebUI, Administration :"
@@ -334,6 +357,7 @@ etat() {
 
 case "${1:-}" in
   appliquer) appliquer ;;
+  webui) regler_webui ;;
   etat) etat "${2:-}" ;;
   pare-feu) [ "$IA_CODE" = oui ] && pare_feu_bac || true ;;
   maj)
@@ -341,5 +365,5 @@ case "${1:-}" in
       [ "${i##*:}" = oui ] && { docker pull -q "${i%:*}" >/dev/null || echo "  mise a jour impossible : ${i%:*}"; }
     done
     appliquer ;;
-  *) sed -n '2,22p' "$0"; exit 1 ;;
+  *) sed -n '2,23p' "$0"; exit 1 ;;
 esac

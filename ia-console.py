@@ -2816,7 +2816,7 @@ async function chargerConfig() {
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
-  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
+  afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes, c.sante); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
   afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);

@@ -1423,6 +1423,28 @@ class Console(http.server.BaseHTTPRequestHandler):
             if url.path == "/api/sauvegarde-auto/rapatrier":
                 nom = motif(d.get("nom"), NOM_SAUVEGARDE, "Sauvegarde")
                 return self.tache("rapatrier", "Rapatriement d'une sauvegarde", commande("ia-sauvegarde-auto", "rapatrier", nom))
+            if url.path == "/api/mot-de-passe":
+                if connexion_bloquee(ip):
+                    return self.json({"erreur": "Trop d'essais. Patientez une minute."}, 429)
+                if not mdp_valide(str(d.get("actuel", ""))):
+                    noter_echec(ip)
+                    time.sleep(1)
+                    return self.json({"erreur": "Mot de passe actuel incorrect."}, 400)
+                nouveau = str(d.get("nouveau", ""))
+                if len(nouveau) < 8 or len(nouveau) > 200 or "\n" in nouveau:
+                    raise Invalide("Nouveau mot de passe : 8 caractères au moins.")
+                if nouveau != str(d.get("confirmation", "")):
+                    raise Invalide("Les deux saisies du nouveau mot de passe sont différentes.")
+                if mdp_valide(nouveau):
+                    raise Invalide("Le nouveau mot de passe est identique à l'actuel.")
+                ecrire_conf(F_CONSOLE, {"IA_CONSOLE_HASH": hacher(nouveau)}, mode=0o600)
+                oublier_mot_de_passe_initial()
+                # Les autres sessions (autres navigateurs, ancien mot de passe) sont fermees ; celle-ci reste
+                with VERROU_AUTH:
+                    for j in [j for j in SESSIONS if j != self.jeton()]:
+                        SESSIONS.pop(j, None)
+                webhook("securite.connexion", "Mot de passe de la console changé", f"Depuis {ip}.", "info", {"ip": ip})
+                return self.json({"message": "Mot de passe changé. Les autres sessions ouvertes sont fermées."})
             if url.path == "/api/2fa/preparer":
                 secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
                 EN_ATTENTE_2FA[self.jeton()] = secret
@@ -2177,6 +2199,16 @@ PAGE = """<!doctype html>
           <button class="principal">Appliquer</button>
         </form>
       </div>
+      <form class="carte" id="f-mdp">
+        <h2>Mot de passe de la console</h2>
+        <p class="discret">8 caractères au moins ; une phrase de quelques mots est à la fois sûre et facile à retenir. Les autres sessions ouvertes sont fermées.</p>
+        <div class="grille">
+          <label>Mot de passe actuel<input type="password" name="actuel" autocomplete="current-password" required></label>
+          <label>Nouveau mot de passe<input type="password" name="nouveau" autocomplete="new-password" minlength="8" required></label>
+          <label>Confirmation<input type="password" name="confirmation" autocomplete="new-password" minlength="8" required></label>
+        </div>
+        <div class="boutons"><button class="principal">Changer le mot de passe</button></div>
+      </form>
       <div class="carte" id="carte-2fa">
         <h2>Double authentification de la console</h2>
         <p class="discret">En plus du mot de passe, un code à 6 chiffres donné par une application sur votre téléphone (Google Authenticator, Microsoft Authenticator, Aegis, 2FAS, Bitwarden…). Un mot de passe volé ne suffit plus. En cas de perte du téléphone : « sudo ia-console --desactiver-2fa » sur la machine.</p>
@@ -3110,6 +3142,13 @@ function afficherServices(c) {
   $('#modeles-api').replaceChildren(...modeles.flatMap((m, i) => { const code = document.createElement('code'); code.textContent = m;
     return i ? [document.createTextNode(', '), code] : [code]; }));
 }
+$('#f-mdp').addEventListener('submit', async e => { e.preventDefault(); const f = e.target;
+  if (f.nouveau.value !== f.confirmation.value) { message('Les deux saisies du nouveau mot de passe sont différentes.', true); return; }
+  try { const d = await api('/api/mot-de-passe', {actuel: f.actuel.value, nouveau: f.nouveau.value, confirmation: f.confirmation.value});
+    f.reset(); message(d.message); }
+  catch (x) { message(x.message, true); }
+});
+
 function afficherReseau(r) {
   const f = $('#f-reseau'); if (!r) { f.hidden = true; return; }
   $('#nom-local').textContent = r.nom_local;
@@ -3553,17 +3592,27 @@ def demander_mot_de_passe():
     return hacher(mdp)
 
 
+def oublier_mot_de_passe_initial():
+    """Le mot de passe initial genere a l'installation n'est plus valable : fichier et ecran de connexion."""
+    try:
+        os.remove("/root/ia-console-mot-de-passe.txt")
+    except OSError:
+        pass
+    banniere = "/etc/issue.d/ia-station.issue"
+    try:
+        with open(banniere, encoding="utf-8") as f:
+            ancien = f.read()
+        if "mot de passe" in ancien.lower():
+            with open(banniere, "w", encoding="utf-8") as f:
+                f.write("IA-Station : prete.\nConsole d'administration : https://\\4:8443\n\n")
+    except OSError:
+        pass
+
+
 def main():
     if "--definir-mot-de-passe" in sys.argv:
         ecrire_conf(F_CONSOLE, {"IA_CONSOLE_HASH": demander_mot_de_passe()}, mode=0o600)
-        # Le mot de passe initial genere a l'installation n'est plus valable
-        for f in ("/root/ia-console-mot-de-passe.txt",):
-            if os.path.exists(f):
-                os.remove(f)
-        banniere = "/etc/issue.d/ia-station.issue"
-        if os.path.exists(banniere):
-            with open(banniere, "w") as f:
-                f.write("IA-Station : prete.\nConsole d'administration : https://\\4:8443\n\n")
+        oublier_mot_de_passe_initial()
         return print("Mot de passe enregistre (sudo systemctl restart ia-console pour fermer les sessions ouvertes).")
     if "--desactiver-2fa" in sys.argv:   # telephone perdu : depuis la machine (root)
         ecrire_conf(F_CONSOLE, {"IA_CONSOLE_TOTP": ""}, mode=0o600)

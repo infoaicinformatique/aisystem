@@ -142,10 +142,26 @@ maj_sglang() {
   fi
   fixer SGLANG_IMAGE_PRECEDENTE "$actuelle"; fixer SGLANG_IMAGE "$image"
   if [ "${VLLM_MOTEUR:-vllm}" = sglang ] && gpu_utilisable; then
-    if redemarrer_et_verifier; then echo "SGLang $version en service."
+    local avant="" apres="" raison=""
+    if [ "${VLLM_MAJ_CONTROLE:-oui}" = oui ] && curl -sf -m 5 "$VLLM_URL/health" >/dev/null; then
+      echo "Mesure de la version actuelle (débit et justesse des réponses)..."
+      avant=$(controle_moteur || true); echo "  avant : $(resume_controle "$avant")"
+    fi
+    if redemarrer_et_verifier; then
+      if [ -n "$avant" ]; then
+        apres=$(controle_moteur || true); echo "  après : $(resume_controle "$apres")"
+        raison=$(comparer_controles "$avant" "$apres" "${VLLM_MAJ_TOLERANCE:-10}") || true
+      fi
+    else
+      raison="modèle non chargé ou test raté"
+    fi
+    if [ -z "$raison" ]; then echo "SGLang $version en service."
     else
       fixer SGLANG_IMAGE "$actuelle"; redemarrer_et_verifier || true
-      echo "SGLang $version ne fonctionne pas avec ce modele : retour a ${actuelle##*:}."; return 1
+      echo "SGLang $version refusé ($raison) : retour a ${actuelle##*:}."
+      webhook maj.echec "Mise à jour de SGLang refusée" "SGLang $version refusé ($raison) : retour à ${actuelle##*:}." alerte
+      docker rmi "$image" >/dev/null 2>&1 || true
+      return 1
     fi
   else
     echo "SGLang $version pret (sera utilise des que vous choisirez ce moteur)."

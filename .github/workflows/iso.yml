@@ -48,7 +48,9 @@ jobs:
           curl -fsSL "$UBUNTU_URL/SHA256SUMS" | grep " \*$UBUNTU_ISO\$" | sed 's/ \*/  /' | sha256sum -c -
 
       - name: ISO d'IA-Station
-        run: ./fabriquer-iso.sh "/mnt/$UBUNTU_ISO" /mnt/ia-station.iso
+        run: |
+          echo "${{ steps.version.outputs.version }}" > VERSION
+          ./fabriquer-iso.sh "/mnt/$UBUNTU_ISO" /mnt/ia-station.iso
 
       - name: Morceaux de moins de 2 Go et empreinte
         working-directory: /mnt

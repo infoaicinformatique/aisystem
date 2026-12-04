@@ -184,6 +184,14 @@ installer_outils() {
   [ "$avant" = "$apres" ] || relancer_console_plus_tard
 }
 
+# Etat affiche par la console, sans attendre la prochaine recherche des mises a jour
+noter_outils() {
+  local f="$DOSSIER/maj-disponibles.json"
+  [ -f "$f" ] || return 0
+  jq --arg v "$1" --argjson p "$2" '.outils = ((.outils // {}) + {installe: $v, precedent: $p})' "$f" > "$f.tmp" \
+    && mv "$f.tmp" "$f" || rm -f "$f.tmp"
+}
+
 maj_outils() {
   etape "Outils d'IA-Station"
   local version=${1:-} actuelle tmp src f
@@ -211,6 +219,7 @@ maj_outils() {
   rm -rf "$PRECEDENT"; cp -a "$OUTILS" "$PRECEDENT"
   if installer_outils "$src"; then
     echo "Outils d'IA-Station : $actuelle -> $version (retour possible : ia-maj-systeme --outils-retour)."
+    noter_outils "$version" true
   else
     echo "Echec de la mise a jour des outils : retour a la version $actuelle." >&2
     retour_outils >/dev/null 2>&1 || true
@@ -232,6 +241,7 @@ retour_outils() {
     echo "Fichiers remis dans $OUTILS ; pour les reinstaller : sudo $OUTILS/install.sh"
   fi
   rm -rf "$tmp"
+  noter_outils "$version" false
   echo "Outils revenus a la version $version."
 }
 

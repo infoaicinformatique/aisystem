@@ -35,6 +35,8 @@ grep -q "casper/vmlinuz" "$TRAVAIL/grub.cfg" || { echo "Ce n'est pas une ISO Ubu
 echo "== Fichiers d'IA-Station"
 mkdir -p "$TRAVAIL/ia-station"
 for f in "${FICHIERS[@]}"; do install -m 755 "$ICI/$f" "$TRAVAIL/ia-station/$f"; done
+# Numero de version (ecrit par le workflow de publication) : affiche dans la console, sert aux mises a jour
+[ -f "$ICI/VERSION" ] && install -m 644 "$ICI/VERSION" "$TRAVAIL/ia-station/VERSION"
 chmod 644 "$TRAVAIL/ia-station/README.md"
 cat > "$TRAVAIL/ia-station/ia-station-premier-demarrage.service" <<'EOF'
 [Unit]

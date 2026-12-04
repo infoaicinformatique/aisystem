@@ -819,6 +819,22 @@ Résultat mesuré sur une installation réelle de l'ISO, avec optimisations, pui
 ### Diagnostic
 Le tableau de bord affiche la **liaison PCIe** de chaque carte. Une carte branchée en x4 ou moins est signalée en rouge, car elle ralentit nettement le partage du modèle entre les deux cartes. Sur la plupart des cartes mères grand public, deux cartes fonctionnent en x8/x8, ce qui est normal.
 
+## Mettre à jour les outils d'IA-Station
+
+Les nouvelles versions d'IA-Station (console, alertes, webhooks, réglages...) s'installent sans réinstaller la machine : console, onglet « Mises à jour », carte « Outils d'IA-Station », bouton « Mettre à jour ». La dernière version publiée est téléchargée, chaque fichier est vérifié avant d'installer quoi que ce soit, et les outils actuels sont gardés de côté. Le modèle, vLLM, le pilote, Docker et les réglages ne sont pas touchés ; seuls le routeur local et la console redémarrent (quelques secondes, il faut se reconnecter). Le bouton « Revenir à la version précédente » annule la dernière mise à jour.
+
+```bash
+sudo ia-maj-systeme --outils
+```
+```bash
+sudo ia-maj-systeme --outils-retour
+```
+
+Une machine installée avant cette fonction se met à niveau une fois à la main (remplacez `vAAAA.MM.JJ` par la dernière version publiée) :
+```bash
+curl -sL https://codeload.github.com/infoaicinformatique/aisystem/tar.gz/vAAAA.MM.JJ | tar xz -C /tmp && sudo bash /tmp/aisystem-*/install.sh --outils
+```
+
 ## Mise à jour automatique de vLLM
 
 Chaque nuit vers 4 h, la machine consulte la dernière version **stable** publiée sur GitHub. Elle ne l'installe que si :

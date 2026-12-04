@@ -306,6 +306,8 @@ ACTIONS = {
     "alertes_tester": ("Envoi d'une alerte d'essai", commande("ia-alertes", "tester")),
     "maj_stats": ("Mise à jour des statistiques (Grafana)", commande("ia-maj-systeme", "--stats")),
     "maj_sglang": ("Mise à jour de SGLang", commande("ia-maj-systeme", "--sglang")),
+    "maj_outils": ("Mise à jour des outils d'IA-Station", commande("ia-maj-systeme", "--outils")),
+    "outils_retour": ("Retour à la version précédente des outils d'IA-Station", commande("ia-maj-systeme", "--outils-retour")),
     "materiel_verifier": ("Recherche des mises à jour du matériel", commande("ia-materiel", "verifier")),
     "materiel_maj": ("Mise à jour de tout le matériel", commande("ia-materiel", "maj", "tout")),
     "materiel_installer": ("Installation des pilotes du matériel", commande("ia-materiel", "installer")),
@@ -2029,6 +2031,10 @@ PAGE = """<!doctype html>
         <div class="carte"><h3>vLLM</h3><p class="discret">Dernière version stable, testée avec votre modèle, retour arrière automatique en cas d'échec.</p>
           <button data-action="maj_vllm">Mettre à jour</button>
           <button data-action="vllm_retour" data-confirmer="Revenir à la version précédente de vLLM ?">Version précédente</button></div>
+        <div class="carte"><h3>Outils d'IA-Station</h3><p class="discret">Console, alertes, webhooks, réglages : dernière version publiée, sans réinstaller. Le modèle, vLLM et le pilote ne sont pas touchés ; la console redémarre (reconnectez-vous).</p>
+          <dl id="etat-outils"></dl>
+          <div class="boutons"><button data-action="maj_outils">Mettre à jour</button>
+            <button data-action="outils_retour" id="btn-outils-retour" hidden data-confirmer="Revenir à la version précédente des outils d'IA-Station ?">Revenir à la version précédente</button></div></div>
         <div class="carte"><h3>Open WebUI</h3><p class="discret">Interface de discussion. Les conversations sont conservées.</p>
           <button data-action="maj_webui">Mettre à jour</button></div>
         <div class="carte"><h3>SGLang</h3><p class="discret">Second moteur d'inférence (version stable pour les RTX 50xx). Testé avant d'être gardé s'il est en service.</p>
@@ -2532,6 +2538,11 @@ async function rafraichir() {
     ['Pilote NVIDIA', dispo ? dispo.pilote.installe + (dispo.pilote.nouvelle_branche ? ' -> ' + dispo.pilote.disponible + ' disponible' : ' (à jour)') : null],
     ['Dernière recherche', dispo ? dispo.date : 'jamais']];
   dl($('#resume-maj'), lignesMaj);
+  const o = dispo && dispo.outils;
+  dl($('#etat-outils'), [['Installée', o ? o.installe : '?'],
+    ['Publiée', o ? o.disponible + (o.disponible !== 'inconnue' && o.disponible !== o.installe ? ' (nouvelle)' : '') : 'non vérifié',
+      o && o.disponible !== 'inconnue' && o.disponible !== o.installe ? 'etat-att' : '']]);
+  $('#btn-outils-retour').hidden = !(o && o.precedent);
   dl($('#detail-maj'), [...lignesMaj, ['vLLM (nouvelle version)', dispo ? dispo.vllm : null]]);
   afficherRecette(e.recette); afficherInstantane(e.instantane); afficherAlertes(e.alertes);
   afficherTelechargements(e.telechargements); afficherOnduleur(e.onduleur);

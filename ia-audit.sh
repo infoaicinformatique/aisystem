@@ -12,7 +12,7 @@ set -uo pipefail
 
 # Motifs (syntaxe des « case » du shell)
 SOCLE='cron.service|dbus.service|getty@*|serial-getty@*|ssh.service|ssh.socket|systemd-*|polkit.service|user@*|irqbalance.service|unattended-upgrades.service|dm-event.socket|dm-event.service|lvm2-*|uuidd.socket|dbus.socket|apt-daily.timer|apt-daily-upgrade.timer|dpkg-db-backup.timer|logrotate.timer|fstrim.timer|bolt.service'   # bolt : ports USB4/Thunderbolt des cartes meres recentes
-IA='docker.service|docker.socket|containerd.service|vllm.service|vllm2.service|wg-quick@wg-ia.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target|avahi-daemon.service|avahi-daemon.socket|tailscaled.service|certbot.timer'   # avahi : nom <machine>.local ; tailscale, certbot : certificat reconnu
+IA='docker.service|docker.socket|containerd.service|vllm.service|vllm2.service|wg-quick@wg-ia.service|nginx.service|ia-*|tuned.service|nvidia-persistenced.service|nut-*|nut.target|avahi-daemon.service|avahi-daemon.socket|tailscaled.service|certbot.timer|smartmontools.service|smartd.service'   # avahi : nom <machine>.local ; tailscale, certbot : certificat reconnu ; smartd : sante des disques
 
 conforme() { # conforme <unite> -> "socle", "ia" ou "" (a verifier)
   local u=$1

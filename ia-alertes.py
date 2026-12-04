@@ -7,7 +7,8 @@
   ia-alertes telegram-chat         affiche l'identifiant des conversations recentes du robot Telegram
   ia-alertes etat                  problemes en cours et dernieres alertes (JSON)
 
-Surveille : vLLM qui ne repond plus, carte graphique absente ou trop chaude, disque presque plein,
+Surveille : vLLM qui ne repond plus, carte graphique absente ou trop chaude, disque presque plein ou
+en mauvaise sante (SMART : usure, reserve, erreurs, temperature),
 service d'IA-Station en echec, mise a jour de vLLM ratee, recette en echec, mises a jour du noyau
 et du pilote en attente, redemarrage necessaire depuis longtemps.
 Un probleme est signale quand il apparait (apres un delai de confirmation pour certains), rappele
@@ -31,6 +32,7 @@ ETC = os.environ.get("IA_ETC", "/etc/ia")
 ETAT_DIR = os.environ.get("IA_ETAT_DIR", "/var/lib/ia")
 VLLM = os.environ.get("IA_VLLM", "http://127.0.0.1:8000")
 ROUTEUR = os.environ.get("IA_ROUTEUR", "http://127.0.0.1:8100")
+BIN = os.environ.get("IA_BIN", "/usr/local/bin")
 TELEGRAM = os.environ.get("IA_TELEGRAM_API", "https://api.telegram.org")
 FLAG_REDEMARRAGE = os.environ.get("IA_REBOOT_FLAG", "/var/run/reboot-required")
 NUT = os.environ.get("NUT_CONFPATH", "/etc/nut")
@@ -53,9 +55,12 @@ REGLES = {
     "routeur": (5 * 60, 6 * HEURE),
     "service": (10 * 60, 12 * HEURE),    # second modele, documents, voix
     "sauvegarde": (0, 24 * HEURE),
+    "smart": (0, 24 * HEURE),            # sante des disques (SMART), relue toutes les 30 minutes
+    "smart_hausse": (0, 24 * HEURE),
+    "smart_info": (0, 30 * 24 * HEURE),  # usure a 80 %, anciennes erreurs stables : rappel mensuel
     "certificat": (0, 24 * HEURE),       # certificat HTTPS reconnu bientot expire (renouvellement rate)
 }
-SANS_RETOUR = {"noyau", "redemarrage", "onduleur_batterie"}   # leur disparition n'est pas annoncee
+SANS_RETOUR = {"noyau", "redemarrage", "onduleur_batterie", "smart_hausse"}   # leur disparition n'est pas annoncee
 UNITES = re.compile(r"^(vllm|nginx|docker|containerd|ia-[\w@.-]+)\.(service|timer|socket)$")
 UNITES_IGNOREES = {"ia-maj-vllm.service"}   # signalee par son propre etat, plus parlant
 
@@ -343,6 +348,21 @@ def constats(conf, etat):
                         f"Il reste {libre / 1e9:.0f} Go ({pct:.0f} %). Supprimez des modèles inutilisés "
                         "(/opt/ia/huggingface) ou d'anciennes images Docker (docker image prune)."))
 
+    # Sante des disques (SMART) : usure, reserve, erreurs, temperature (relue toutes les 30 minutes)
+    _, sortie = executer([f"{BIN}/ia-disques", "etat", "--json", "--cache", "1800"], 120)
+    try:
+        smart = json.loads(sortie or "{}")
+    except ValueError:
+        smart = {}
+    for d in smart.get("disques") or []:
+        for p in d.get("problemes") or []:
+            hausse = p.get("code", "").startswith("hausse_")
+            trouves.append((f"smart:{d.get('serie') or d.get('disque')}:{p.get('code')}", "smart_hausse" if hausse else ("smart_info" if p.get("gravite") == "info" else "smart"),
+                            p.get("gravite", "alerte"), f"Disque {d.get('disque')} : {p.get('texte')}",
+                            f"{d.get('modele')} ({d.get('capacite_go')} Go, {d.get('disque')}) : {p.get('texte')}. "
+                            + ("Sauvegardez dès maintenant (console, onglet Mises à jour) et prévoyez de remplacer le disque. "
+                               if p.get("gravite") == "critique" else "")
+                            + "Détail : « sudo ia-disques etat » ou console, onglet Tableau de bord."))
     # Certificat HTTPS reconnu (ia-certificat) : normalement renouvele 30 jours avant ; sous 10 jours, il a rate
     domaine = lire_conf(f"{ETC}/certificat.conf").get("IA_CERT_DOMAINE")
     if domaine and os.path.exists(f"{ETC}/public.crt"):

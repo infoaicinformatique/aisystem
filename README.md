@@ -33,6 +33,7 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Sécurité de la console | Double authentification (code à 6 chiffres) et journal des actions d'administration. |
 | Qualité et consommation | Évaluation automatique des réponses en français ; réglage de la limite de puissance des cartes. |
 | Deux modèles (option) | Un modèle par carte, par exemple discussion et code, servis en même temps. |
+| Santé des disques | Lecture SMART toutes les 30 minutes : usure des SSD, réserve, erreurs, température ; alerte dès qu'un disque se dégrade. |
 | Diagnostic et réglage automatique | Un rapport complet à envoyer en cas de problème ; un réglage qui essaie les options et garde la plus rapide. |
 
 ## Installation
@@ -222,6 +223,25 @@ sudo ia-materiel maj tout
 sudo ia-materiel maj nvidia firmwares
 ```
 
+### Santé des disques
+
+Les alertes lisent l'état SMART de chaque disque toutes les 30 minutes. La console l'affiche dans l'onglet « Tableau de bord », carte « Disques ».
+
+| Gravité | Cas |
+|---|---|
+| Critique | SMART en échec, avertissement critique du SSD, réserve de cellules épuisée, erreurs de lecture ou secteurs réalloués **en hausse** |
+| Alerte | Usure du SSD à 90 % ou plus, température au-dessus du seuil |
+| Info | Usure à 80 % ou plus, anciennes erreurs stables (une hausse sera signalée) |
+
+Une hausse d'erreurs annonce souvent une panne proche : sauvegardez sans attendre et prévoyez le remplacement du disque.
+
+```bash
+sudo ia-disques etat
+```
+```bash
+sudo ia-disques test court
+```
+
 ## Console web d'administration
 
 Ouvrez `https://<adresse de la machine>:8443`.
@@ -233,7 +253,7 @@ sudo ia-console --definir-mot-de-passe
 
 | Onglet | Contenu |
 |---|---|
-| Tableau de bord | Les 2 cartes (mémoire, utilisation, température, consommation), état de vLLM (version, modèle, requêtes, cache KV), système, mises à jour. |
+| Tableau de bord | Les 2 cartes (mémoire, utilisation, température, consommation), état de vLLM (version, modèle, requêtes, cache KV), système, mises à jour, santé des disques. |
 | Modèle & inférence | Profils prêts à l'emploi ou n'importe quel modèle Hugging Face, contexte, cache KV FP8, mémoire réservée, requêtes simultanées, taille des lots, décodage spéculatif. |
 | Optimisation | Limite de consommation des cartes, options du noyau, swap, arrêt des services inutiles. |
 | Mises à jour | Système Ubuntu, pilote NVIDIA, vLLM, Open WebUI, SDK : une par une ou toutes d'un coup. Réglage de la mise à jour automatique de vLLM. |
@@ -705,12 +725,30 @@ sudo ia-comparer --critere paralleles
 
 Les réglages communs (contexte, mémoire, cache KV, répartition, décodage spéculatif, cache en mémoire vive) sont traduits pour chaque moteur. Les options avancées propres à chacun : `VLLM_ARGS_SUP` et `SGLANG_ARGS_SUP` dans `/etc/ia/vllm.conf`.
 
-## Deux modèles en même temps
+## Deux modèles
 
-Option désactivée par défaut. Elle place un modèle par carte : par exemple le modèle de discussion (`local`) sur la carte 1, et Qwen3 Coder ou Gemma 4 sur la carte 2. Open WebUI propose les deux modèles, et l'API les accepte par leur nom.
+Option désactivée par défaut. Elle ajoute un second modèle à côté du principal (`local`), par exemple Qwen3 Coder pour le code. Open WebUI propose les deux modèles, et l'API les accepte par leur nom. Réglage : console, onglet « Modèle & inférence », carte « Deux modèles ». Si l'un des deux ne démarre pas, la configuration à un seul modèle revient toute seule.
 
-Chaque modèle doit tenir dans 32 Go : versions 4 bits (NVFP4) ou MoE, par exemple les profils `rapide` et `equilibre-4bits`, Gemma 4 26B-A4B, gpt-oss-20b. Console, onglet « Modèle & inférence », carte « Deux modèles en même temps » : choisissez le second modèle parmi ceux installés et son nom. Si l'un des deux ne démarre pas, la configuration à un seul modèle revient toute seule.
+Deux façons de faire :
 
+| | Bascule rapide | Une carte chacun |
+|---|---|---|
+| Cartes | Chaque modèle utilise toutes les cartes | Une carte par modèle |
+| Modèles | N'importe lesquels (même 2 × 60 Go) | Chacun doit tenir dans 32 Go (4 bits, MoE) |
+| En même temps | Non : un seul est éveillé | Oui |
+| Changement | Automatique, en quelques secondes | Aucun |
+
+**Bascule rapide.** Elle repose sur le mode veille de vLLM. Le modèle qui n'est pas demandé garde ses poids en mémoire vive et libère les cartes. Quand une requête demande l'autre modèle, le routeur :
+
+1. attend la fin des réponses en cours ;
+2. endort le modèle actif ;
+3. réveille l'autre, ce qui prend quelques secondes : les poids repassent de la mémoire vive aux cartes.
+
+Les requêtes arrivées pendant ce temps attendent leur tour, sans erreur. Il faut assez de mémoire vive pour le plus gros des deux modèles, plus 16 Go. Le cache des conversations (préfixes) repart de zéro à chaque bascule. La console affiche le modèle éveillé et la durée de la dernière bascule.
+
+```bash
+sudo ia-deux-modeles activer Qwen/Qwen3-Coder-Next-FP8 code 65536 --veille
+```
 ```bash
 sudo ia-deux-modeles activer Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8 code
 ```

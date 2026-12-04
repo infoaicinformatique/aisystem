@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py comfyui.Dockerfile ia-certificat.sh)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py comfyui.Dockerfile ia-disques.py ia-certificat.sh)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -230,6 +230,7 @@ run install -m 755 /opt/ia-station/ia-reseau.py /usr/local/bin/ia-reseau
 run install -m 755 /opt/ia-station/ia-rapport.py /usr/local/bin/ia-rapport
 run install -m 755 /opt/ia-station/ia-images.py /usr/local/bin/ia-images
 run install -D -m 644 /opt/ia-station/comfyui.Dockerfile /usr/local/lib/ia/comfyui.Dockerfile
+run install -m 755 /opt/ia-station/ia-disques.py /usr/local/bin/ia-disques
 if [ ! -f /etc/ia/console.crt ]; then
   # Certificat auto-signe (nom et adresses IP de la machine), partage par la console et l'API
   run /usr/local/bin/ia-api certificat
@@ -333,6 +334,9 @@ if [ "$OUTILS" = 1 ]; then
   # shellcheck disable=SC2086
   run apt-get install -y -q --no-upgrade $PAQUETS_BASE >/dev/null 2>&1 \
     || note "Certains paquets n'ont pas pu etre installes (sudo apt-get update, puis nouvel essai)"
+  # smartmontools : sante des disques (ia-disques, alertes) ; sans les paquets recommandes (serveur de courrier)
+  run apt-get install -y -q --no-upgrade --no-install-recommends smartmontools >/dev/null 2>&1 \
+    || note "smartmontools indisponible : pas d'alerte sur la sante des disques"
   systemctl is-enabled -q avahi-daemon 2>/dev/null || run systemctl enable --now avahi-daemon 2>/dev/null || true
   if [ -d /opt/ia/venv ]; then run install -m 755 /opt/ia-station/ia.py /opt/ia/ia.py; fi
   run systemctl daemon-reload
@@ -387,6 +391,8 @@ run apt-get install -y -q $PAQUETS_BASE
 run systemctl enable --now avahi-daemon || note "avahi-daemon : nom .local indisponible"
 # tuned : profils d'optimisation systeme maintenus (accelerator-performance pour les GPU)
 run apt-get install -y -q tuned || note "tuned indisponible : optimisations manuelles seulement"
+# smartmontools : sante des disques (ia-disques, alertes) ; sans les paquets recommandes (serveur de courrier)
+run apt-get install -y -q --no-install-recommends smartmontools || note "smartmontools indisponible : pas d'alerte sur la sante des disques"
 
 # ------------------------------------------------------------------ materiel
 etape "Detection des cartes graphiques"

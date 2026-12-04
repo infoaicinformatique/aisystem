@@ -842,9 +842,15 @@ Chaque nuit vers 4 h, la machine consulte la dernière version **stable** publi�
 - aucune requête n'est en cours ;
 - l'image Docker correspondante est publiée.
 
-Elle redémarre alors vLLM sur la nouvelle version et pose une question test. En cas d'échec, elle revient à l'ancienne version et ne retentera plus celle-ci. Pendant la bascule, de quelques minutes, `ia` passe par le cloud. Quand SGLang est le moteur en service, cette mise à jour attend qu'on revienne à vLLM.
+Elle redémarre alors vLLM sur la nouvelle version et pose une question test. Puis elle **contrôle** la nouvelle version : débit avec 1 flux et avec 8 en parallèle, et trois questions à réponse connue (calcul, connaissance, JSON). Les mêmes mesures sont prises sur l'ancienne version juste avant la bascule. La nouvelle version est refusée dans trois cas :
 
-SGLang se met à jour avec les autres composants (console, onglet « Mises à jour », ou `sudo ia-maj-systeme --sglang`) : dernière version stable, image CUDA 13, test et retour arrière s'il est en service.
+- elle ne charge pas le modèle ou rate la question test ;
+- elle est plus lente de plus de 10 % (réglable) ;
+- elle répond juste à moins de questions.
+
+Elle revient alors à l'ancienne version, ne retentera plus celle-ci et envoie une alerte avec la raison (par exemple « 1 flux : 247 tokens/s contre 490 (-49 %) »). Pendant la bascule, de quelques minutes, `ia` passe par le cloud. Quand SGLang est le moteur en service, cette mise à jour attend qu'on revienne à vLLM.
+
+SGLang se met à jour avec les autres composants (console, onglet « Mises à jour », ou `sudo ia-maj-systeme --sglang`) : dernière version stable, image CUDA 13, mêmes contrôles et retour arrière s'il est en service.
 
 À la main :
 ```bash

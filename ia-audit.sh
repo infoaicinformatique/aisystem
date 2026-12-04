@@ -64,6 +64,7 @@ if command -v docker >/dev/null; then
       ia-docling) printf '   %-45s lecture des documents (Docling)\n' "$nom" ;;
       ia-recherche) printf '   %-45s recherche web (SearXNG)\n' "$nom" ;;
       ia-code) printf '   %-45s bac a sable du code (isole du reseau)\n' "$nom" ;;
+      ia-mcp) printf '   %-45s outils MCP (fichiers, agendas, bases)\n' "$nom" ;;
       open-webui) printf '   %-45s interface de discussion (optionnelle)\n' "$nom" ;;
       ia-grafana|ia-prometheus|ia-noeud) printf '   %-45s statistiques (optionnelles)\n' "$nom" ;;
       *) printf '   %-45s A VERIFIER\n' "$nom"; A_VERIFIER+=("conteneur $nom") ;;

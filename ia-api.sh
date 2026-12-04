@@ -87,6 +87,30 @@ limites_nginx() { # une table et une zone de limitation par niveau ; une variabl
   done
 }
 
+# Outils MCP (ia-mcp) ouverts a distance : https://<machine>/mcp avec une cle d'API ; nginx presente au
+# service local son propre jeton (le fichier de configuration est alors lisible par root seulement)
+location_mcp() {
+  local jeton
+  [ -s "$ETC/mcp.jeton" ] || return 0
+  python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get("actif", True) and c.get("distant") else 1)' \
+    "$ETC/mcp.json" 2>/dev/null || return 0
+  jeton=$(tr -dc 'A-Za-z0-9_-' < "$ETC/mcp.jeton")
+  cat <<FIN
+    location = /mcp {
+        if (\$ia_cle_nom = "") {
+            return 401 '{"error":{"message":"Cle API absente ou invalide (en-tete Authorization: Bearer <cle>)","type":"invalid_request_error","code":"invalid_api_key"}}';
+        }
+        proxy_pass http://127.0.0.1:8300/mcp;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Authorization "Bearer $jeton";
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+    }
+FIN
+}
+
 appliquer() {
   ecrire_carte
   if [ "$IA_API" != oui ]; then
@@ -144,9 +168,11 @@ $(for n in $NIVEAUX; do printf '        limit_req zone=ia_%s burst=%s nodelay;\n
         proxy_send_timeout 3600s;
     }
 
+$(location_mcp)
     location / { return 404 '{"error":{"message":"Seules les routes /v1/ sont disponibles"}}'; }
 }
 EOF
+  if grep -q 'location = /mcp' "$SITE"; then chmod 600 "$SITE"; else chmod 644 "$SITE"; fi
   recharger_nginx
   parefeu
   echo "API distante active : https://<adresse>:$IA_API_PORT/v1$( [ "$IA_API_HTTP" = oui ] && echo " (et http://<adresse>:8080/v1)")"

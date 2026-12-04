@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-rapport.py)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-mcp.py ia-mcp-serveur.py)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -218,6 +218,8 @@ run install -m 755 /opt/ia-station/ia-evaluer.py /usr/local/bin/ia-evaluer
 run install -m 755 /opt/ia-station/ia-webhooks.py /usr/local/bin/ia-webhooks
 run install -m 755 /opt/ia-station/ia-reseau.py /usr/local/bin/ia-reseau
 run install -m 755 /opt/ia-station/ia-rapport.py /usr/local/bin/ia-rapport
+run install -m 755 /opt/ia-station/ia-mcp.py /usr/local/bin/ia-mcp
+run install -D -m 644 /opt/ia-station/ia-mcp-serveur.py /usr/local/lib/ia/ia-mcp-serveur.py
 if [ ! -f /etc/ia/console.crt ]; then
   # Certificat auto-signe (nom et adresses IP de la machine), partage par la console et l'API
   run /usr/local/bin/ia-api certificat
@@ -304,6 +306,9 @@ if [ "$OUTILS" = 1 ]; then
   for s in ia-routeur ia-metriques; do
     if systemctl is-active -q "$s"; then run systemctl restart "$s"; fi
   done
+  if [ -f /etc/ia/mcp.json ] && command -v docker >/dev/null; then
+    run /usr/local/bin/ia-mcp appliquer >/dev/null || note "Outils MCP : a verifier (sudo ia-mcp appliquer)"
+  fi
   if systemctl is-enabled -q ia-parefeu 2>/dev/null; then
     run /usr/local/bin/ia-parefeu appliquer --force >/dev/null || note "Pare-feu : regles non rechargees"
   fi
@@ -816,6 +821,13 @@ if [ "$DRY" = 1 ]; then
 else
   # Un echec (reseau, Hugging Face) ne bloque pas l'installation : la console permet de reessayer
   /usr/local/bin/ia-services appliquer || note "Services annexes incomplets : console, onglet Optimisation, ou sudo ia-services appliquer"
+fi
+
+etape "Outils MCP pour les modeles : dossier partage /srv/ia/documents (lecture seule), branche sur Open WebUI"
+if [ "$DRY" = 1 ]; then
+  note "[simulation] ia-mcp appliquer"
+else
+  /usr/local/bin/ia-mcp appliquer || note "Outils MCP incomplets : console, onglet Modele, ou sudo ia-mcp appliquer"
 fi
 
 # ------------------------------------------------------------------ materiel

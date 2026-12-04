@@ -238,6 +238,18 @@ class Taches:
         journal.close()
         with self.verrou:
             self.courante.update(code=code, fin=time.time())
+            nom = self.courante["nom"]
+        # Mises a jour lancees depuis la console : resultat annonce aux webhooks
+        if nom.startswith(("Mise à jour", "Retour à la version")):
+            try:
+                with open(self.fichier, encoding="utf-8", errors="replace") as f:
+                    fin = f.read()[-600:].strip()
+            except OSError:
+                fin = ""
+            if code == 0:
+                webhook("maj.terminee", f"{nom} : terminée", fin[-300:], "retour")
+            else:
+                webhook("maj.echec", f"{nom} : échec (code {code})", fin, "alerte")
 
     def etat(self, depuis=0):
         with self.verrou:
@@ -257,6 +269,20 @@ TACHES = Taches()
 
 def commande(nom, *args):
     return [f"{BIN}/{nom}", *args]
+
+
+def webhook(evenement, titre, texte="", gravite="info", donnees=None):
+    """Previent les webhooks abonnes, sans jamais attendre (ia-webhooks se detache)."""
+    outil = f"{BIN}/ia-webhooks"
+    if not os.access(outil, os.X_OK):
+        return
+    cmd = [outil, "emettre", evenement, titre, texte, "--gravite", gravite]
+    if donnees:
+        cmd += ["--donnees", json.dumps(donnees, ensure_ascii=False)]
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 ACTIONS = {
@@ -280,8 +306,13 @@ ACTIONS = {
     "maj_stats": ("Mise à jour des statistiques (Grafana)", commande("ia-maj-systeme", "--stats")),
     "maj_sglang": ("Mise à jour de SGLang", commande("ia-maj-systeme", "--sglang")),
     "materiel_verifier": ("Recherche des mises à jour du matériel", commande("ia-materiel", "verifier")),
-    "materiel_maj": ("Mise à jour des firmwares et micrologiciels", commande("ia-materiel", "maj")),
+    "materiel_maj": ("Mise à jour de tout le matériel", commande("ia-materiel", "maj", "tout")),
     "materiel_installer": ("Installation des pilotes du matériel", commande("ia-materiel", "installer")),
+    "claude_installer": ("Installation de Claude Code (prise en main à distance)", commande("ia-claude-distance", "installer")),
+    "claude_activer": ("Prise en main à distance : activation", commande("ia-claude-distance", "activer")),
+    "claude_desactiver": ("Prise en main à distance : arrêt", commande("ia-claude-distance", "desactiver")),
+    "claude_acces_limite": ("Droits de Claude : limités", commande("ia-claude-distance", "acces", "limite")),
+    "claude_acces_complet": ("Droits de Claude : administrateur", commande("ia-claude-distance", "acces", "complet")),
     "comparer_moteurs": ("Comparaison de vLLM et SGLang", commande("ia-comparer")),
     "onduleur_detecter": ("Recherche d'un onduleur", commande("ia-onduleur", "detecter")),
     "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
@@ -624,11 +655,24 @@ def configuration():
         "diagnostics": liste_diagnostics(),
         "sauvegarde_auto": config_sauvegarde_auto(),
         "materiel": json_outil("ia-materiel", "etat", "--json", timeout=30),
+        "claude_distance": json_outil("ia-claude-distance", "etat", "--json", timeout=30),
         "evaluations": json_outil("ia-evaluer", "--historique", "--json") or [],
         "vpn": json_outil("ia-vpn", "etat", "--json", timeout=20),
         "vpn_appareils": json_outil("ia-vpn", "liste", "--json", timeout=20) or [],
         "deux_facteurs": bool(secret_2fa()),
+        "hf_compte": lire_texte(f"{ETAT}/hf-compte"),
+        "webhooks": json_outil("ia-webhooks", "liste", "--json", timeout=15) or [],
+        "webhooks_evenements": json_outil("ia-webhooks", "evenements", "--json", timeout=15) or [],
+        "webhooks_journal": json_outil("ia-webhooks", "journal", "--json", "-n", "20", timeout=15) or [],
     }
+
+
+def lire_texte(chemin, defaut=""):
+    try:
+        with open(chemin, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return defaut
 
 
 def config_sauvegarde_auto():
@@ -1044,6 +1088,8 @@ class Console(http.server.BaseHTTPRequestHandler):
                     return self.json({"erreur": "Trop d'essais. Patientez une minute."}, 429)
                 if not mdp_valide(str(d.get("mdp", ""))):
                     noter_echec(ip)
+                    webhook("securite.echec_connexion", "Mot de passe refusé sur la console",
+                            f"Essai depuis {ip}.", "alerte", {"ip": ip})
                     time.sleep(1)
                     return self.json({"erreur": "Mot de passe incorrect."}, 401)
                 secret = secret_2fa()
@@ -1053,9 +1099,12 @@ class Console(http.server.BaseHTTPRequestHandler):
                                           "deux_facteurs": True}, 401)
                     if not code_valide(secret, d.get("code")):
                         noter_echec(ip)
+                        webhook("securite.echec_connexion", "Code de double authentification refusé",
+                                f"Mot de passe correct mais code refusé, depuis {ip}.", "alerte", {"ip": ip})
                         time.sleep(1)
                         return self.json({"erreur": "Code de vérification incorrect ou déjà utilisé.", "deux_facteurs": True}, 401)
                 ECHECS.pop(ip, None)
+                webhook("securite.connexion", "Connexion à la console", f"Depuis {ip}.", "info", {"ip": ip})
                 secure = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
                 return self.json({"ok": True}, entetes=[("Set-Cookie",
                     f"ia_session={ouvrir_session()}; HttpOnly; SameSite=Strict; Path=/; Max-Age={DUREE_SESSION}{secure}")])
@@ -1094,18 +1143,22 @@ class Console(http.server.BaseHTTPRequestHandler):
                 cles = [l for l in sortie.splitlines() if re.fullmatch(r"sk-ia-[A-Za-z0-9]{20,}", l)]
                 if code or not cles:
                     return self.json({"erreur": erreurs[-300:] or "echec de la creation"}, 400)
+                webhook("api.cle", f"Clé d'API créée : {nom}", "", "info", {"cle": nom, "action": "creee"})
                 return self.json({"message": f"Clé « {nom} » créée.", "cle": cles[-1]})
             if url.path == "/api/api/cle-modifier":
                 nom = motif(d.get("nom"), r"[A-Za-z0-9_-]{1,32}", "Nom de la cle")
                 code, sortie, erreurs = ia_api("cle-modifier", nom, *options_cle(d))
                 if code:
                     return self.json({"erreur": erreurs[-300:] or "echec"}, 400)
+                webhook("api.cle", f"Clé d'API modifiée : {nom}", sortie.splitlines()[-1] if sortie else "", "info",
+                        {"cle": nom, "action": "modifiee"})
                 return self.json({"message": sortie.splitlines()[-1] if sortie else "Clé modifiée."})
             if url.path == "/api/api/cle-supprimer":
                 nom = motif(d.get("nom"), r"[A-Za-z0-9_-]{1,32}", "Nom de la cle")
                 code, _, erreurs = ia_api("cle-supprimer", nom)
                 if code:
                     return self.json({"erreur": erreurs[-300:] or "echec"}, 400)
+                webhook("api.cle", f"Clé d'API révoquée : {nom}", "", "alerte", {"cle": nom, "action": "supprimee"})
                 return self.json({"message": f"Clé « {nom} » révoquée : elle ne fonctionne plus."})
             if url.path == "/api/api/certificat":
                 # Regenere le certificat puis redemarre la console (detache de cette requete)
@@ -1136,8 +1189,20 @@ class Console(http.server.BaseHTTPRequestHandler):
                 return self.json({"message": sortie})
             if url.path == "/api/modeles/jeton":
                 jeton = str(d.get("jeton", "")).strip()
+                compte = ""
                 if jeton:
                     motif(jeton, r"hf_[A-Za-z0-9]{20,100}", "Jeton Hugging Face")
+                    # Verification aupres de Hugging Face avant d'enregistrer
+                    req = urllib.request.Request("https://huggingface.co/api/whoami-v2",
+                                                 headers={"Authorization": f"Bearer {jeton}"})
+                    try:
+                        with urllib.request.urlopen(req, timeout=15) as r:
+                            compte = str(json.load(r).get("name", ""))[:80]
+                    except urllib.error.HTTPError as e:
+                        if e.code in (401, 403):
+                            raise Invalide("Hugging Face refuse ce jeton (expiré, révoqué ou mal copié).")
+                    except Exception:
+                        compte = ""   # Hugging Face injoignable : enregistre quand meme
                 fichier = f"{ETC}/vllm.env"
                 lignes = []
                 if os.path.exists(fichier):
@@ -1149,7 +1214,19 @@ class Console(http.server.BaseHTTPRequestHandler):
                     f.write("\n".join(lignes) + "\n")
                 os.chmod(fichier + ".tmp", 0o600)
                 os.replace(fichier + ".tmp", fichier)
-                return self.json({"message": "Jeton enregistré (pris en compte au prochain démarrage de vLLM)." if jeton else "Jeton supprimé."})
+                try:
+                    if compte:
+                        with open(f"{ETAT}/hf-compte", "w", encoding="utf-8") as f:
+                            f.write(compte)
+                    elif os.path.exists(f"{ETAT}/hf-compte"):
+                        os.remove(f"{ETAT}/hf-compte")
+                except OSError:
+                    pass
+                if not jeton:
+                    return self.json({"message": "Jeton supprimé."})
+                return self.json({"message": f"Jeton {'du compte « ' + compte + ' » ' if compte else ''}enregistré : "
+                                  "téléchargements plus rapides et modèles à accès restreint. Pris en compte au prochain "
+                                  "démarrage du moteur et des services."})
             if url.path in ("/api/sauvegarde/creer", "/api/sauvegarde/restaurer"):
                 mdp = str(d.get("mdp", ""))
                 if not 8 <= len(mdp) <= 200 or "\n" in mdp:
@@ -1316,6 +1393,11 @@ class Console(http.server.BaseHTTPRequestHandler):
                     return self.json({"erreur": erreurs or "QR code indisponible (qrencode absent ?)"}, 400)
                 return self.json({"message": f"Appareil « {nom} » prêt : scannez le QR code dans l'application WireGuard." if action == "ajouter" else "",
                                   "qr": base64.b64encode(svg.encode()).decode()})
+            if url.path == "/api/materiel/maj":
+                elements = [e for e in ("firmwares", "microcode", "peripheriques", "nvidia", "noyau") if d.get(e) == "oui"]
+                if not elements:
+                    raise Invalide("Choisissez au moins un élément à mettre à jour.")
+                return self.tache("materiel_maj", "Mise à jour du matériel : " + ", ".join(elements), commande("ia-materiel", "maj", *elements))
             if url.path == "/api/diagnostic/creer":
                 return self.tache("diagnostic", "Rapport de diagnostic", commande("ia-diagnostic"))
             if url.path == "/api/diagnostic/supprimer":
@@ -1328,6 +1410,24 @@ class Console(http.server.BaseHTTPRequestHandler):
             if url.path == "/api/config/alertes":
                 ecrire_conf(F_ALERTES, valider_alertes(d), mode=0o600)
                 return self.json({"message": "Réglages des alertes enregistrés. Envoyez un essai pour vérifier."})
+            if url.path.startswith("/api/webhooks/"):
+                return self.webhooks(url.path.rsplit("/", 1)[1], d)
+            if url.path == "/api/alertes/ntfy-express":
+                # Alertes sur le telephone en une minute : sujet long et secret genere si besoin, puis QR code
+                c = lire_conf(F_ALERTES)
+                sujet = c.get("IA_ALERTES_NTFY_SUJET") or "ia-station-" + "".join(
+                    secrets.choice("abcdefghijkmnpqrstuvwxyz23456789") for _ in range(16))
+                serveur = (c.get("IA_ALERTES_NTFY_SERVEUR") or "https://ntfy.sh").rstrip("/")
+                ecrire_conf(F_ALERTES, {"IA_ALERTES_NTFY_SUJET": sujet, "IA_ALERTES_NTFY_SERVEUR": serveur}, mode=0o600)
+                lien = f"{serveur}/{sujet}"
+                try:
+                    svg = subprocess.run(["qrencode", "-t", "SVG", "-o", "-", lien], capture_output=True, text=True,
+                                         timeout=10).stdout
+                except (OSError, subprocess.TimeoutExpired):
+                    svg = ""
+                return self.json({"sujet": sujet, "serveur": serveur, "lien": lien,
+                                  "lien_app": "ntfy://" + lien.split("://", 1)[1],
+                                  "qr": base64.b64encode(svg.encode()).decode() if svg.startswith("<?xml") else None})
             if url.path == "/api/alertes/telegram-chat":
                 try:
                     r = subprocess.run(commande("ia-alertes", "telegram-chat"), capture_output=True, text=True, timeout=30)
@@ -1399,12 +1499,51 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.json({"erreur": f"Réception impossible : {e}"}, 500)
         return self.json({"message": f"Sauvegarde reçue : {nom}. Choisissez-la dans la liste pour la restaurer.", "nom": nom})
 
+    def webhooks(self, action, d):
+        ident = lambda: motif(d.get("id"), r"[0-9a-f]{8}", "Webhook")
+        if action == "ajouter":
+            evs = d.get("evenements") or ["*"]
+            if not isinstance(evs, list) or len(evs) > 40:
+                raise Invalide("Événements invalides.")
+            evs = [motif(e, r"\*|[a-z_]+(\.[a-z_*]+)?", "Événement") for e in evs]
+            fmt = d.get("format") if d.get("format") in ("json", "slack", "discord") else "json"
+            code, sortie, erreurs = lancer_outil("ia-webhooks", "ajouter", "--nom", texte_simple(d.get("nom"), "Nom")[:60] or "webhook",
+                                                 "--url", str(d.get("url", "")).strip(), "--format", fmt,
+                                                 "--evenements", ",".join(evs), "--json", timeout=15)
+            if code:
+                return self.json({"erreur": erreurs or sortie or "échec"}, 400)
+            h = json.loads(sortie)
+            return self.json({"message": f"Webhook « {h['nom']} » ajouté. Cliquez sur « Tester » pour vérifier qu'il est reçu.",
+                              "secret": h["secret"]})
+        if action == "tester":
+            code, sortie, erreurs = lancer_outil("ia-webhooks", "tester", ident(), timeout=30)
+            return self.json({"erreur": sortie or erreurs} if code else {"message": sortie}, 400 if code else 200)
+        if action == "modifier":
+            actif = "oui" if d.get("actif") == "oui" else "non"
+            code, sortie, erreurs = lancer_outil("ia-webhooks", "modifier", ident(), "--actif", actif, timeout=15)
+            return self.json({"erreur": erreurs or "échec"} if code else
+                             {"message": "Webhook réactivé." if actif == "oui" else "Webhook coupé : plus aucun envoi."}, 400 if code else 200)
+        if action == "secret":
+            code, sortie, erreurs = lancer_outil("ia-webhooks", "nouveau-secret", ident(), "--json", timeout=15)
+            if code:
+                return self.json({"erreur": erreurs or "échec"}, 400)
+            return self.json({"message": "Nouveau secret créé.", "secret": json.loads(sortie)["secret"]})
+        if action == "supprimer":
+            code, sortie, erreurs = lancer_outil("ia-webhooks", "supprimer", ident(), timeout=15)
+            return self.json({"erreur": erreurs or "échec"} if code else {"message": sortie}, 400 if code else 200)
+        return self.json({"erreur": "action inconnue"}, 400)
+
     def tache(self, nom, titre, cmd):
         if not TACHES.lancer(titre, cmd):
             return self.json({"erreur": "Une autre opération est en cours. Attendez sa fin."}, 409)
         return self.json({"message": f"{titre} : lancé.", "tache": nom})
 
     def action(self, nom):
+        if nom in ("redemarrer_machine", "redemarrer_bios", "redemarrer_vllm"):
+            quoi = "le moteur d'inférence" if nom == "redemarrer_vllm" else "la machine"
+            webhook("maintenance.prevue", f"Redémarrage de {quoi}",
+                    f"Redémarrage de {quoi} lancé depuis la console : le modèle est indisponible quelques minutes.",
+                    "alerte", {"action": nom})
         if nom == "redemarrer_bios":
             threading.Timer(2, lambda: subprocess.Popen(commande("ia-materiel", "bios-uefi"))).start()
             return self.json({"message": "La machine redémarre dans le BIOS. Reconnectez-vous une fois la mise à jour faite et la machine redémarrée."})
@@ -1496,10 +1635,12 @@ PAGE = """<!doctype html>
           <button class="principal">Télécharger</button>
         </form>
         <form id="f-jeton" class="barre">
-          <input name="jeton" type="password" autocomplete="off" placeholder="Jeton Hugging Face (modèles à accès restreint : Llama, Gemma...)">
+          <input name="jeton" type="password" autocomplete="off" placeholder="Jeton Hugging Face (hf_...)">
           <button>Enregistrer le jeton</button>
+          <button type="button" id="suppr-jeton" class="petit">Supprimer</button>
         </form>
         <small id="etat-jeton"></small>
+        <small>Facultatif mais conseillé : sans jeton, Hugging Face limite le débit et le nombre de téléchargements, et refuse les modèles à accès restreint (Llama, Gemma…). Jeton gratuit, en lecture seule : huggingface.co, Settings, Access Tokens, « Read ».</small>
       </div>
       <div class="carte">
         <h2>Modèles installés : préréglages</h2>
@@ -1713,11 +1854,18 @@ PAGE = """<!doctype html>
         <dl id="etat-materiel"></dl>
         <div class="boutons">
           <button type="button" data-action="materiel_verifier">Rechercher les mises à jour</button>
-          <button type="button" data-action="materiel_maj" data-confirmer="Mettre à jour les firmwares Linux, le microcode AMD et les micrologiciels des périphériques (SSD…) ? Un point de retour est créé avant ; un redémarrage sera nécessaire.">Mettre à jour les firmwares</button>
-          <button type="button" data-action="maj_pilote" data-confirmer="Passer à la branche la plus récente du pilote NVIDIA (point de retour créé avant, redémarrage nécessaire) ?">Mettre à jour le pilote NVIDIA</button>
+          <button type="button" data-action="materiel_maj" class="principal" data-confirmer="Mettre à jour tout le matériel (firmwares, microcode AMD, micrologiciels des SSD, pilote NVIDIA, noyau) ? Un point de retour est créé avant ; un redémarrage sera nécessaire.">Tout mettre à jour</button>
           <button type="button" data-action="materiel_installer">Réinstaller les pilotes du matériel</button>
           <button type="button" data-action="redemarrer_bios" data-confirmer="Redémarrer dans le BIOS ? Pour le mettre à jour : onglet Tool, Instant Flash (ou Internet Flash, câble réseau branché). Le moteur d'inférence s'arrête jusqu'au redémarrage.">Redémarrer dans le BIOS</button>
         </div>
+        <form id="f-materiel-maj" class="barre">
+          <label class="case en-ligne"><input type="checkbox" name="firmwares" checked> Firmwares Linux</label>
+          <label class="case en-ligne"><input type="checkbox" name="microcode" checked> Microcode AMD</label>
+          <label class="case en-ligne"><input type="checkbox" name="peripheriques" checked> SSD et périphériques</label>
+          <label class="case en-ligne"><input type="checkbox" name="nvidia"> Pilote NVIDIA (RTX 5090)</label>
+          <label class="case en-ligne"><input type="checkbox" name="noyau"> Noyau</label>
+          <button>Mettre à jour la sélection</button>
+        </form>
         <small>BIOS : la mise à jour se fait depuis le BIOS lui-même (Instant Flash, ou Internet Flash qui la télécharge). Après une mise à jour, vérifiez EXPO, Above 4G Decoding et Resizable BAR, qui peuvent revenir aux valeurs d'usine. <a id="lien-asrock" target="_blank" rel="noopener">Page de la carte chez le fabricant</a></small>
       </div>
       <form id="f-sauv-auto" class="carte">
@@ -1917,6 +2065,24 @@ PAGE = """<!doctype html>
         <form id="f-2fa-off" class="barre" hidden><input name="code" inputmode="numeric" placeholder="code actuel" maxlength="7" required><button class="danger">Désactiver</button></form>
         <small>Chaque action d'administration est journalisée (date, adresse, réglage modifié, sans les secrets) : onglet Journaux, « Actions d'administration ».</small>
       </div>
+      <div class="carte" id="carte-claude">
+        <h2>Prise en main à distance par Claude</h2>
+        <p class="discret">Claude Code « Remote Control » : depuis claude.ai/code ou l'application Claude (téléphone, ordinateur), vous ouvrez une session sur la machine et Claude diagnostique, explique et agit, en vous demandant confirmation avant chaque action sensible. La machine ouvre elle-même une connexion sortante chiffrée : aucun port n'est ouvert. Compte requis : abonnement claude.ai (Pro, Max, Team ou Enterprise ; une clé d'API ne suffit pas).</p>
+        <dl id="etat-claude"></dl>
+        <ol class="liste">
+          <li>Installer Claude Code (compte dédié « claude-ia »).</li>
+          <li>Une seule fois, dans un terminal (ssh) : <code>sudo ia-claude-distance connecter</code> (connexion à votre compte claude.ai par un code, puis acceptation de Remote Control).</li>
+          <li>Activer : la machine apparaît dans claude.ai/code et l'application Claude, onglet Code.</li>
+        </ol>
+        <div class="boutons">
+          <button type="button" data-action="claude_installer">Installer Claude Code</button>
+          <button type="button" data-action="claude_activer" class="principal">Activer</button>
+          <button type="button" data-action="claude_desactiver">Couper</button>
+          <button type="button" data-action="claude_acces_limite">Droits limités</button>
+          <button type="button" data-action="claude_acces_complet" class="danger" data-confirmer="Donner à Claude les droits d'administrateur complets (sudo sans mot de passe) ? À réserver à un dépannage, puis revenir aux droits limités.">Droits administrateur</button>
+        </div>
+        <small>Droits limités (par défaut) : outils d'IA-Station, journaux, état des cartes, des services et des conteneurs ; jamais ses propres droits, le mot de passe ni la double authentification de la console. Chaque action reste soumise à votre accord depuis l'application.</small>
+      </div>
       <div class="carte" id="carte-vpn">
         <h2>Accès à distance (VPN)</h2>
         <p class="discret">WireGuard : depuis l'extérieur, votre téléphone ou votre portable rejoint la machine comme s'il était sur place (console, Open WebUI, API, SSH), sans rien exposer d'autre sur Internet. Une fois sur votre box : rediriger le port UDP vers cette machine.</p>
@@ -1958,6 +2124,19 @@ PAGE = """<!doctype html>
       <form id="f-alertes" class="carte">
         <h2>Canaux d'alerte</h2>
         <p class="discret">Renseignez au moins un canal. Les trois peuvent fonctionner ensemble.</p>
+        <div class="express">
+          <h3>Alertes sur votre téléphone en 1 minute</h3>
+          <ol class="liste">
+            <li>Installez l'application gratuite <b>ntfy</b> (Play Store, App Store ou F-Droid).</li>
+            <li>Cliquez sur « Préparer », puis scannez le QR code avec l'appareil photo du téléphone et touchez « S'abonner » (ou, dans l'application : « + », puis collez le nom du sujet).</li>
+            <li>Cliquez sur « Envoyer un essai » en bas de cette carte : la notification arrive sur le téléphone.</li>
+          </ol>
+          <button type="button" id="ntfy-express" class="principal">Préparer</button>
+          <div id="ntfy-qr" hidden>
+            <img id="ntfy-qr-image" alt="QR code d'abonnement ntfy" width="200" height="200">
+            <p><small>Sujet : <code id="ntfy-qr-sujet"></code> · <a id="ntfy-qr-lien" target="_blank" rel="noopener">ouvrir</a> · <a id="ntfy-qr-app">ouvrir dans l'application</a></small></p>
+          </div>
+        </div>
         <h3>ntfy (application gratuite, Android et iPhone)</h3>
         <small>Installez l'application ntfy, abonnez-vous au sujet ci-dessous. Le nom du sujet fait office de mot de passe : gardez-le long et secret.</small>
         <div class="champs">
@@ -1995,6 +2174,37 @@ PAGE = """<!doctype html>
           <button type="button" data-action="alertes_tester">Envoyer un essai</button>
         </div>
       </form>
+      <div class="carte" id="carte-webhooks">
+        <h2>Webhooks</h2>
+        <p class="discret">Prévenez d'autres applications quand quelque chose se produit sur la machine : automatisations (n8n, Make, Zapier, Home Assistant), messageries d'équipe (Slack, Discord, Mattermost, Google Chat), ou votre propre programme. Chaque événement est envoyé en POST ; un envoi raté est retenté deux fois.</p>
+        <div id="liste-webhooks"></div>
+        <form id="f-webhook">
+          <h3>Nouveau webhook</h3>
+          <div class="champs">
+            <label>Nom<input name="nom" maxlength="60" required placeholder="n8n, équipe, Home Assistant…"></label>
+            <label>Adresse (URL)<input name="url" type="url" required placeholder="https://…"></label>
+            <label>Format
+              <select name="format">
+                <option value="json">JSON signé (n8n, Make, Zapier, Home Assistant, programme maison)</option>
+                <option value="slack">Message Slack (aussi Mattermost, Google Chat, Rocket.Chat)</option>
+                <option value="discord">Message Discord</option>
+              </select></label>
+          </div>
+          <h3>Événements</h3>
+          <div class="boutons" style="margin:0 0 8px">
+            <button type="button" class="petit" data-choix-evenements="admin">Administrateur</button>
+            <button type="button" class="petit" data-choix-evenements="utilisateurs">Utilisateurs</button>
+            <button type="button" class="petit" data-choix-evenements="tous">Tous</button>
+            <button type="button" class="petit" data-choix-evenements="aucun">Aucun</button>
+          </div>
+          <div id="evenements-webhook" class="evenements"></div>
+          <div class="boutons"><button class="principal">Ajouter</button></div>
+        </form>
+        <div id="secret-webhook" class="note" hidden></div>
+        <h3>Derniers envois</h3>
+        <ul id="journal-webhooks" class="liste"></ul>
+        <small>Format JSON : <code>{"evenement", "titre", "texte", "gravite", "machine", "date", "livraison", "donnees"}</code>. Signature : en-tête <code>X-IA-Signature: sha256=…</code>, HMAC-SHA256 du secret sur <code>X-IA-Horodatage + "." + corps</code> ; vérifiez-la pour rejeter les faux messages. Le secret n'est affiché qu'une fois.</small>
+      </div>
     </section>
 
     <section id="journaux" class="onglet" hidden>
@@ -2091,6 +2301,11 @@ a.bouton:hover{border-color:var(--accent)}a.bouton.principal{background:var(--ac
 .message.erreur{background:var(--danger);color:#fff}
 .ecran-connexion{min-height:100vh;display:grid;place-items:center;padding:16px}.connexion{width:min(360px,100%)}
 .connexion h1{margin:0}.erreur{color:var(--danger);min-height:1em}
+.express{border:1px dashed var(--accent);border-radius:10px;padding:12px 14px;margin-bottom:18px}
+#ntfy-qr img,#vpn-qr img{background:#fff;padding:8px;border-radius:8px}
+.evenements{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:2px 18px;margin-bottom:10px}
+.evenements label.case{margin:0 0 6px;font-weight:500}.webhook{border-top:1px solid var(--bord);padding:10px 0}
+.webhook:first-child{border-top:0}.webhook .boutons{margin-top:6px}.secret{display:block;word-break:break-all;background:var(--carte);padding:8px;border-radius:8px}
 #deconnexion{margin-left:auto}nav button{white-space:nowrap}
 @media (max-width:760px){header{padding:10px 16px}main{padding:16px}nav{order:3;flex:1 0 100%;overflow-x:auto;flex-wrap:nowrap}}
 """
@@ -2293,7 +2508,7 @@ async function chargerConfig() {
   afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherServices(c);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
-  afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs);
+  afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
   $('#f-onduleur').delai.value = c.station.IA_ONDULEUR_DELAI || 5;
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
@@ -2552,10 +2767,14 @@ function afficherModeles(m) {
     b.onclick = () => appelModele('/api/modeles/telecharger', c.depot, `Télécharger ${c.depot} (${c.taille_go.toLocaleString('fr-FR')} Go) ?`);
     b.append(t, desc, det); return b;
   }));
-  $('#etat-jeton').textContent = m.jeton_hf ? 'Jeton Hugging Face enregistré.' : 'Aucun jeton : seuls les modèles publics sont accessibles.';
+  $('#etat-jeton').textContent = m.jeton_hf ? `Jeton Hugging Face enregistré${CONFIG.hf_compte ? ' (compte « ' + CONFIG.hf_compte + ' »)' : ''}.`
+    : 'Aucun jeton : modèles publics seulement, téléchargements limités en débit.';
+  $('#suppr-jeton').hidden = !m.jeton_hf;
 }
 $('#f-depot').addEventListener('submit', e => { e.preventDefault(); appelModele('/api/modeles/telecharger', e.target.depot.value.trim()); e.target.reset(); });
-$('#f-jeton').addEventListener('submit', async e => { e.preventDefault();
+$('#suppr-jeton').onclick = async () => { if (!confirm('Supprimer le jeton Hugging Face ?')) return;
+  try { message((await api('/api/modeles/jeton', {jeton: ''})).message); chargerConfig(); } catch (err) { message(err.message, true); } };
+$('#f-jeton').addEventListener('submit', async e => { e.preventDefault(); if (!e.target.jeton.value.trim()) return;
   try { message((await api('/api/modeles/jeton', {jeton: e.target.jeton.value})).message); e.target.reset(); chargerConfig(); }
   catch (err) { message(err.message, true); } });
 
@@ -2750,6 +2969,11 @@ function afficherMateriel(m) {
   $('#lien-asrock').href = m.page_asrock;
 }
 
+$('#f-materiel-maj').addEventListener('submit', e => { e.preventDefault(); const f = e.target;
+  const d = {}; ['firmwares', 'microcode', 'peripheriques', 'nvidia', 'noyau'].forEach(n => d[n] = ouiNon(f[n].checked));
+  if (!confirm('Mettre à jour les éléments cochés ? Un point de retour est créé avant ; un redémarrage sera sans doute nécessaire.')) return;
+  lancerTache(api('/api/materiel/maj', d)); });
+
 // ---------------------------------------------------------------- sauvegarde automatique
 function majChampsSauv() {
   const f = $('#f-sauv-auto'), t = f.type.value;
@@ -2878,6 +3102,17 @@ $('#f-2fa-off').addEventListener('submit', async e => { e.preventDefault();
   if (!confirm('Désactiver la double authentification ?')) return;
   try { message((await api('/api/2fa/desactiver', {code: e.target.code.value})).message); e.target.reset(); chargerConfig(); }
   catch (err) { message(err.message, true); } });
+
+// ---------------------------------------------------------------- prise en main par Claude
+function afficherClaude(x) {
+  if (!x) return;
+  const actif = x.service === 'active';
+  dl($('#etat-claude'), [
+    ['Claude Code', x.installe ? `installé ${x.version ? '(' + x.version + ')' : ''}` : 'non installé', x.installe ? 'etat-ok' : ''],
+    ['Compte claude.ai', x.connexion || (x.installe ? 'pas encore connecté (sudo ia-claude-distance connecter)' : '–'), x.connexion ? '' : 'etat-att'],
+    ['Service', actif ? `actif : « ${x.nom} » dans claude.ai/code` : 'coupé', actif ? 'etat-ok' : ''],
+    ['Droits', x.acces === 'complet' ? 'administrateur (à remettre en limités après le dépannage)' : 'limités', x.acces === 'complet' ? 'etat-ko' : '']]);
+}
 
 // ---------------------------------------------------------------- VPN
 function montrerQrVpn(nom, qr) {
@@ -3026,6 +3261,73 @@ $('#f-alertes').addEventListener('submit', async e => { e.preventDefault(); cons
   try { message((await api('/api/config/alertes', d)).message); chargerConfig(); } catch (err) { message(err.message, true); } });
 $('#generer-sujet').onclick = () => { const a = new Uint8Array(12); crypto.getRandomValues(a);
   $('#f-alertes').ntfy_sujet.value = 'ia-station-' + [...a].map(x => 'abcdefghijkmnpqrstuvwxyz23456789'[x % 32]).join(''); };
+// ---------------------------------------------------------------- webhooks
+const PUBLICS = {admin: 'administrateur', utilisateurs: 'utilisateurs'};
+function libelleEvenements(liste) {
+  if (!liste || !liste.length || liste.includes('*')) return 'tous les événements';
+  return liste.join(', ');
+}
+function afficherWebhooks(c) {
+  const evs = c.webhooks_evenements || [], zone = $('#evenements-webhook');
+  if (!zone.children.length && evs.length) {
+    zone.replaceChildren(...evs.filter(e => e.nom !== 'test').map(e => {
+      const l = document.createElement('label'); l.className = 'case';
+      const i = document.createElement('input'); i.type = 'checkbox'; i.name = 'ev'; i.value = e.nom; i.dataset.public = e.public;
+      i.checked = e.public === 'admin';
+      const t = document.createElement('span'); t.textContent = e.nom;
+      const s = document.createElement('small'); s.textContent = `${e.description} (${PUBLICS[e.public] || e.public})`;
+      l.append(i, t, s); return l; }));
+  }
+  const hooks = c.webhooks || [];
+  $('#liste-webhooks').replaceChildren(...(hooks.length ? hooks.map(h => {
+    const d = document.createElement('div'); d.className = 'webhook';
+    const t = document.createElement('b'); t.textContent = h.nom;
+    const etat = document.createElement('span'); etat.className = h.actif ? 'etat-ok' : 'etat-att';
+    etat.textContent = h.actif ? ' actif' : ' coupé';
+    const det = document.createElement('small');
+    det.textContent = `${h.url} · ${h.format} · ${libelleEvenements(h.evenements)} · secret ${h.secret}`;
+    const b = document.createElement('div'); b.className = 'boutons';
+    const bouton = (texte, chemin, corps, confirmer, cls) => { const x = document.createElement('button'); x.type = 'button';
+      x.className = 'petit' + (cls ? ' ' + cls : ''); x.textContent = texte;
+      x.onclick = async () => { if (confirmer && !confirm(confirmer)) return;
+        try { const r = await api(chemin, corps); message(r.message);
+          if (r.secret) montrerSecret(h.nom, r.secret); chargerConfig(); } catch (err) { message(err.message, true); } };
+      return x; };
+    b.append(bouton('Tester', '/api/webhooks/tester', {id: h.id}),
+             bouton(h.actif ? 'Couper' : 'Réactiver', '/api/webhooks/modifier', {id: h.id, actif: h.actif ? 'non' : 'oui'}),
+             bouton('Nouveau secret', '/api/webhooks/secret', {id: h.id}, 'Remplacer le secret ? L\'application qui reçoit devra utiliser le nouveau.'),
+             bouton('Supprimer', '/api/webhooks/supprimer', {id: h.id}, `Supprimer le webhook « ${h.nom} » ?`, 'danger'));
+    d.append(t, etat, det, b); return d;
+  }) : [elementListe('Aucun webhook.')]));
+  const j = c.webhooks_journal || [];
+  $('#journal-webhooks').replaceChildren(...(j.length ? j.map(l => elementListe(
+    `${l.date} · ${l.nom} · ${l.evenement} : ${l.ok ? 'reçu' : 'échec'} (${l.detail}${l.essai > 1 ? ', essai ' + l.essai : ''})`,
+    l.ok ? '' : 'etat-ko')) : [elementListe('aucun')]));
+}
+function montrerSecret(nom, secret) {
+  const z = $('#secret-webhook'); z.replaceChildren();
+  const p = document.createElement('p'); p.textContent = `Secret de signature de « ${nom} » (copiez-le maintenant, il ne sera plus affiché) :`;
+  const c = document.createElement('code'); c.className = 'secret'; c.textContent = secret;
+  z.append(p, c); z.hidden = false;
+}
+document.addEventListener('click', e => { const b = e.target.closest('[data-choix-evenements]'); if (!b) return;
+  const choix = b.dataset.choixEvenements;
+  $$('#evenements-webhook input').forEach(i => { i.checked = choix === 'tous' || i.dataset.public === choix; }); });
+$('#f-webhook').addEventListener('submit', async e => { e.preventDefault(); const f = e.target;
+  const evs = $$('#evenements-webhook input:checked').map(i => i.value);
+  if (!evs.length) return message('Choisissez au moins un événement.', true);
+  const tous = evs.length === $$('#evenements-webhook input').length;
+  try { const r = await api('/api/webhooks/ajouter', {nom: f.nom.value, url: f.url.value, format: f.format.value,
+      evenements: tous ? ['*'] : evs});
+    message(r.message); montrerSecret(f.nom.value, r.secret); f.reset(); chargerConfig(); }
+  catch (err) { message(err.message, true); } });
+$('#ntfy-express').onclick = async () => {
+  try { const r = await api('/api/alertes/ntfy-express', {});
+    $('#ntfy-qr-sujet').textContent = r.sujet; $('#ntfy-qr-lien').href = r.lien; $('#ntfy-qr-app').href = r.lien_app;
+    if (r.qr) $('#ntfy-qr-image').src = 'data:image/svg+xml;base64,' + r.qr;
+    $('#ntfy-qr-image').hidden = !r.qr; $('#ntfy-qr').hidden = false; $('#ntfy-express').textContent = 'Afficher le QR code';
+    message('Sujet ntfy enregistré. Scannez le QR code, abonnez-vous, puis envoyez un essai.'); chargerConfig(); }
+  catch (err) { message(err.message, true); } };
 $('#trouver-chat').onclick = async () => {
   try { const r = await api('/api/alertes/telegram-chat', {}); $('#f-alertes').telegram_chat.value = r.chats[0].id;
     message(`Conversation trouvée : ${r.chats[0].nom || r.chats[0].id}. Enregistrez, puis envoyez un essai.`); }

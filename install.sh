@@ -44,7 +44,8 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-appliquer-vllm.sh ia-optimiser.sh ia-maj-systeme.sh ia-api.sh ia-audit.sh ia-instantane.sh ia-recette.sh
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
-         ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh)
+         ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
+         ia-webhooks.py)
 etape() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 note()  { printf '    %s\n' "$*"; }
 run()   { if [ "$DRY" = 1 ]; then printf '    [simulation] %s\n' "$*"; else "$@"; fi; }
@@ -75,7 +76,12 @@ banniere() { # message affiche sur l'ecran de connexion de la machine (\4 = son 
   printf '%s\n' "IA-Station : $1" "Console d'administration : https://\\4:8443" "" > /etc/issue.d/ia-station.issue
 }
 banniere "installation en cours (suivi : sudo tail -f /var/log/ia-station.log)"
-trap 'banniere "ECHEC de l installation (voir /var/log/ia-station.log). Nouvel essai au prochain demarrage, ou : sudo /opt/ia-station/install.sh"' ERR
+echec_installation() {
+  banniere "ECHEC de l installation (voir /var/log/ia-station.log). Nouvel essai au prochain demarrage, ou : sudo /opt/ia-station/install.sh"
+  [ -x /usr/local/bin/ia-webhooks ] && /usr/local/bin/ia-webhooks emettre installation.terminee "Installation en échec" \
+    "L'installation d'IA-Station s'est arrêtée (journal : /var/log/ia-station.log)." --gravite critique >/dev/null 2>&1 || true
+}
+trap echec_installation ERR
 
 # ------------------------------------------------------------------ fichiers d'IA-Station
 etape "Copie d'IA-Station dans /opt/ia-station"
@@ -350,7 +356,7 @@ EOF
 EOF
 fi
 run install -D -m 644 /opt/ia-station/ia-commun.sh /usr/local/lib/ia/ia-commun.sh
-for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer ia-diagnostic ia-services ia-deux-modeles ia-vpn ia-materiel; do
+for outil in ia-vllm-lancer ia-modele ia-maj-vllm ia-appliquer-vllm ia-optimiser ia-maj-systeme ia-api ia-audit ia-instantane ia-recette ia-parefeu ia-stats ia-ssh ia-onduleur ia-comparer ia-diagnostic ia-services ia-deux-modeles ia-vpn ia-materiel ia-claude-distance; do
   run install -m 755 "/opt/ia-station/$outil.sh" "/usr/local/bin/$outil"
 done
 run install -m 755 /opt/ia-station/ia-console.py /usr/local/bin/ia-console
@@ -363,6 +369,7 @@ run install -m 755 /opt/ia-station/ia-regler.py /usr/local/bin/ia-regler
 run install -m 755 /opt/ia-station/ia-routeur.py /usr/local/bin/ia-routeur
 run install -m 755 /opt/ia-station/ia-sauvegarde-auto.py /usr/local/bin/ia-sauvegarde-auto
 run install -m 755 /opt/ia-station/ia-evaluer.py /usr/local/bin/ia-evaluer
+run install -m 755 /opt/ia-station/ia-webhooks.py /usr/local/bin/ia-webhooks
 run mkdir -p /opt/ia/huggingface/hub /opt/ia/voix /opt/ia/cache/vllm /opt/ia/cache/sglang /opt/ia/cache/flashinfer /opt/ia/cache/triton /var/lib/ia /var/log/ia
 # Mise a niveau d'une installation anterieure : reglages du second moteur
 if [ "$DRY" = 0 ] && [ -f /etc/ia/vllm.conf ] && ! grep -q '^VLLM_MOTEUR=' /etc/ia/vllm.conf; then
@@ -677,7 +684,11 @@ fi
 # ------------------------------------------------------------------ materiel
 etape "Materiel : firmwares, microcode AMD, capteurs de la carte mere"
 if [ "$DRY" = 1 ]; then note "[simulation] ia-materiel installer"
-else /usr/local/bin/ia-materiel installer || note "Materiel : a verifier (sudo ia-materiel etat)"; fi
+else
+  /usr/local/bin/ia-materiel installer || note "Materiel : a verifier (sudo ia-materiel etat)"
+  # Toutes les mises a jour du materiel disponibles au moment de l'installation
+  /usr/local/bin/ia-materiel maj tout --installation || note "Mises a jour du materiel : a relancer (sudo ia-materiel maj)"
+fi
 
 # ------------------------------------------------------------------ optimisations
 etape "Optimisations systeme (la machine ne sert qu'a l'inference)"
@@ -811,6 +822,8 @@ else
   banniere "prete."
 fi
 etape "Termine"
+[ "$DRY" = 1 ] || /usr/local/bin/ia-webhooks emettre installation.terminee "Installation terminée" \
+  "IA-Station est installée ; le modèle se charge (console : https://${IP:-<adresse>}:8443)." --gravite retour >/dev/null 2>&1 || true
 note "Console d'administration : https://${IP:-<adresse-de-la-machine>}:8443"
 note "vLLM charge le modele sur $TP carte(s) : comptez quelques minutes (journalctl -u vllm -f)."
 note "Ensuite :  ia \"bonjour\"     ia statut     ia bench"

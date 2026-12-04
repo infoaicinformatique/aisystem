@@ -199,7 +199,9 @@ sudo apt install /mnt/pool/main/l/linux-signed-hwe-*/linux-image-*-generic_*.deb
 sudo reboot
 ```
 
-**Mises à jour** (console, onglet « Mises à jour », carte « Matériel et pilotes ») : firmwares et microcode, pilote NVIDIA (nouvelle branche, avec point de retour), et redémarrage direct dans le BIOS. Le BIOS se met à jour depuis le BIOS lui-même : onglet Tool, puis **Instant Flash**, ou **Internet Flash**, qui télécharge la dernière version.
+**À l'installation**, toutes les mises à jour du matériel disponibles sont appliquées : firmwares, microcode, micrologiciels des SSD, pilote NVIDIA le plus récent et noyau HWE.
+
+**Mises à jour ensuite** (console, onglet « Mises à jour », carte « Matériel et pilotes ») : « Tout mettre à jour », ou seulement les éléments cochés. Un point de retour est créé avant chaque mise à jour. La carte permet aussi de redémarrer directement dans le BIOS. Le BIOS se met à jour depuis le BIOS lui-même : onglet Tool, puis **Instant Flash**, ou **Internet Flash**, qui télécharge la dernière version.
 
 ```bash
 sudo ia-materiel etat
@@ -208,7 +210,10 @@ sudo ia-materiel etat
 sudo ia-materiel verifier
 ```
 ```bash
-sudo ia-materiel maj
+sudo ia-materiel maj tout
+```
+```bash
+sudo ia-materiel maj nvidia firmwares
 ```
 
 ## Console web d'administration
@@ -370,6 +375,23 @@ sudo ia-vpn ajouter telephone
 sudo ia-vpn liste
 ```
 
+## Prise en main à distance par Claude
+
+Avec la fonction **Remote Control** de Claude Code, vous ouvrez une session sur la machine depuis claude.ai/code ou depuis l'application Claude (téléphone, ordinateur). Claude lit les journaux, lance les outils d'IA-Station, explique ce qu'il trouve et vous demande confirmation avant chaque action sensible. Ces demandes s'affichent sur votre téléphone.
+
+La machine ouvre elle-même une connexion sortante chiffrée : aucun port n'est ouvert, et le VPN n'est pas nécessaire. Il faut un abonnement claude.ai : Pro, Max, Team ou Enterprise. Pour Team et Enterprise, un propriétaire de l'organisation doit autoriser Remote Control. Une clé d'API ne suffit pas.
+
+Console, onglet « Sécurité & alertes », carte « Prise en main à distance par Claude » :
+1. **Installer Claude Code.** Un compte dédié, `claude-ia`, est créé.
+2. **Une seule fois, dans un terminal** (ssh), lancez la commande ci-dessous. Elle vous connecte à votre compte claude.ai (une adresse à ouvrir sur un autre appareil, puis un code à coller), puis vous fait accepter Remote Control.
+3. **Activer.** « IA-Station <machine> » apparaît dans claude.ai/code et dans l'application Claude, onglet Code.
+
+```bash
+sudo ia-claude-distance connecter
+```
+
+**Droits limités** (par défaut) : Claude peut utiliser les outils d'IA-Station (`sudo ia-…`), les journaux, l'état des cartes, des services et des conteneurs, et redémarrer le moteur. Il ne peut jamais modifier ses propres droits, le mot de passe ni la double authentification de la console. Les **droits administrateur** sont à réserver à un dépannage : revenez ensuite aux droits limités. Un fichier `CLAUDE.md` décrit la machine et ses outils à Claude. « Couper » arrête toute prise en main.
+
 ## Double authentification et journal des actions
 
 Console, onglet « Sécurité & alertes ».
@@ -439,7 +461,8 @@ IA-Station vérifie la machine toutes les 2 minutes et vous prévient sur votre 
 Un problème qui dure est rappelé toutes les 6 heures, et son retour à la normale est annoncé.
 
 **Canaux** (console, onglet « Sécurité & alertes » ; plusieurs peuvent fonctionner ensemble) :
-- **ntfy**, gratuit, sans compte : installez l'application ntfy (Android ou iPhone), cliquez sur « Générer un nom de sujet », puis abonnez-vous à ce sujet dans l'application. Le nom du sujet fait office de mot de passe. Un serveur ntfy privé est aussi possible.
+- **ntfy**, gratuit, sans compte, prêt en une minute : cliquez sur « Préparer » ; la console crée un sujet secret et affiche un QR code. Installez l'application ntfy (Android ou iPhone), scannez le QR code pour vous abonner, puis cliquez sur « Envoyer un essai ». Le nom du sujet fait office de mot de passe. Un serveur ntfy privé est aussi possible.
+- **Webhooks** : voir ci-dessous.
 - **Telegram** : créez un robot avec @BotFather, collez son jeton, envoyez-lui un message, puis cliquez sur « Trouver l'identifiant ».
 - **E-mail** : serveur d'envoi de votre messagerie (port 587 ou 465), utilisateur, mot de passe, destinataire(s).
 
@@ -451,6 +474,51 @@ sudo ia-alertes tester
 ```
 ```bash
 sudo ia-alertes envoyer "Titre" "Message"
+```
+
+## Webhooks
+
+Pour prévenir d'autres applications : automatisations (n8n, Make, Zapier, Home Assistant), messageries d'équipe (Slack, Discord, Mattermost, Google Chat) ou votre propre programme. À régler dans la console, onglet « Sécurité & alertes », carte « Webhooks » : nom, adresse, format, événements. Vingt webhooks au plus ; chacun peut être testé, coupé, supprimé, ou recevoir un nouveau secret.
+
+| Événement | Pour | Quand |
+|---|---|---|
+| `moteur.pret` | utilisateurs | le modèle est chargé et répond |
+| `moteur.arret` | utilisateurs | le modèle ne répond plus |
+| `modele.change` | utilisateurs | un autre modèle est mis en service |
+| `maintenance.prevue` | utilisateurs | redémarrage de la machine ou du moteur lancé depuis la console |
+| `api.quota` | utilisateurs | une clé d'API atteint son quota du jour ou du mois |
+| `alerte.nouvelle`, `alerte.retablie` | administrateur | toutes les alertes ci-dessus, et leur retour à la normale |
+| `maj.terminee`, `maj.echec` | administrateur | mise à jour de vLLM, du système, du pilote, d'Open WebUI ou des outils |
+| `sauvegarde.reussie`, `sauvegarde.echec` | administrateur | sauvegarde automatique |
+| `securite.connexion`, `securite.echec_connexion` | administrateur | connexion à la console, mot de passe ou code refusé |
+| `api.cle` | administrateur | clé d'API créée, modifiée ou supprimée |
+| `reseau.adresse` | administrateur | l'adresse IP de la machine a changé |
+| `installation.terminee` | administrateur | fin de l'installation (réussie ou en échec) |
+
+**Formats** : JSON signé (n8n, Make, Zapier, Home Assistant, programme maison), Slack (aussi Mattermost et Google Chat), Discord.
+
+**JSON** : `POST` avec le corps `{"evenement", "titre", "texte", "gravite", "machine", "date", "livraison", "donnees"}` et les en-têtes `X-IA-Evenement`, `X-IA-Livraison`, `X-IA-Horodatage` et `X-IA-Signature: sha256=<hex>`. La signature est le HMAC-SHA256, avec le secret du webhook, de `horodatage + "." + corps`. Vérifiez-la, et refusez un horodatage de plus de 5 minutes, pour rejeter les faux messages. Le secret n'est affiché qu'une fois, à la création.
+
+```python
+import hmac, hashlib
+attendu = "sha256=" + hmac.new(SECRET.encode(), f"{horodatage}.{corps}".encode(), hashlib.sha256).hexdigest()
+ok = hmac.compare_digest(attendu, entete_signature)
+```
+
+Un envoi raté est retenté après 10 secondes puis après une minute ; les envois ne ralentissent jamais la machine. Les 400 derniers envois sont dans `/var/log/ia/webhooks.log` ; la configuration est dans `/etc/ia/webhooks.json`, lisible par root seulement.
+
+En ligne de commande :
+```bash
+sudo ia-webhooks evenements
+```
+```bash
+sudo ia-webhooks ajouter --nom n8n --url https://n8n.exemple.fr/webhook/ia --evenements 'alerte.*,moteur.*'
+```
+```bash
+sudo ia-webhooks tester
+```
+```bash
+sudo ia-webhooks journal
 ```
 
 ## Profils de modèle (64 Go de mémoire graphique)
@@ -475,7 +543,7 @@ Console, onglet « Modèle & inférence », carte « Gestion des modèles » :
 - **Autre dépôt Hugging Face** : n'importe quel modèle, en saisissant son nom (Organisation/Modèle).
 - **Téléchargement en arrière-plan** : progression, débit, temps restant. Il peut être arrêté, puis repris là où il s'était arrêté. Un seul à la fois ; la console reste utilisable pendant ce temps.
 - **Suppression** d'un modèle inutilisé, qui libère réellement la place. Le modèle en service ne peut pas être supprimé.
-- **Jeton Hugging Face** pour les modèles à accès restreint (Llama, Gemma d'origine...) : enregistré dans `/etc/ia/vllm.env`, lisible par root seulement.
+- **Jeton Hugging Face** pour les modèles à accès restreint (Llama, Gemma d'origine...) : créez-le sur huggingface.co (Settings, Access Tokens, type « Read ») et collez-le dans la console. Il est vérifié auprès de Hugging Face avant d'être enregistré, et le nom du compte est affiché. Il est stocké dans `/etc/ia/vllm.env`, lisible par root seulement, et peut être supprimé.
 
 Avant de télécharger, IA-Station vérifie l'accès au dépôt et la place libre, en gardant 10 Go de marge. Seuls les fichiers utiles à vLLM sont récupérés : pas les doublons « original/ » ni les formats GGUF. Le téléchargement se fait avec la même bibliothèque que vLLM (dans son image), donc vLLM retrouve le modèle tel quel au démarrage.
 

@@ -98,6 +98,7 @@ journal "Bascule de $ACTUELLE vers $TAG (vLLM indisponible quelques minutes ; «
 if basculer "$DEPOT_IMAGE:$TAG"; then
   fixer VLLM_IMAGE_PRECEDENTE "$ANCIENNE"
   etat "mise à jour réussie : $ACTUELLE -> $TAG"
+  webhook maj.terminee "vLLM mis à jour" "vLLM $ACTUELLE -> $TAG : modèle rechargé et testé." retour
   # Garde seulement la version actuelle et la precedente (pour --retour)
   docker images --format '{{.Repository}}:{{.Tag}}' "$DEPOT_IMAGE" \
     | grep -vxF -e "$DEPOT_IMAGE:$TAG" -e "$ANCIENNE" | xargs -r docker rmi >/dev/null 2>&1 || true
@@ -106,8 +107,10 @@ else
   journal "$TAG ne fonctionne pas avec ce modele : retour a $ACTUELLE"
   if basculer "$ANCIENNE"; then
     etat "ÉCHEC de $TAG (modèle non chargé ou test raté) : retour à $ACTUELLE réussi"
+    webhook maj.echec "Mise à jour de vLLM ratée" "$TAG ne fonctionne pas avec ce modèle : retour à $ACTUELLE réussi." alerte
   else
     etat "ECHEC de $TAG puis du retour a $ACTUELLE : intervention necessaire (journalctl -u vllm)"
+    webhook maj.echec "Mise à jour de vLLM ratée" "Échec de $TAG puis du retour à $ACTUELLE : intervention nécessaire." critique
   fi
   exit 1
 fi

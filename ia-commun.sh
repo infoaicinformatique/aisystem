@@ -47,3 +47,11 @@ verrou_moteur() {
   exec 9>"$VERROU_MOTEUR"
   flock -n 9
 }
+
+# Previent les webhooks abonnes (ia-webhooks rend la main tout de suite ; jamais bloquant)
+# webhook EVENEMENT TITRE [TEXTE] [GRAVITE]
+webhook() {
+  local outil=${IA_WEBHOOKS:-/usr/local/bin/ia-webhooks}
+  [ -x "$outil" ] || return 0
+  "$outil" emettre "$1" "$2" "${3:-}" --gravite "${4:-info}" >/dev/null 2>&1 || true
+}

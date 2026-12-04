@@ -121,6 +121,17 @@ def canaux(conf):
     return c
 
 
+def webhooks_alertes():
+    """Nombre de webhooks actifs abonnes aux alertes."""
+    try:
+        with open(f"{ETC}/webhooks.json", encoding="utf-8") as f:
+            hooks = json.load(f).get("webhooks", [])
+    except (OSError, ValueError, AttributeError):
+        return 0
+    return sum(1 for h in hooks if h.get("actif", True) and
+               any(e in ("*", "alerte.*", "alerte.nouvelle") for e in (h.get("evenements") or ["*"])))
+
+
 def poster_json(url, donnees, entetes=None):
     req = urllib.request.Request(url, data=json.dumps(donnees).encode(), method="POST",
                                  headers={"Content-Type": "application/json", **(entetes or {})})
@@ -171,9 +182,20 @@ def envoyer_email(conf, titre, texte, gravite):
 
 
 ENVOIS = {"ntfy": envoyer_ntfy, "telegram": envoyer_telegram, "e-mail": envoyer_email}
+WEBHOOKS = os.environ.get("IA_WEBHOOKS", "/usr/local/bin/ia-webhooks")
 
 
-def envoyer(titre, texte, gravite="alerte", conf=None, etat=None):
+def webhook(evenement, titre, texte="", gravite="info", donnees=None):
+    """Prevenir les webhooks abonnes (ia-webhooks rend la main tout de suite)."""
+    if not os.access(WEBHOOKS, os.X_OK):
+        return
+    cmd = [WEBHOOKS, "emettre", evenement, titre, texte, "--gravite", gravite]
+    if donnees:
+        cmd += ["--donnees", json.dumps(donnees, ensure_ascii=False)]
+    executer(cmd, 15)
+
+
+def envoyer(titre, texte, gravite="alerte", conf=None, etat=None, webhooks=True):
     """Envoie sur tous les canaux ; renvoie {canal: "ok" ou message d'erreur}."""
     conf = conf if conf is not None else lire_conf()
     titre = f"IA-Station {socket.gethostname()} : {titre}"
@@ -184,6 +206,8 @@ def envoyer(titre, texte, gravite="alerte", conf=None, etat=None):
             resultats[canal] = "ok"
         except Exception as e:  # un canal en panne ne doit pas empecher les autres
             resultats[canal] = f"{type(e).__name__} : {e}"[:300]
+    if webhooks:
+        webhook("alerte.retablie" if gravite == "retour" else "alerte.nouvelle", titre, texte, gravite)
     print(f"[{gravite}] {titre} : {texte.splitlines()[0] if texte else ''} -> "
           + (", ".join(f"{c} {r}" for c, r in resultats.items()) or "aucun canal configure"), flush=True)
     if etat is not None:
@@ -407,6 +431,37 @@ def evenements(etat):
     return faits
 
 
+def adresse_principale():
+    _, sortie = executer(["ip", "-4", "route", "get", "1.1.1.1"], 5)
+    m = re.search(r"\bsrc (\S+)", sortie)
+    return m.group(1) if m else ""
+
+
+def transitions(etat):
+    """Changements d'etat annonces aux webhooks tout de suite (sans delai de confirmation) :
+    moteur pret ou arrete, adresse IP changee."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(VLLM + "/health"), timeout=5) as r:
+            pret = r.status == 200
+    except Exception:
+        pret = False
+    avant = etat.get("moteur_pret")
+    if avant is not None and pret != avant:
+        modele = lire_conf(f"{ETC}/vllm.conf").get("VLLM_MODELE", "")
+        if pret:
+            webhook("moteur.pret", "Modèle prêt", f"{modele} est chargé et répond.", "retour", {"modele": modele})
+        else:
+            webhook("moteur.arret", "Modèle indisponible", f"{modele} ne répond plus (arrêt, redémarrage ou panne).",
+                    "alerte", {"modele": modele})
+    etat["moteur_pret"] = pret
+    ip = adresse_principale()
+    if ip and etat.get("adresse") and ip != etat["adresse"]:
+        webhook("reseau.adresse", "Adresse IP changée", f"La machine est maintenant en {ip} (avant : {etat['adresse']}). "
+                f"Console : https://{ip}:8443", "alerte", {"adresse": ip, "precedente": etat["adresse"]})
+    if ip:
+        etat["adresse"] = ip
+
+
 def verifier():
     conf = lire_conf()
     etat = charger_etat()
@@ -438,18 +493,19 @@ def verifier():
             deja[cle] = valeur
     for cle in ("maj_vllm", "recette"):
         deja.setdefault(cle, None)
+    transitions(etat)
     etat["verifie"] = maintenant
     sauver_etat(etat)
 
 
 def tester():
     conf = lire_conf()
-    if not canaux(conf):
+    if not canaux(conf) and not webhooks_alertes():
         print("Aucun canal configuré : renseignez ntfy, Telegram ou l'e-mail dans la console (onglet Sécurité).")
         return 2
     etat = charger_etat()
     res = envoyer("message d'essai", "Les alertes fonctionnent : vous serez prévenu ici en cas de problème.",
-                  "info", conf, etat)
+                  "info", conf, etat, webhooks=False)
     sauver_etat(etat)
     for canal, r in res.items():
         print(f"  {canal:9} {'envoyé' if r == 'ok' else 'ÉCHEC : ' + r}")
@@ -487,7 +543,7 @@ def resume_etat():
     actifs = [{"titre": p["titre"], "texte": p["texte"], "gravite": p["gravite"],
                "depuis": time.strftime("%Y-%m-%d %H:%M", time.localtime(p["depuis"])),
                "signale": bool(p.get("envoye"))} for p in etat.get("problemes", {}).values()]
-    return {"canaux": canaux(conf), "problemes": actifs, "historique": etat.get("historique", [])[:15],
+    return {"canaux": canaux(conf) + (["webhook"] if webhooks_alertes() else []), "problemes": actifs, "historique": etat.get("historique", [])[:15],
             "verifie_il_y_a": int(maintenant - etat["verifie"]) if etat.get("verifie") else None}
 
 

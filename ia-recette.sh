@@ -222,10 +222,13 @@ fi
 if [ "${IA_STATS:-non}" = oui ]; then
   CG=$(http_code "https://127.0.0.1:3001/api/health" 10 -k)
   [ "$CG" = 200 ] && note OK "Statistiques (Grafana)" "https://<machine>:3001" || note ECHEC "Statistiques (Grafana)" "code HTTP $CG (sudo ia-stats appliquer)"
+  # Le second moteur (port 8001) n'est attendu que si « deux modeles » est actif
   CIBLES=$(curl -s -m 10 "http://127.0.0.1:9090/api/v1/targets" 2>/dev/null | python3 -c '
 import json, sys
 t = json.load(sys.stdin)["data"]["activeTargets"]
-print(" ".join(x["labels"]["job"] + ":" + x["health"] for x in t))' 2>/dev/null)
+deux = sys.argv[1] == "oui"
+t = [x for x in t if deux or not x["labels"].get("instance", "").endswith(":8001")]
+print(" ".join(x["labels"]["job"] + ":" + x["health"] for x in t))' "${IA_DEUX_MODELES:-non}" 2>/dev/null)
   case "$CIBLES" in
     "") note ECHEC "Statistiques (Prometheus)" "injoignable (docker logs ia-prometheus)" ;;
     *down*|*unknown*) note ATTENTION "Statistiques (Prometheus)" "sources : $CIBLES" ;;

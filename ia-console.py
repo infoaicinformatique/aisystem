@@ -151,7 +151,7 @@ def secret_2fa():
 CHAMPS_JOURNAL = ("nom", "action", "depot", "moteur", "critere", "type", "active", "limite", "expire", "quota_jour", "quota_mois",
                   "rag", "voix", "docling", "recherche", "code", "heure", "modele", "contexte", "port", "http", "adresse",
                   "repartition", "speculatif", "kv", "mode", "reflexion", "perte", "conversations", "cles_seulement", "delai",
-                  "donnees", "epoques", "rang", "chemin")
+                  "domaine", "dns")
 
 
 def journaliser(ip, route, donnees, code):
@@ -737,11 +737,25 @@ def configuration():
         "hf_compte": lire_texte(f"{ETAT}/hf-compte"),
         "webui_admin": lire_conf(F_WEBUI_ADMIN),
         "reseau": json_outil("ia-reseau", "etat", "--json", timeout=15),
-        "mcp": json_outil("ia-mcp", "etat", "--json", timeout=30),
+        "certificat": json_outil("ia-certificat", "etat", "--json", timeout=15),
         "webhooks": json_outil("ia-webhooks", "liste", "--json", timeout=15) or [],
         "webhooks_evenements": json_outil("ia-webhooks", "evenements", "--json", timeout=15) or [],
         "webhooks_journal": json_outil("ia-webhooks", "journal", "--json", "-n", "20", timeout=15) or [],
     }
+
+
+def contexte_public():
+    """(domaine, contexte TLS) du certificat reconnu installe par ia-certificat, ou None."""
+    domaine = lire_conf(f"{ETC}/certificat.conf").get("IA_CERT_DOMAINE", "").lower()
+    if not domaine:
+        return None
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(f"{ETC}/public.crt", f"{ETC}/public.key")
+        return domaine, ctx
+    except (OSError, ssl.SSLError):
+        return None
 
 
 def lire_texte(chemin, defaut=""):
@@ -1509,36 +1523,40 @@ class Console(http.server.BaseHTTPRequestHandler):
                 critere = choix(d.get("critere", "equilibre"), ("equilibre", "un_flux", "paralleles"), "Critère")
                 return self.tache("energie", "Réglage de la consommation des cartes",
                                   commande("ia-regler", "--energie", "--perte", perte, "--critere", critere))
-            if url.path == "/api/mcp":
-                action = choix(d.get("action"), ("reglages", "ajouter", "retirer", "tester"), "Action")
-                if action == "tester":
-                    code, sortie, erreurs = lancer_outil("ia-mcp", "tester", timeout=60)
-                    return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
-                if action == "reglages":
-                    for args in (("activer" if d.get("actif") else "desactiver",), ("distant", "oui" if d.get("distant") else "non")):
-                        code, sortie, erreurs = lancer_outil("ia-mcp", *args, timeout=30)
-                        if code:
-                            return self.json({"erreur": erreurs or sortie}, 400)
-                elif action == "retirer":
-                    type_ = choix(d.get("type"), ("dossier", "agenda", "base", "externe"), "Type")
-                    nom = motif(d.get("nom"), r"[a-z0-9][a-z0-9_-]{0,31}", "Nom")
-                    code, sortie, erreurs = lancer_outil("ia-mcp", "retirer", type_, nom, timeout=30)
-                    if code:
-                        return self.json({"erreur": erreurs or sortie}, 400)
+            if url.path == "/api/certificat-public":
+                action = choix(d.get("action"), ("tailscale", "letsencrypt", "retirer", "renouveler"), "Action")
+                if action == "retirer":
+                    return self.tache("certificat", "Retour au certificat auto-signé", commande("ia-certificat", "retirer"))
+                if action == "renouveler":
+                    return self.tache("certificat", "Renouvellement du certificat", commande("ia-certificat", "renouveler"))
+                if action == "tailscale":
+                    cle_auth = str(d.get("cle_auth") or "").strip()
+                    args = ["--cle-auth", motif(cle_auth, r"tskey-[A-Za-z0-9_-]{10,200}", "Clé d'authentification Tailscale")] if cle_auth else []
+                    return self.tache("certificat", "Certificat Tailscale", commande("ia-certificat", "tailscale", *args))
+                domaine = motif(str(d.get("domaine") or "").lower(), r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", "Domaine")
+                email = motif(d.get("email"), r"[^@\s]+@[^@\s]+\.[^@\s]+", "Adresse e-mail")
+                dns = choix(d.get("dns"), ("cloudflare", "ovh"), "Fournisseur DNS")
+                ini = f"{ETC}/certbot-{dns}.ini"
+                if dns == "cloudflare" and d.get("cf_jeton"):
+                    jeton = motif(d["cf_jeton"], r"[A-Za-z0-9_-]{20,100}", "Jeton Cloudflare")
+                    contenu = "dns_cloudflare_api_token = " + jeton + "\n"
+                elif dns == "ovh" and d.get("ovh_ak"):
+                    valeurs = [("endpoint", choix(d.get("ovh_endpoint", "ovh-eu"), ("ovh-eu", "ovh-ca", "ovh-us"), "Région OVH")),
+                               ("application_key", motif(d["ovh_ak"], r"[A-Za-z0-9]{8,64}", "Application key")),
+                               ("application_secret", motif(d.get("ovh_as"), r"[A-Za-z0-9]{16,64}", "Application secret")),
+                               ("consumer_key", motif(d.get("ovh_ck"), r"[A-Za-z0-9]{16,64}", "Consumer key"))]
+                    contenu = "".join(f"dns_ovh_{k} = {v}\n" for k, v in valeurs)
+                elif os.path.isfile(ini):
+                    contenu = None   # acces deja enregistre
                 else:
-                    # Adresse d'agenda ou de base, jeton : sur l'entree standard (jamais dans la liste des processus)
-                    entree = {"type": choix(d.get("type"), ("dossier", "agenda", "base", "externe"), "Type"),
-                              "nom": str(d.get("nom") or "").strip().lower(), "ecriture": bool(d.get("ecriture")),
-                              "jeton": str(d.get("jeton") or "").strip()}
-                    entree["chemin" if entree["type"] == "dossier" else "url"] = str(d.get("valeur") or "").strip()
-                    try:
-                        r = subprocess.run(commande("ia-mcp", "ajouter", "--json", "-"), input=json.dumps(entree),
-                                           capture_output=True, text=True, timeout=30)
-                    except (OSError, subprocess.TimeoutExpired) as e:
-                        return self.json({"erreur": str(e)}, 400)
-                    if r.returncode:
-                        return self.json({"erreur": (r.stderr or r.stdout).strip().removeprefix("Erreur : ")}, 400)
-                return self.tache("mcp", "Outils MCP : application des réglages", commande("ia-mcp", "appliquer"))
+                    raise Invalide("Accès au DNS : renseignez le jeton (Cloudflare) ou les trois clés (OVH).")
+                if contenu:
+                    fd = os.open(ini + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w") as f:
+                        f.write(contenu)
+                    os.replace(ini + ".tmp", ini)
+                return self.tache("certificat", f"Certificat Let's Encrypt pour {domaine}",
+                                  commande("ia-certificat", "letsencrypt", domaine, "--email", email, "--dns", dns))
             if url.path == "/api/vpn/activer":
                 args = ["activer"]
                 adresse = str(d.get("adresse", "")).strip()
@@ -2451,6 +2469,38 @@ PAGE = """<!doctype html>
         </div>
         <small>Droits limités (par défaut) : outils d'IA-Station, journaux, état des cartes, des services et des conteneurs ; jamais ses propres droits, le mot de passe ni la double authentification de la console. Chaque action reste soumise à votre accord depuis l'application.</small>
       </div>
+      <div class="carte" id="carte-certificat">
+        <h2>Certificat HTTPS reconnu</h2>
+        <p class="discret">Supprime l'avertissement de sécurité du navigateur pour la console et l'API, sous un vrai nom. L'adresse IP et le nom .local gardent le certificat de la machine.</p>
+        <dl id="etat-certificat"></dl>
+        <form id="f-cert-tailscale" class="champs">
+          <h3>Avec Tailscale (le plus simple)</h3>
+          <small>Réseau privé gratuit : accès depuis vos appareils, partout, sans ouvrir de port. Nom obtenu : machine.votre-reseau.ts.net. Dans la console Tailscale, page DNS, activez « HTTPS Certificates ».</small>
+          <label>Clé d'authentification (facultative)<input name="cle_auth" placeholder="tskey-auth-…" autocomplete="off">
+            <small>Sans clé, un lien de connexion s'affiche dans le suivi de l'opération : ouvrez-le, puis relancez.</small></label>
+          <div class="boutons"><button class="principal">Installer Tailscale et le certificat</button></div>
+        </form>
+        <form id="f-cert-le" class="champs">
+          <h3>Avec votre nom de domaine (Let's Encrypt)</h3>
+          <small>Vérification par le DNS : aucun port à ouvrir. Faites ensuite pointer le nom vers l'adresse de la machine (DNS de la box ou du réseau, ou VPN).</small>
+          <div class="grille">
+            <label>Nom<input name="domaine" placeholder="ia.mon-entreprise.fr"></label>
+            <label>E-mail (avis d'expiration)<input name="email" type="email"></label>
+            <label>DNS géré par<select name="dns"><option value="ovh">OVH</option><option value="cloudflare">Cloudflare</option></select></label>
+          </div>
+          <div data-dns="cloudflare" hidden><label>Jeton d'API Cloudflare (droit « Zone DNS : modifier »)<input name="cf_jeton" autocomplete="off"></label></div>
+          <div data-dns="ovh" class="grille">
+            <label>Région<select name="ovh_endpoint"><option value="ovh-eu">Europe</option><option value="ovh-ca">Canada</option><option value="ovh-us">États-Unis</option></select></label>
+            <label>Application key<input name="ovh_ak" autocomplete="off"></label>
+            <label>Application secret<input name="ovh_as" autocomplete="off"></label>
+            <label>Consumer key<input name="ovh_ck" autocomplete="off"></label>
+          </div>
+          <small id="aide-cert-dns">Clés OVH : créez-les sur la page « createToken » de l'API OVH (droits GET/POST/PUT/DELETE sur /domain/zone/*). Laissez vide pour garder celles déjà enregistrées.</small>
+          <div class="boutons"><button class="principal">Obtenir le certificat</button></div>
+        </form>
+        <div class="boutons"><button type="button" id="cert-renouveler" hidden>Renouveler maintenant</button>
+          <button type="button" id="cert-retirer" hidden>Revenir au certificat de la machine</button></div>
+      </div>
       <div class="carte" id="carte-vpn">
         <h2>Accès à distance (VPN)</h2>
         <p class="discret">WireGuard : depuis l'extérieur, votre téléphone ou votre portable rejoint la machine comme s'il était sur place (console, Open WebUI, API, SSH), sans rien exposer d'autre sur Internet. Une fois sur votre box : rediriger le port UDP vers cette machine.</p>
@@ -2920,8 +2970,8 @@ async function chargerConfig() {
   afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
   afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel);
-  afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie); afficherLora(c.lora);
-  afficherVpn(c.vpn, c.vpn_appareils || []); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
+  afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie);
+  afficherVpn(c.vpn, c.vpn_appareils || []); afficherCertificat(c.certificat); afficher2fa(c.deux_facteurs); afficherClaude(c.claude_distance); afficherWebhooks(c);
   $('#f-onduleur').delai.value = c.station.IA_ONDULEUR_DELAI || 5;
   $('#etat-cle').textContent = c.cloud.cle ? 'Clé configurée (' + c.cloud.cle + ').' : 'Aucune clé : le cloud est désactivé.';
 }
@@ -3768,6 +3818,35 @@ function montrerQrVpn(nom, qr) {
   $('#vpn-qr-titre').textContent = `QR code de « ${nom} » : scannez-le dans l'application WireGuard`;
   $('#vpn-qr-image').src = 'data:image/svg+xml;base64,' + qr; $('#vpn-qr').hidden = false;
 }
+function afficherCertificat(c) {
+  const actif = c && c.source;
+  $('#cert-retirer').hidden = $('#cert-renouveler').hidden = !actif;
+  if (!c) { dl($('#etat-certificat'), [['État', 'inconnu (ia-certificat absent ?)', 'etat-att']]); return; }
+  const lignes = actif ? [['Certificat', `${c.source === 'tailscale' ? 'Tailscale' : 'Let\'s Encrypt'} · ${c.domaine}`, 'etat-ok'],
+      ['Valable', `jusqu'au ${c.expire} (${c.jours_restants} jours), renouvelé automatiquement`, c.jours_restants != null && c.jours_restants < 15 ? 'etat-att' : ''],
+      ['Console', `https://${c.domaine}:8443`], ['API', `https://${c.domaine}/v1`]]
+    : [['Certificat', 'celui de la machine (auto-signé) : le navigateur affiche un avertissement', 'etat-att']];
+  if (c.tailscale && c.tailscale.etat) lignes.push(['Tailscale', c.tailscale.etat === 'Running' ? `connecté (${c.tailscale.nom})` : c.tailscale.etat,
+    c.tailscale.etat === 'Running' ? 'etat-ok' : 'etat-att']);
+  if (c.tailscale && c.tailscale.lien) lignes.push(['Connexion Tailscale', c.tailscale.lien, 'etat-att']);
+  dl($('#etat-certificat'), lignes);
+  const f = $('#f-cert-le');
+  if (c.source === 'letsencrypt') { f.domaine.value = c.domaine; f.email.value = c.email; f.dns.value = c.dns || 'ovh'; majCertDns(); }
+}
+function majCertDns() { const t = $('#f-cert-le').dns.value;
+  document.querySelectorAll('#f-cert-le [data-dns]').forEach(e => e.hidden = e.dataset.dns !== t);
+  $('#aide-cert-dns').textContent = t === 'ovh' ? 'Clés OVH : créez-les sur la page « createToken » de l\'API OVH (droits GET/POST/PUT/DELETE sur /domain/zone/*). Laissez vide pour garder celles déjà enregistrées.'
+    : 'Jeton Cloudflare : Mon profil, Jetons d\'API, modèle « Modifier la zone DNS ». Laissez vide pour garder celui déjà enregistré.'; }
+$('#f-cert-le').dns.onchange = majCertDns;
+$('#f-cert-tailscale').addEventListener('submit', e => { e.preventDefault();
+  lancerTache(api('/api/certificat-public', {action: 'tailscale', cle_auth: e.target.cle_auth.value})); e.target.cle_auth.value = ''; });
+$('#f-cert-le').addEventListener('submit', e => { e.preventDefault(); const f = e.target, d = {action: 'letsencrypt'};
+  for (const n of ['domaine', 'email', 'dns', 'cf_jeton', 'ovh_endpoint', 'ovh_ak', 'ovh_as', 'ovh_ck']) d[n] = f[n].value;
+  lancerTache(api('/api/certificat-public', d)); ['cf_jeton', 'ovh_ak', 'ovh_as', 'ovh_ck'].forEach(n => f[n].value = ''); });
+$('#cert-renouveler').onclick = () => lancerTache(api('/api/certificat-public', {action: 'renouveler'}));
+$('#cert-retirer').onclick = () => { if (confirm('Revenir au seul certificat de la machine (avertissement du navigateur) ?'))
+  lancerTache(api('/api/certificat-public', {action: 'retirer'})); };
+
 function afficherVpn(v, appareils) {
   if (!v) return;
   const f = $('#f-vpn');
@@ -4050,6 +4129,11 @@ def main():
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(cert, cle)
+        public = contexte_public()
+        if public:
+            # Certificat reconnu (ia-certificat) pour son nom ; l'auto-signe reste pour l'adresse IP et .local
+            domaine, ctx_public = public
+            ctx.sni_callback = lambda sock, nom, _ctx: setattr(sock, "context", ctx_public) if (nom or "").lower() == domaine else None
         serveur.socket = ctx.wrap_socket(serveur.socket, server_side=True)
         protocole = "https"
     print(f"Console IA-Station : {protocole}://{adresse}:{port}", flush=True)

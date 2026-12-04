@@ -30,6 +30,7 @@ Un modèle open source tourne en local avec **vLLM** ou **SGLang** (au choix, co
 | Exécution du code | Bac à sable Jupyter (Python, pandas, graphiques, Excel), sans accès au réseau ni à la machine. |
 | Sauvegarde automatique | Chaque nuit, chiffrée, vers un disque USB, un NAS (SMB), un serveur SFTP ou un stockage S3, avec rotation et alerte. |
 | Accès à distance | VPN WireGuard : téléphone et portable rejoignent la machine depuis l'extérieur (QR code par appareil). |
+| Certificat reconnu (option) | Tailscale ou Let's Encrypt : plus d'avertissement du navigateur pour la console et l'API. |
 | Sécurité de la console | Double authentification (code à 6 chiffres) et journal des actions d'administration. |
 | Qualité et consommation | Évaluation automatique des réponses en français ; réglage de la limite de puissance des cartes. |
 | Deux modèles (option) | Un modèle par carte, par exemple discussion et code, servis en même temps. |
@@ -400,6 +401,40 @@ sudo ia-parefeu etat
 ```
 ```bash
 sudo ia-parefeu desactiver
+```
+
+## Certificat HTTPS reconnu
+
+Par défaut, la console et l'API utilisent un certificat créé par la machine, et le navigateur affiche un avertissement. Pour un certificat reconnu par tous les navigateurs : console, onglet « Sécurité & alertes », carte « Certificat HTTPS reconnu ». Deux façons :
+
+| | Tailscale | Let's Encrypt (votre domaine) |
+|---|---|---|
+| Nom | `machine.votre-reseau.ts.net` | `ia.mon-entreprise.fr` |
+| Il faut | un compte Tailscale (gratuit) | un domaine dont le DNS est chez OVH ou Cloudflare |
+| Port à ouvrir | aucun | aucun (vérification par le DNS) |
+| En plus | accès à distance depuis vos appareils, partout | le nom doit pointer vers la machine (DNS de la box ou du réseau) |
+
+**Tailscale** : dans la console d'administration Tailscale, page DNS, activez « HTTPS Certificates ». Sans clé d'authentification, un lien de connexion s'affiche : ouvrez-le, puis relancez.
+
+**Let's Encrypt** : il faut un accès à la zone DNS.
+- OVH : clés « application key », « application secret » et « consumer key », créées sur la page `createToken` de l'API OVH, avec les droits GET, POST, PUT et DELETE sur `/domain/zone/*`.
+- Cloudflare : un jeton d'API avec le droit « Zone DNS : modifier ».
+
+Ces accès sont gardés dans `/etc/ia/certbot-ovh.ini` ou `/etc/ia/certbot-cloudflare.ini`, lisibles par root seulement.
+
+Le certificat reconnu sert pour son nom seulement : la console à `https://<nom>:8443` et l'API à `https://<nom>/v1`. L'adresse IP et `<machine>.local` gardent le certificat de la machine. Le renouvellement est automatique ; une alerte part si le certificat expire dans moins de 10 jours.
+
+```bash
+sudo ia-certificat etat
+```
+```bash
+sudo ia-certificat tailscale
+```
+```bash
+sudo ia-certificat letsencrypt ia.mon-entreprise.fr --email moi@mon-entreprise.fr --dns ovh
+```
+```bash
+sudo ia-certificat retirer
 ```
 
 ## Accès à distance (VPN)

@@ -129,6 +129,7 @@ cmd "Materiel et pilotes" "$BIN/ia-materiel" etat
 cmd "Sante des disques (SMART)" "$BIN/ia-disques" etat
 cmd "Prise en main a distance (Claude)" "$BIN/ia-claude-distance" etat
 cmd "Reseau (adresse, mode, nom .local)" "$BIN/ia-reseau" etat
+cmd "Images (ComfyUI)" sh -c "\"$BIN/ia-images\" etat; docker logs --tail 30 ia-images 2>&1"
 cmd "Services actifs (ia-audit)" "$BIN/ia-audit"
 cmd "Webhooks" "$BIN/ia-webhooks" liste
 cmd "Webhooks : derniers envois" "$BIN/ia-webhooks" journal -n 15
@@ -149,7 +150,7 @@ journal maj-vllm -u ia-maj-vllm -n 1000
 journal alertes -u ia-alertes -n 500
 journal avertissements -b -p warning -n 3000
 journal demarrage-precedent -b -1 -p err -n 1000
-for c in ia-embeddings ia-reranker ia-voix ia-docling ia-recherche ia-code open-webui; do fichier "journaux/$c.log" sh -c "docker logs --tail 1000 $c"; done
+for c in ia-embeddings ia-reranker ia-voix ia-docling ia-recherche ia-code ia-images open-webui; do fichier "journaux/$c.log" sh -c "docker logs --tail 1000 $c"; done
 fichier journaux/installation.log tail -n 3000 /var/log/ia-station.log
 fichier journaux/nginx-erreurs.log tail -n 1000 /var/log/nginx/error.log
 fichier journaux/kern-dmesg.log dmesg -T

@@ -79,6 +79,7 @@ case "${1:-}" in
     verrou_moteur || { echo "Une autre operation sur le moteur est en cours." >&2; exit 1; }
     CARTES=${IA_NB_CARTES:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU' || echo 0)}
     [ "$CARTES" -ge 2 ] || { echo "Il faut deux cartes graphiques." >&2; exit 1; }
+    grep -q '^IA_IMAGES="oui"' "$STATION" 2>/dev/null && { echo "La generation d'images occupe deja la seconde carte : desactivez-la d'abord (ia-images desactiver)." >&2; exit 1; }
     # shellcheck source=/dev/null
     . "$CONF"
     [ "${VLLM_MOTEUR:-vllm}" = vllm ] || { echo "Le mode deux modeles fonctionne avec vLLM : repassez d'abord le moteur principal sur vLLM." >&2; exit 1; }

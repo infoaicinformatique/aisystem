@@ -321,6 +321,7 @@ ACTIONS = {
     "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
     "rapport_apercu": ("Rapport de la semaine (aperçu)", commande("ia-rapport", "apercu")),
     "rapport_envoyer": ("Envoi du rapport de la semaine", commande("ia-rapport", "envoyer")),
+    "disques_test": ("Autotest court des disques (SMART)", commande("ia-disques", "test", "court")),
 }
 
 
@@ -724,6 +725,7 @@ def configuration():
         "diagnostics": liste_diagnostics(),
         "sauvegarde_auto": config_sauvegarde_auto(),
         "materiel": json_outil("ia-materiel", "etat", "--json", timeout=30),
+        "disques": json_outil("ia-disques", "etat", "--json", "--cache", "600", timeout=60),
         "claude_distance": json_outil("ia-claude-distance", "etat", "--json", timeout=30),
         "evaluations": json_outil("ia-evaluer", "--historique", "--json") or [],
         "vpn": json_outil("ia-vpn", "etat", "--json", timeout=20),
@@ -1741,6 +1743,9 @@ PAGE = """<!doctype html>
         <div class="carte"><h2>Système</h2><dl id="systeme"></dl></div>
         <div class="carte"><h2>Mises à jour</h2><dl id="resume-maj"></dl>
           <div class="boutons"><button data-onglet-lien="maj">Gérer les mises à jour</button></div></div>
+        <div class="carte"><h2>Disques</h2><dl id="etat-disques"></dl>
+          <p class="discret">Santé lue toutes les 30 minutes (SMART) ; une alerte part dès qu'un disque se dégrade.</p>
+          <div class="boutons"><button data-action="disques_test" data-confirmer="Lancer l'autotest court (2 minutes environ) de chaque disque ? Le résultat apparaît ici à la lecture suivante.">Autotest court</button></div></div>
       </div>
       <div class="carte"><h2>Statistiques</h2>
         <p class="discret">Historique et graphiques Grafana : débit en tokens/s, latences, requêtes, cache, températures, consommation, mémoire des cartes, processeur, réseau. 90 jours conservés.</p>
@@ -3310,6 +3315,22 @@ function afficherMateriel(m) {
   if ((m.firmwares_manquants || []).length) lignes.push(['Firmwares manquants', m.firmwares_manquants.join(' ; '), 'etat-ko']);
   dl($('#etat-materiel'), lignes);
   $('#lien-asrock').href = m.page_asrock;
+}
+
+function afficherDisques(d) {
+  if (!d) return;
+  if (!d.disponible) { dl($('#etat-disques'), [['SMART', d.message || 'indisponible', 'etat-att']]); return; }
+  const rang = {critique: 3, alerte: 2, info: 1};
+  dl($('#etat-disques'), d.disques.flatMap(x => {
+    const pire = Math.max(0, ...(x.problemes || []).map(p => rang[p.gravite] || 0));
+    const infos = [`${x.capacite_go} Go ${x.type.toUpperCase()}`];
+    if (x.usure != null) infos.push(`usure ${x.usure} %`);
+    if (x.temperature != null) infos.push(`${x.temperature} °C`);
+    if (x.ecrit_to != null) infos.push(`${x.ecrit_to} To écrits`);
+    const sante = x.smart_ok === false ? 'EN ÉCHEC' : pire >= 2 ? 'à surveiller' : 'bon état';
+    return [[`${x.disque}`, `${x.modele} : ${sante} (${infos.join(', ')})`, pire >= 3 || x.smart_ok === false ? 'etat-ko' : pire === 2 ? 'etat-att' : 'etat-ok'],
+      ...(x.problemes || []).map(p => ['', p.texte, p.gravite === 'info' ? '' : p.gravite === 'alerte' ? 'etat-att' : 'etat-ko'])];
+  }));
 }
 
 $('#f-materiel-maj').addEventListener('submit', e => { e.preventDefault(); const f = e.target;

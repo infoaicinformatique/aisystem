@@ -500,7 +500,7 @@ fi
 
 # ------------------------------------------------------------------ Docker + NVIDIA Container Toolkit
 etape "Docker et NVIDIA Container Toolkit"
-run apt-get install -y -q docker.io
+run apt-get install -y -q docker.io docker-buildx
 run systemctl enable --now docker
 run usermod -aG docker "$UTIL"
 if [ "$DRY" = 1 ]; then note "[simulation] ajout du depot nvidia-container-toolkit"

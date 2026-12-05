@@ -384,12 +384,35 @@ def nettoyer_fichiers(garder):
 
 
 # ------------------------------------------------------------------------- image et conteneur
+def buildkit_disponible():
+    try:
+        return subprocess.run(["docker", "buildx", "version"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def assurer_buildkit():
+    """Le paquet Ubuntu docker.io est livre sans buildx : « docker build » retombe alors sur l'ancien
+    constructeur, qui ne connait pas --progress. On installe docker-buildx si possible."""
+    if buildkit_disponible():
+        return True
+    if os.geteuid() == 0 and shutil.which("apt-get"):
+        dire("Installation du composant docker-buildx (constructeur BuildKit de Docker)...")
+        r = subprocess.run(["apt-get", "install", "-y", "-q", "docker-buildx"], capture_output=True, text=True,
+                           timeout=900, env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+        if r.returncode:
+            dire("ATTENTION : docker-buildx non installe (" + (r.stderr or r.stdout or "").strip()[-300:]
+                 + ") ; construction avec l'ancien constructeur de Docker.")
+    return buildkit_disponible()
+
+
 def construire(forcer=False):
     if not forcer and executer("docker", "image", "inspect", IMAGE, check=False).strip() not in ("", "[]"):
         return
     dockerfile = os.path.join(LIB, "comfyui.Dockerfile")
     dire(f"Construction de ComfyUI {COMFYUI_VERSION} (PyTorch pour CUDA 13 ; la premiere fois : environ 10 Go, quelques minutes)...")
-    executer("docker", "build", *(["--pull"] if forcer else []), "--progress", "plain", "-f", dockerfile,
+    progression = ["--progress", "plain"] if assurer_buildkit() else []
+    executer("docker", "build", *(["--pull"] if forcer else []), *progression, "-f", dockerfile,
              "--build-arg", f"COMFYUI_VERSION={COMFYUI_VERSION}", "-t", IMAGE, os.path.dirname(dockerfile),
              timeout=3600, sortie=False)
 

@@ -1229,6 +1229,8 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.json({**configuration(), "client": self.client_address[0]})
         if url.path == "/api/tache":
             return self.json(TACHES.etat(int((q.get("depuis") or ["0"])[0] or 0)))
+        if url.path == "/api/combinaisons":
+            return self.json(json_outil("ia-combinaisons", "--json", timeout=150) or {"combinaisons": []})
         if url.path == "/api/lora":
             return self.json(json_outil("ia-lora", "etat", "--json", timeout=20) or {})
         if url.path == "/api/sauvegarde/fichier":
@@ -1507,6 +1509,9 @@ class Console(http.server.BaseHTTPRequestHandler):
             if url.path == "/api/onduleur/desactiver":
                 code, sortie, erreurs = lancer_outil("ia-onduleur", "desactiver")
                 return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+            if url.path == "/api/combinaison":
+                ident = motif(d.get("id"), r"[a-z0-9._-]{1,80}", "Combinaison")
+                return self.tache("combinaison", "Combinaison de modèles", commande("ia-combinaisons", "appliquer", ident))
             if url.path == "/api/config/prereglage":
                 depot = motif(d.get("depot"), r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", "Modèle")
                 nom = choix(d.get("nom"), ("equilibre", "reactivite", "debit", "long"), "Préréglage")
@@ -2070,6 +2075,11 @@ PAGE = """<!doctype html>
     </section>
 
     <section id="modele" class="onglet" hidden>
+      <div class="carte">
+        <h2>Combinaisons de modèles</h2>
+        <p class="discret">Ce que chaque combinaison met sur les deux cartes (texte, images, documents), avec le contexte qu'elle permet. Estimations fondées sur les démarrages réels quand il y en a ; la bascule rend le modèle de texte indisponible quelques minutes.</p>
+        <div id="combinaisons" class="combinaisons"><p class="discret">Calcul en cours…</p></div>
+      </div>
       <div class="carte">
         <h2>Gestion des modèles</h2>
         <div id="disque-modeles"></div>
@@ -2901,6 +2911,15 @@ label.en-ligne{display:flex;align-items:center;gap:8px;margin:0;font-weight:400;
 .occ-legende{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12px;color:var(--discret);margin:0 0 10px}
 .occ-legende i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
 @media (prefers-reduced-motion:reduce){.occ span{transition:none}}
+.combinaisons{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,380px),1fr));gap:12px}
+.combi{border:1px solid var(--bord);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:6px}
+.combi.actuelle{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.combi h3{margin:0;font-size:15px}.combi p{margin:0;font-size:13px}
+.combi .ligne-carte{display:grid;grid-template-columns:3.2em minmax(0,1fr);align-items:center;gap:8px;font-size:12px;color:var(--discret)}
+.combi .ligne-carte .occ{margin:0;height:24px}
+.combi .chiffres{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px}.combi .chiffres b{font-weight:600}
+.combi button{align-self:flex-start;margin-top:4px}
+.badge-actuelle{font-size:12px;font-weight:600;color:var(--accent);margin-left:6px}
 .gpu dl{margin-top:6px}.etat-ok{color:var(--ok);font-weight:600}.etat-ko{color:var(--danger);font-weight:600}.etat-att{color:var(--attention);font-weight:600}
 .journal-court{background:#0f172a;color:#cbd5e1;font-size:12px;padding:10px;border-radius:8px;overflow-x:auto;white-space:pre-wrap;max-height:220px;margin:10px 0 0}
 #demarrage-moteur{margin-top:10px}
@@ -2978,6 +2997,7 @@ function ouvrirOnglet(nom) {
   $$('.onglet').forEach(s => s.hidden = s.id !== nom);
   $$('#onglets button').forEach(b => b.classList.toggle('actif', b.dataset.onglet === nom));
   if (nom === 'journaux') chargerJournal();
+  if (nom === 'modele') chargerCombinaisons();
 }
 $$('#onglets button').forEach(b => b.onclick = () => ouvrirOnglet(b.dataset.onglet));
 document.addEventListener('click', e => { const l = e.target.closest('[data-onglet-lien]'); if (l) ouvrirOnglet(l.dataset.ongletLien); });
@@ -3008,6 +3028,47 @@ function occupation(x) {
   const e = document.createElement('span'); e.textContent = `Libre ${(libre / 1024).toFixed(1).replace('.', ',')} Go`; leg.append(e);
   boite.append(barre, leg);
   return boite;
+}
+
+// ---------------------------------------------------------------- combinaisons de modeles
+async function chargerCombinaisons() {
+  const zone = $('#combinaisons');
+  let d; try { d = await api('/api/combinaisons'); } catch (err) { zone.textContent = 'Indisponible : ' + err.message; return; }
+  const liste = d.combinaisons || [];
+  if (!liste.length) { zone.innerHTML = ''; const p = document.createElement('p'); p.className = 'discret';
+    p.textContent = d.remarque || 'Aucune combinaison possible avec les modèles installés.'; zone.append(p); return; }
+  const total = Math.min(...(d.cartes_mio || [32768]));
+  const nb = n => Math.round(n).toLocaleString('fr-FR');
+  zone.replaceChildren(...liste.map(c => {
+    const el = document.createElement('div'); el.className = 'combi' + (c.actuelle ? ' actuelle' : '');
+    const h = document.createElement('h3'); h.textContent = c.titre;
+    if (c.actuelle) { const b = document.createElement('span'); b.className = 'badge-actuelle'; b.textContent = 'en place'; h.append(b); }
+    const p = document.createElement('p'); p.className = 'discret'; p.textContent = c.description;
+    el.append(h, p);
+    c.cartes.forEach((blocs, i) => {
+      const l = document.createElement('div'); l.className = 'ligne-carte';
+      const t = document.createElement('span'); t.textContent = 'GPU ' + i;
+      l.append(t, occupation({memoire_totale: total, occupation: blocs}).firstChild);
+      el.append(l);
+    });
+    const ch = document.createElement('div'); ch.className = 'chiffres';
+    for (const [k, v] of [['Contexte', nb(c.contexte) + ' tokens'], ['Cache', nb(c.tokens) + ' tokens'],
+                          ['Conversations pleines', Math.floor(c.tokens / c.contexte)],
+                          ['Images', c.images.length ? c.images.length + ' modèle(s)' : 'non'],
+                          ['Estimation', c.origine === 'mesure' ? 'mesurée' : 'calculée']]) {
+      const s = document.createElement('span'); s.append(k + ' : '); const b = document.createElement('b'); b.textContent = v; s.append(b); ch.append(s);
+    }
+    el.append(ch);
+    const bouton = document.createElement('button'); bouton.type = 'button';
+    bouton.textContent = c.actuelle ? 'En place' : 'Appliquer'; bouton.disabled = c.actuelle;
+    if (!c.actuelle) bouton.className = 'principal';
+    bouton.onclick = () => {
+      if (!confirm(`Basculer sur « ${c.titre} » ? Le modèle de texte sera indisponible quelques minutes.`)) return;
+      lancerTache(api('/api/combinaison', {id: c.id}));
+    };
+    el.append(bouton);
+    return el;
+  }));
 }
 
 // ---------------------------------------------------------------- etat

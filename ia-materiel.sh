@@ -146,10 +146,13 @@ bloquer_nouveau() { # le pilote libre « nouveau » ne doit jamais prendre les c
 }
 
 fwupd_temporaire() { # fwupd est masque par ia-optimiser (service inutile en temps normal)
+  # fwupd reveille upower par D-Bus (etat de la batterie) : on l'arrete ensuite s'il ne tournait pas avant
+  local upower_avant; upower_avant=$(systemctl is-active upower.service 2>/dev/null)
   systemctl unmask fwupd.service >/dev/null 2>&1 || true
   "$@"; local c=$?
   systemctl stop fwupd.service >/dev/null 2>&1 || true
   systemctl mask fwupd.service >/dev/null 2>&1 || true
+  [ "$upower_avant" = active ] || systemctl stop upower.service >/dev/null 2>&1 || true
   return $c
 }
 verifier() {

@@ -4,7 +4,7 @@ dans l'interface ComfyUI elle-meme.
 
   ia-images etat [--json]                       etat, place sur les cartes, modeles installes
   ia-images catalogue [--json]                  modeles d'images proposes
-  ia-images activer [--place carte|partage] [--modeles a,b] [--interface oui|non]
+  ia-images activer [--place carte|partage] [--modeles a,b] [--interface oui|non] [--memoire GO]
                                                 installe et demarre ComfyUI, regle Open WebUI
   ia-images desactiver                          arrete ComfyUI et rend la carte au modele de texte
   ia-images modele ajouter|retirer NOM          ajoute ou retire un modele d'images
@@ -16,7 +16,9 @@ Deux places possibles :
   carte    la seconde carte entiere pour les images (recommande) ; le modele de texte passe sur la
            premiere carte, il doit donc y tenir (32 Go : profils « rapide », 4 bits, MoE) ;
   partage  le modele de texte garde les deux cartes mais laisse de la place sur chacune
-           (IA_IMAGES_MEMOIRE, 14 Go par defaut) ; seuls les modeles « legers » sont utilisables.
+           (IA_IMAGES_MEMOIRE ou --memoire, 14 Go par defaut) ; seuls les modeles « legers » sont
+           utilisables. Avant de toucher au moteur, ia-images verifie que le modele de texte garde
+           assez de place et indique, sinon, la memoire maximale possible pour les images.
 Si le modele de texte ne redemarre pas avec la nouvelle place, la configuration d'avant revient.
 
 Modeles (tous sous licence Apache 2.0, utilisables commercialement) : Z-Image Turbo (rapide,
@@ -302,6 +304,45 @@ def verrou():
     except OSError:
         raise Erreur("Une autre operation sur le moteur est en cours (reglage, mise a jour...) : reessayez apres.")
     return f
+
+
+# Cache KV minimal laisse au modele de texte en place « partage ». Large : l'estimation des poids ne compte ni
+# les brouillons de decodage speculatif (DFlash : ~2 Go par carte) ni l'encodeur d'images.
+KV_MINIMUM_MIO = 4096
+
+
+def part_documents_mio(total):
+    """Memoire par carte laissee aux embeddings et au reranker (IA_RAG_GPU=oui), comme ia-vllm-lancer."""
+    s = lire_conf(STATION)
+    if s.get("IA_RAG", "oui") == "non" or s.get("IA_RAG_GPU") != "oui":
+        return 0
+    go = int(s["IA_RAG_GPU_GO"]) if s.get("IA_RAG_GPU_GO", "").isdigit() else 3
+    return go * 1024 * (2 if nb_cartes() < 2 else 1)
+
+
+def memoire_images_max_mio():
+    """Memoire par carte que la place « partage » peut donner aux images sans empecher le modele de texte
+    de demarrer : (memoire du moteur avant les images) - (embeddings sur les cartes) - (poids, activations
+    et cache KV minimal du modele). None si l'estimation est impossible (on laisse alors faire l'essai)."""
+    v = lire_conf(VLLM_CONF)
+    avant = v.get("VLLM_IMAGES_AVANT") or ";".join([v.get("VLLM_GPUS", "all"), v.get("VLLM_TP", "2"),
+                                                    v.get("VLLM_REPARTITION", "tp"), v.get("VLLM_GPU_MEM", "0.92")])
+    _, _, rep, mem = (avant.split(";") + ["", "", "", ""])[:4]
+    if TEST:
+        besoin = int(os.environ["IA_TEST_BESOIN_MIO"]) if os.environ.get("IA_TEST_BESOIN_MIO") else None
+    else:
+        try:
+            inv = json.loads(executer(f"{BIN}/ia-prereglages", "--json", timeout=120) or "{}")
+        except (Erreur, ValueError, OSError, subprocess.TimeoutExpired):
+            return None
+        modele = v.get("VLLM_MODELE", "")
+        m = next((x for x in inv.get("modeles", []) if x.get("depot") == modele), None)
+        besoin = ((m or {}).get("besoin_carte_mio") or {}).get(rep or "tp")
+    if not besoin:
+        return None
+    total = memoire_carte_mio()
+    # ia-images arrondit la part du moteur au centieme inferieur : 1 % de marge
+    return int(total * (float(mem or 0.92) - 0.01)) - part_documents_mio(total) - besoin - KV_MINIMUM_MIO
 
 
 def principal_tient_sur_une_carte():
@@ -675,6 +716,21 @@ def verifier_place(r):
     if refuses:
         raise Erreur(f"En place « partage », seuls les modeles legers sont possibles : retirez {', '.join(refuses)} "
                      "ou choisissez la place « carte ».")
+    if r["place"] == "partage":
+        maximum = memoire_images_max_mio()
+        if maximum is not None and r["memoire"] * 1024 > maximum:
+            modele = lire_conf(VLLM_CONF).get("VLLM_MODELE", "?")
+            if maximum >= 4096:
+                conseil = f"relancez avec « --memoire {maximum // 1024} » (images plus lentes)"
+            else:
+                conseil = ("la place « partage » n'est pas possible avec ce modele : prenez un modele de texte plus "
+                           "petit (4 bits, sur une carte) et la place « carte »")
+                documents = part_documents_mio(memoire_carte_mio())
+                if documents and maximum + documents >= 4096:
+                    conseil = (f"remettez les embeddings sur le processeur (sudo ia-services rag-gpu non) : "
+                               f"{(maximum + documents) // 1024} Go deviendraient possibles pour les images ; sinon " + conseil)
+            raise Erreur(f"Le modele de texte ({modele}) ne garderait pas assez de place : {r['memoire']} Go demandes "
+                         f"pour les images, {max(0, maximum) // 1024} Go au plus sur chaque carte ; {conseil}.")
 
 
 def demarrer(r):
@@ -709,13 +765,17 @@ def activer(args):
             raise Erreur(f"Modele inconnu : {', '.join(inconnus) or '(aucun)'} (ia-images catalogue).")
     if "--interface" in options:
         r["interface"] = options["--interface"] == "oui"
+    if "--memoire" in options:
+        if not options["--memoire"].isdigit() or not 2 <= int(options["--memoire"]) <= 30:
+            raise Erreur("Memoire des images : un nombre de Go entre 2 et 30.")
+        r["memoire"] = int(options["--memoire"])
     verifier_place(r)
     v = verrou()
     dire(f"Images : ComfyUI {COMFYUI_VERSION}, place « {r['place']} », modeles : {', '.join(CATALOGUE[m]['nom'] for m in r['modeles'])}.")
     sauvegarde = open(VLLM_CONF).read() if os.path.exists(VLLM_CONF) else None
     station_avant = open(STATION).read() if os.path.exists(STATION) else ""
     fixer(STATION, {"IA_IMAGES": "oui", "IA_IMAGES_PLACE": r["place"], "IA_IMAGES_MODELES": " ".join(r["modeles"]),
-                    "IA_IMAGES_INTERFACE": "oui" if r["interface"] else "non"})
+                    "IA_IMAGES_INTERFACE": "oui" if r["interface"] else "non", "IA_IMAGES_MEMOIRE": str(r["memoire"])})
     r["actif"] = True
     try:
         demarrer(r)

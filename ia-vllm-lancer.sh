@@ -12,7 +12,7 @@ set -euo pipefail
 # Second modele (option « deux modeles », service vllm2) : ses reglages s'ajoutent a ceux du principal
 # (meme image, memes mises a jour) et le placent sur la seconde carte, port 8001.
 # Image et options propres au modele principal (ia-prereglages) : pas transmises au second modele
-if [ -n "${IA_VLLM_INSTANCE:-}" ]; then unset VLLM_IMAGE_MODELE VLLM_MTP_INDEX_PARTAGE; fi
+if [ -n "${IA_VLLM_INSTANCE:-}" ]; then unset VLLM_IMAGE_MODELE VLLM_IMAGE_MODELE_POUR VLLM_MTP_INDEX_PARTAGE; fi
 # shellcheck source=/dev/null
 [ -n "${IA_VLLM_INSTANCE:-}" ] && . "$IA_VLLM_INSTANCE"
 MOTEUR=${VLLM_MOTEUR:-vllm}
@@ -123,7 +123,9 @@ case "$SPEC" in
   ngram)  OPTS+=(--speculative-config "{\"method\":\"ngram\",\"num_speculative_tokens\":$N,\"prompt_lookup_max\":4}") ;;
   eagle3|dflash) OPTS+=(--speculative-config "{\"method\":\"$SPEC\",\"model\":\"$BROUILLON\",\"num_speculative_tokens\":$N}") ;;
   mtp)    # Qwen 4 : l'index de l'attention creuse est partage entre les etapes MTP (recette vLLM)
-          PARTAGE=""; [ "${VLLM_MTP_INDEX_PARTAGE:-}" = oui ] && PARTAGE=',"index_share_for_mtp_iteration":true'
+          PARTAGE=""
+          [ "${VLLM_MTP_INDEX_PARTAGE:-}" = oui ] && { [ -z "${VLLM_IMAGE_MODELE_POUR:-}" ] || [ "$VLLM_IMAGE_MODELE_POUR" = "$VLLM_MODELE" ]; } \
+            && PARTAGE=',"index_share_for_mtp_iteration":true'
           OPTS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$N$PARTAGE}") ;;
 esac
 # Ordonnancement asynchrone : actif par defaut depuis vLLM 0.14 ; « non » le coupe
@@ -179,9 +181,14 @@ fi
 # Image : celle de vLLM (VLLM_IMAGE, mises a jour par ia-maj-vllm), sauf pour un modele qui demande
 # une image publiee pour lui (VLLM_IMAGE_MODELE, fixe par ia-prereglages ; ex. vllm/vllm-openai:qwen4).
 IMAGE=$VLLM_IMAGE
-if [ -n "${VLLM_IMAGE_MODELE:-}" ]; then
+# VLLM_IMAGE_MODELE_POUR vide : reglage ecrit avant l'ajout de cette cle, on le suit comme avant
+POUR_CE_MODELE=non
+[ -z "${VLLM_IMAGE_MODELE_POUR:-}" ] || [ "$VLLM_IMAGE_MODELE_POUR" = "$VLLM_MODELE" ] && POUR_CE_MODELE=oui
+if [ -n "${VLLM_IMAGE_MODELE:-}" ] && [ "$POUR_CE_MODELE" = oui ]; then
   IMAGE=$VLLM_IMAGE_MODELE
   echo "Image propre au modele : $IMAGE (au lieu de $VLLM_IMAGE)." >&2
+elif [ -n "${VLLM_IMAGE_MODELE:-}" ]; then
+  echo "Image $VLLM_IMAGE_MODELE ignoree : prevue pour ${VLLM_IMAGE_MODELE_POUR:-un autre modele}, pas pour $VLLM_MODELE." >&2
 fi
 
 # NCCL_P2P_DISABLE=1 et --disable-custom-all-reduce : les RTX 5090 (cartes grand public)

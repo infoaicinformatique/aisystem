@@ -14,10 +14,10 @@ CONF=${IA_VLLM_CONF:-/etc/ia/vllm.conf}
 # profil|depot Hugging Face|contexte|cache KV|options vLLM|brouillon|tient sur une carte|description|decodage speculatif
 # Tous les depots ont ete verifies sur huggingface.co (publics, sans restriction d'acces, novembre 2026).
 # Les options de SGLang et les reglages fins par moteur : ia-prereglages (calcules d'apres le modele).
-PROFILS="rapide|nvidia/Qwen3.6-35B-A3B-NVFP4|32768|auto|--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_xml --quantization modelopt|incoai/Qwen3.6-35B-A3B-DFlash2|oui|Qwen 3.6 MoE 35B (3B actifs) en 4 bits natif : très rapide, tient sur une carte|dflash
+PROFILS="rapide|nvidia/Qwen3.6-35B-A3B-NVFP4|32768|auto|--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_xml --quantization modelopt --kernel-config.enable_flashinfer_autotune=false|incoai/Qwen3.6-35B-A3B-DFlash2|oui|Qwen 3.6 MoE 35B (3B actifs) en 4 bits natif : très rapide, tient sur une carte|dflash
 equilibre|Qwen/Qwen3.8-27B-FP8|32768|auto|--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_xml|incoai/Qwen3.8-27B-DFlash2|non|Qwen 3.8 27B en FP8 (2026) : la meilleure qualité pour 2 cartes, accéléré par DFlash (par défaut)|dflash
-equilibre-4bits|nvidia/Qwen3.8-27B-NVFP4|32768|auto|--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_xml --quantization modelopt|incoai/Qwen3.8-27B-DFlash2|oui|Qwen 3.8 27B en 4 bits natif RTX 50xx : plus rapide, tient sur une carte (une copie par carte)|dflash
-qualite|nvidia/Gemma-4-31B-IT-NVFP4|32768|auto|--reasoning-parser gemma4 --enable-auto-tool-choice --tool-call-parser gemma4 --quantization modelopt||non|Gemma 4 31B de Google : multilingue, comprend les images|non
+equilibre-4bits|nvidia/Qwen3.8-27B-NVFP4|32768|auto|--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_xml --quantization modelopt --kernel-config.enable_flashinfer_autotune=false|incoai/Qwen3.8-27B-DFlash2|oui|Qwen 3.8 27B en 4 bits natif RTX 50xx : plus rapide, tient sur une carte (une copie par carte)|dflash
+qualite|nvidia/Gemma-4-31B-IT-NVFP4|32768|auto|--reasoning-parser gemma4 --enable-auto-tool-choice --tool-call-parser gemma4 --quantization modelopt --kernel-config.enable_flashinfer_autotune=false||non|Gemma 4 31B de Google : multilingue, comprend les images|non
 code|Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8|65536|auto|--enable-auto-tool-choice --tool-call-parser qwen3_coder||non|Qwen3 Coder 30B : programmation et agents (appels d'outils)|non"
 
 fixer() {
@@ -78,6 +78,10 @@ fixer VLLM_LORA_MODELE ""
 fixer VLLM_MAX_LEN "$ctx"
 fixer VLLM_KV_DTYPE "$kv"
 fixer VLLM_ARGS_SUP "$opts"
+# Reglages propres a un modele ecrits par ia-prereglages (image vLLM, MTP de Qwen 4) : remis a zero
+fixer VLLM_IMAGE_MODELE ""
+fixer VLLM_IMAGE_MODELE_POUR ""
+fixer VLLM_MTP_INDEX_PARTAGE ""
 # Le decodage speculatif (DFlash, EAGLE-3) depend du modele : il suit le profil.
 # Un profil choisi revient au moteur vLLM (les reglages SGLang : ia-prereglages ou la console).
 fixer VLLM_MOTEUR vllm

@@ -376,6 +376,96 @@ def etat_gpus():
     return gpus
 
 
+# ---------------------------------------------------------------- occupation detaillee des cartes
+# Memoire de chaque processus (nvidia-smi), rattache a son conteneur ; pour vLLM, decoupage en poids et cache KV
+# d'apres son journal de demarrage (« Model loading took », « Available KV cache memory », « GPU KV cache size »).
+NOMS_CONTENEURS = {"vllm": "Moteur de texte", "vllm2": "Second modèle", "ia-embeddings": "Embeddings",
+                   "ia-reranker": "Reranker", "ia-images": "ComfyUI (images)", "ia-voix": "Voix"}
+_DEMARRAGE_MOTEUR = {}
+
+
+def conteneur_du_pid(pid, noms):
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            cgroup = f.read()
+    except OSError:
+        return None
+    m = re.search(r"docker[-/]([0-9a-f]{64})", cgroup)
+    return noms.get(m.group(1)) if m else None
+
+
+def demarrage_moteur(service):
+    """Chiffres memoire du dernier demarrage du moteur (lus une fois par demarrage)."""
+    invocation = executer(["systemctl", "show", "-p", "InvocationID", "--value", service]).strip()
+    if not invocation:
+        return {}
+    if _DEMARRAGE_MOTEUR.get(service, {}).get("invocation") == invocation and _DEMARRAGE_MOTEUR[service].get("kv_mio"):
+        return _DEMARRAGE_MOTEUR[service]
+    texte = executer(["journalctl", f"_SYSTEMD_INVOCATION_ID={invocation}", "-o", "cat", "--no-pager"], timeout=10)
+    d = {"invocation": invocation}
+    poids = [float(x) for x in re.findall(r"Model loading took ([0-9.]+) GiB", texte)]
+    kv = [float(x) for x in re.findall(r"Available KV cache memory: ([0-9.]+) GiB", texte)]
+    if poids:
+        d["poids_mio"] = max(poids) * 1024
+    if kv:
+        d["kv_mio"] = kv[-1] * 1024
+    m = re.findall(r"GPU KV cache size: ([0-9,]+) tokens", texte)
+    if m:
+        d["kv_tokens"] = sum(int(x.replace(",", "")) for x in m[-max(1, len(kv)):])
+    m = re.findall(r"Maximum concurrency for ([0-9,]+) tokens per request: ([0-9.]+)x", texte)
+    if m:
+        d["contexte"], d["concurrence"] = int(m[-1][0].replace(",", "")), sum(float(x[1]) for x in m[-max(1, len(kv)):])
+    _DEMARRAGE_MOTEUR[service] = d
+    return d
+
+
+def occupation_gpus(gpus, cache_kv):
+    """Ajoute a chaque carte la liste des blocs de memoire qui l'occupent (Mio)."""
+    uuids = {}
+    for ligne in executer(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"]).splitlines():
+        if "," in ligne:
+            i, u = [x.strip() for x in ligne.split(",", 1)]
+            uuids[u] = i
+    noms = {}
+    for ligne in executer(["docker", "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}"]).splitlines():
+        if " " in ligne:
+            cid, nom = ligne.split(" ", 1)
+            noms[cid] = nom.strip()
+    par_carte = {}
+    for ligne in executer(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory",
+                           "--format=csv,noheader,nounits"]).splitlines():
+        v = [x.strip() for x in ligne.split(",")]
+        if len(v) != 3 or nombre(v[2]) is None:
+            continue
+        par_carte.setdefault(uuids.get(v[0]), []).append((conteneur_du_pid(v[1], noms) or "autre", nombre(v[2])))
+    for g in gpus:
+        blocs = []
+        for conteneur, mio in sorted(par_carte.get(g["index"], []), key=lambda x: x[0] not in ("vllm", "vllm2")):
+            if conteneur in ("vllm", "vllm2"):
+                d = demarrage_moteur(conteneur)
+                poids, kv = min(d.get("poids_mio", 0), mio), d.get("kv_mio", 0)
+                kv = min(kv, mio - poids)
+                if poids:
+                    blocs.append({"type": "poids", "nom": "Poids du modèle", "mio": round(poids)})
+                if kv:
+                    rempli = cache_kv if conteneur == "vllm" else None
+                    blocs.append({"type": "kv", "nom": "Cache KV (contexte)", "mio": round(kv), "rempli": rempli,
+                                  "tokens": d.get("kv_tokens"), "concurrence": d.get("concurrence"), "contexte": d.get("contexte")})
+                reste = mio - poids - kv
+                if reste > 0:
+                    blocs.append({"type": "activ", "nom": "Activations, graphes CUDA" + (", brouillon" if poids else ""),
+                                  "mio": round(reste)})
+            else:
+                type_ = "images" if conteneur == "ia-images" else ("docs" if conteneur in ("ia-embeddings", "ia-reranker") else "autre")
+                blocs.append({"type": type_, "nom": NOMS_CONTENEURS.get(conteneur, conteneur), "mio": round(mio)})
+        # Ce que nvidia-smi compte en plus des processus (contexte du pilote...)
+        ecart = (g.get("memoire") or 0) - sum(b["mio"] for b in blocs)
+        if ecart > 64:
+            blocs.append({"type": "systeme", "nom": "Pilote et contextes CUDA", "mio": round(ecart)})
+        g["occupation"] = blocs
+    return gpus
+
+
 def http_local(chemin, timeout=3):
     try:
         with urllib.request.urlopen(VLLM + chemin, timeout=timeout) as r:
@@ -1128,7 +1218,8 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.json({"erreur": "non connecte"}, 401)
         q = parse_qs(url.query)
         if url.path == "/api/etat":
-            return self.json({"gpus": etat_gpus(), "vllm": etat_vllm(), "systeme": etat_systeme(),
+            vllm = etat_vllm()
+            return self.json({"gpus": occupation_gpus(etat_gpus(), vllm.get("cache_kv")), "vllm": vllm, "systeme": etat_systeme(),
                               "maj": etat_maj(), "recette": etat_recette(), "instantane": etat_instantane(),
                               "installation": etat_installation(),
                               "alertes": etat_alertes(), "telechargements": etat_telechargements(),
@@ -2801,6 +2892,15 @@ button.petit{padding:4px 10px}button:disabled{opacity:.5;cursor:wait}
 label.en-ligne{display:flex;align-items:center;gap:8px;margin:0;font-weight:400;flex-wrap:wrap}label.en-ligne input{width:5.5em;margin:0;flex:0 0 auto}.profil .details{display:block;margin-top:6px;font-size:12.5px}
 .profil .applique{color:var(--ok);font-weight:600}.installe .lien{padding:0;font-size:13px;text-decoration:underline;cursor:pointer}
 .jauge{height:8px;border-radius:4px;background:var(--fond);overflow:hidden;margin:4px 0 10px}.jauge i{display:block;height:100%;background:var(--accent)}
+.occ{display:flex;height:30px;border-radius:6px;overflow:hidden;border:1px solid var(--bord);background:var(--fond);margin:6px 0 4px}
+.occ span{position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;white-space:nowrap;font-size:12px;font-weight:600;color:#fff;transition:flex-basis .6s ease}
+.occ span+span{border-left:1px solid var(--carte)}
+.occ .poids{background:#1f4e79}.occ .activ{background:#7d93ab}.occ .kv{background:color-mix(in srgb,#e0306f 35%,var(--carte));color:var(--texte)}
+.occ .kv i{position:absolute;left:0;top:0;bottom:0;background:#e0306f}.occ .kv b{position:relative}
+.occ .docs{background:#d99a2b}.occ .images{background:#6b55e0}.occ .autre,.occ .systeme{background:#9aa3b2}
+.occ-legende{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12px;color:var(--discret);margin:0 0 10px}
+.occ-legende i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+@media (prefers-reduced-motion:reduce){.occ span{transition:none}}
 .gpu dl{margin-top:6px}.etat-ok{color:var(--ok);font-weight:600}.etat-ko{color:var(--danger);font-weight:600}.etat-att{color:var(--attention);font-weight:600}
 .journal-court{background:#0f172a;color:#cbd5e1;font-size:12px;padding:10px;border-radius:8px;overflow-x:auto;white-space:pre-wrap;max-height:220px;margin:10px 0 0}
 #demarrage-moteur{margin-top:10px}
@@ -2882,6 +2982,34 @@ function ouvrirOnglet(nom) {
 $$('#onglets button').forEach(b => b.onclick = () => ouvrirOnglet(b.dataset.onglet));
 document.addEventListener('click', e => { const l = e.target.closest('[data-onglet-lien]'); if (l) ouvrirOnglet(l.dataset.ongletLien); });
 
+// ---------------------------------------------------------------- occupation detaillee d'une carte
+const COULEURS_OCC = {poids: '#1f4e79', activ: '#7d93ab', kv: '#e0306f', docs: '#d99a2b', images: '#6b55e0', autre: '#9aa3b2', systeme: '#9aa3b2'};
+function occupation(x) {
+  const boite = document.createElement('div');
+  const barre = document.createElement('div'); barre.className = 'occ';
+  const total = x.memoire_totale || 1, blocs = x.occupation;
+  for (const b of blocs) {
+    const s = document.createElement('span'); s.className = b.type;
+    s.style.flex = `0 0 ${(100 * b.mio / total).toFixed(2)}%`;
+    const goStr = (b.mio / 1024).toFixed(1).replace('.', ',');
+    s.title = `${b.nom} : ${goStr} Go` + (b.type === 'kv' && b.rempli != null ? ` (rempli à ${Math.round(b.rempli * 100)} %)` : '');
+    if (b.type === 'kv' && b.rempli != null) { const r = document.createElement('i'); r.style.width = Math.min(100, b.rempli * 100) + '%'; s.append(r); }
+    const t = document.createElement('b'); t.style.fontWeight = '600'; t.textContent = b.mio / total > 0.09 ? goStr : '';
+    s.append(t); barre.append(s);
+  }
+  const libre = Math.max(0, total - blocs.reduce((a, b) => a + b.mio, 0));
+  const leg = document.createElement('div'); leg.className = 'occ-legende';
+  const vus = new Map(); for (const b of blocs) vus.set(b.nom, (vus.get(b.nom) || 0) + b.mio);
+  for (const [nom, mio] of vus) {
+    const b = blocs.find(y => y.nom === nom), e = document.createElement('span'), i = document.createElement('i');
+    i.style.background = COULEURS_OCC[b.type] || '#9aa3b2';
+    e.append(i, `${nom} ${(mio / 1024).toFixed(1).replace('.', ',')} Go`); leg.append(e);
+  }
+  const e = document.createElement('span'); e.textContent = `Libre ${(libre / 1024).toFixed(1).replace('.', ',')} Go`; leg.append(e);
+  boite.append(barre, leg);
+  return boite;
+}
+
 // ---------------------------------------------------------------- etat
 async function rafraichir() {
   let e; try { e = await api('/api/etat'); } catch { return; }
@@ -2892,9 +3020,14 @@ async function rafraichir() {
     if (!x) { c.innerHTML = '<h2>Cartes graphiques</h2><p class="etat-ko">Aucune carte NVIDIA active (pilote absent ou redémarrage nécessaire).</p>'; return c; }
     const h = document.createElement('h2'); h.textContent = `GPU ${x.index} - ${x.nom}`;
     const pct = x.memoire_totale ? 100 * x.memoire / x.memoire_totale : 0;
-    const j = document.createElement('div'); j.className = 'jauge'; j.innerHTML = '<i></i>'; j.firstChild.style.width = pct + '%';
+    const j = x.occupation && x.occupation.length ? occupation(x) : document.createElement('div');
+    if (!j.childElementCount) { j.className = 'jauge'; j.innerHTML = '<i></i>'; j.firstChild.style.width = pct + '%'; }
     const d = document.createElement('dl');
+    const kv = (x.occupation || []).find(b => b.type === 'kv');
     dl(d, [['Mémoire', `${(x.memoire / 1024).toFixed(1)} / ${(x.memoire_totale / 1024).toFixed(1)} Go`],
+           ['Contexte en cache', kv && kv.tokens ? `${Math.round(kv.tokens).toLocaleString('fr-FR')} tokens` +
+             (kv.concurrence ? ` (${Math.floor(kv.concurrence)} requêtes de ${Math.round(kv.contexte / 1024)}k)` : '') +
+             (kv.rempli != null ? ` ; rempli à ${Math.round(kv.rempli * 100)} %` : '') : null],
            ['Utilisation', x.utilisation + ' %'], ['Température', x.temperature + ' °C', x.temperature > 83 ? 'etat-ko' : ''],
            ['Puissance', `${Math.round(x.puissance)} / ${Math.round(x.limite)} W`],
            // Une carte branchee en x4 (ou moins) ralentit nettement le partage du modele entre les 2 cartes

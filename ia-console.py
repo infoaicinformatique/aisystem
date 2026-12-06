@@ -2220,7 +2220,7 @@ PAGE = """<!doctype html>
       </div>
       <form class="carte" id="f-images">
         <h2>Images (ComfyUI)</h2>
-        <p class="discret">Génération et retouche d'images sur la carte graphique, directement dans Open WebUI : bouton « Image » sous la zone de saisie, ou demandez simplement « dessine… ». Modèles libres (Apache 2.0), utilisables commercialement.</p>
+        <p class="discret">Génération et retouche d'images sur la carte graphique, directement dans Open WebUI : bouton « Image » sous la zone de saisie, ou demandez simplement « dessine… ». Modèles Apache 2.0, utilisables commercialement, sauf FLUX 3 Image Klein (usage non commercial, licence à accepter sur Hugging Face).</p>
         <dl id="images-etat"></dl>
         <label>Place sur les cartes
           <select name="place">

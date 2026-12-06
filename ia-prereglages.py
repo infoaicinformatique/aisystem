@@ -348,6 +348,9 @@ def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
             "VLLM_SPEC_TOKENS": TOKENS_SPEC.get(speculatif[0], "3"), "VLLM_ASYNC": "auto", "VLLM_KV_RAM": cache_ram(m),
             # Toujours ecrits (vides pour les autres modeles) : un changement de modele les remet a zero
             "VLLM_IMAGE_MODELE": IMAGES_VLLM_FAMILLE[famille(m)] if famille(m) and moteur == "vllm" else "",
+            # Modele pour lequel ces deux reglages ont ete ecrits : ia-vllm-lancer les ignore pour un autre
+            # (changement de modele par la console ou ia-modele sans passer par un prereglage)
+            "VLLM_IMAGE_MODELE_POUR": m["depot"] if famille(m) and moteur == "vllm" else "",
             "VLLM_MTP_INDEX_PARTAGE": "oui" if m["type"].startswith("qwen4") and speculatif[0] == "mtp" else "",
         }
         liste.append({

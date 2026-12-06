@@ -37,6 +37,11 @@ RESERVE_CARTE = 2.5 * GIO
 CONTEXTE_COURANT = 32768
 REQUETE_TYPE = 4096   # taille d'une requete courante (question + reponse), pour les estimations
 TYPES_SANS_KV_FP8 = {"gpt_oss"}   # attention a « sinks » : cache KV FP8 non pris en charge
+# Familles que la version stable de vLLM ne connait pas encore : image publiee par vLLM pour elles
+# (VLLM_IMAGE_MODELE ; vide pour les autres modeles, qui gardent VLLM_IMAGE et ses mises a jour)
+IMAGES_VLLM_FAMILLE = {"qwen4": "vllm/vllm-openai:qwen4"}
+# Familles que SGLang ne sert pas encore sur cette station
+FAMILLES_SANS_SGLANG = ("qwen4",)
 
 MOTEURS = ("vllm", "sglang")
 # Brouillons publies pour des modeles connus (methode, depot) ; telecharges au premier lancement si absents
@@ -119,10 +124,11 @@ def quantification(cfg):
 
 # Noms des analyseurs (verifies dans les sources de vLLM et de SGLang) : (vLLM, SGLang)
 ANALYSEURS_RAISONNEMENT = {"deepseek_r1": ("deepseek_r1", "deepseek-r1"), "qwen3": ("qwen3", "qwen3"),
-                           "gemma4": ("gemma4", "gemma4")}
+                           "gemma4": ("gemma4", "gemma4"), "qwen4": ("qwen4", None)}
 ANALYSEURS_OUTILS = {"hermes": ("hermes", "hermes"), "qwen3_coder": ("qwen3_coder", "qwen3_coder"),
                      "qwen_xml": ("qwen3_xml", "qwen3_coder"), "qwen25": ("hermes", "qwen25"),
-                     "llama3": ("llama3_json", "llama3"), "gemma4": ("gemma4", None), "gpt_oss": ("openai", "gpt-oss")}
+                     "llama3": ("llama3_json", "llama3"), "gemma4": ("gemma4", None), "gpt_oss": ("openai", "gpt-oss"),
+                     "qwen4": ("qwen4", None)}
 
 
 def options_modele(depot, type_, quant, moteur="vllm"):
@@ -132,12 +138,16 @@ def options_modele(depot, type_, quant, moteur="vllm"):
     raisonnement = outils = None
     if "thinking-2507" in n or "qwq" in n or "deepseek-r1" in n:
         raisonnement = "deepseek_r1"
+    elif type_.startswith("qwen4"):
+        raisonnement = "qwen4"         # Qwen 4 : niveaux de reflexion (reasoning_effort)
     elif type_.startswith("qwen3") and "instruct" not in n and "coder" not in n and type_ != "qwen3_next":
         raisonnement = "qwen3"
     elif type_.startswith("gemma4"):
         raisonnement = "gemma4"
-    if type_.startswith(("qwen3_5", "qwen3_6", "qwen4")):
-        outils = "qwen_xml"            # Qwen 3.5 et suivants : appels d'outils au format XML
+    if type_.startswith("qwen4"):
+        outils = "qwen4"               # Qwen 4 : analyseur dedie (recette vLLM)
+    elif type_.startswith(("qwen3_5", "qwen3_6")):
+        outils = "qwen_xml"            # Qwen 3.5 et 3.6 : appels d'outils au format XML
     elif type_.startswith("qwen3"):
         outils = "qwen3_coder" if "coder" in n else "hermes"
     elif type_.startswith("qwen2"):
@@ -149,7 +159,7 @@ def options_modele(depot, type_, quant, moteur="vllm"):
     elif type_ == "gpt_oss":
         outils = "gpt_oss"
     opts = []
-    if raisonnement:
+    if raisonnement and ANALYSEURS_RAISONNEMENT[raisonnement][i]:
         opts.append(f"--reasoning-parser {ANALYSEURS_RAISONNEMENT[raisonnement][i]}")
     if outils and ANALYSEURS_OUTILS[outils][i]:
         opts.append(("--enable-auto-tool-choice " if moteur == "vllm" else "")
@@ -160,7 +170,29 @@ def options_modele(depot, type_, quant, moteur="vllm"):
         # d'une carte a l'autre (« Autotune group plan mismatch ») et vLLM refuse de demarrer.
         # Notation pointee, sans guillemets : la valeur est ecrite entre guillemets dans vllm.conf.
         opts.append("--kernel-config.enable_flashinfer_autotune=false")
+    if type_.startswith("qwen4") and moteur == "vllm":
+        # Recette vLLM de Qwen 4 : code du depot (encodage du dialogue) et sans auto-reglage FlashInfer
+        # (demarrage plus court, et pas de desaccord entre cartes comme avec les modeles NVFP4)
+        opts.append("--trust-remote-code --disable-flashinfer-autotune")
     return " ".join(opts)
+
+
+def octets_tenseurs(fichiers, motif):
+    """Taille des tenseurs dont le nom contient « motif », lue dans les en-tetes safetensors (sans charger les poids)."""
+    total = 0
+    for chemin in fichiers:
+        try:
+            with open(chemin, "rb") as f:
+                taille = int.from_bytes(f.read(8), "little")
+                if not 0 < taille < 100 * 1024 * 1024:
+                    continue
+                entete = json.loads(f.read(taille))
+        except (OSError, ValueError):
+            continue
+        for nom, t in entete.items():
+            if motif in nom and isinstance(t, dict) and len(t.get("data_offsets") or []) == 2:
+                total += t["data_offsets"][1] - t["data_offsets"][0]
+    return total
 
 
 def lire_modele(dossier):
@@ -188,6 +220,12 @@ def lire_modele(dossier):
     t = cfg.get("text_config") or cfg
     if not t.get("num_hidden_layers") or not re.search(r"ForCausalLM|ForConditionalGeneration", archis):
         return None
+    # Qwen 4 : la table d'embeddings n-gram (~20 Go) reste en memoire vive (choix par defaut de vLLM)
+    poids_fichiers = poids
+    hors_carte = 0
+    if t.get("ngram_vocab_size_base"):
+        hors_carte = octets_tenseurs(glob.glob(f"{instantane}/*.safetensors"), "ngram_embedding")
+        poids -= hors_carte
     couches = t["num_hidden_layers"]
     tetes = t.get("num_attention_heads") or 1
     tetes_kv = t.get("num_key_value_heads") or tetes
@@ -207,7 +245,8 @@ def lire_modele(dossier):
     type_ = t.get("model_type") or cfg.get("model_type") or ""
     experts = t.get("num_experts") or t.get("num_local_experts") or t.get("n_routed_experts")
     return {
-        "depot": depot, "poids": poids, "incomplet": incomplet, "type": type_,
+        "depot": depot, "poids": poids, "poids_fichiers": poids_fichiers, "hors_carte": hors_carte,
+        "incomplet": incomplet, "type": type_,
         "quantification": quantification(cfg), "contexte_max": int(t.get("max_position_embeddings") or 32768),
         "moe": int(experts) if experts else None, "kv_valeurs_par_token": kv_valeurs, "mla": mla,
         "tetes_kv": tetes_kv, "mtp": bool(t.get("num_nextn_predict_layers") or t.get("mtp_num_hidden_layers")
@@ -250,7 +289,33 @@ def part_documents(memoires):
     return go * GIO / min(memoires)
 
 
+def memoire_vive_go():
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            return next(int(l.split()[1]) // 1048576 for l in f if l.startswith("MemTotal"))
+    except (OSError, StopIteration, ValueError):
+        return 0
+
+
+def cache_ram(m):
+    """VLLM_KV_RAM : « auto » (la moitie de la RAM, comme ia-vllm-lancer), moins ce que le modele garde
+    lui-meme en memoire vive (table n-gram de Qwen 4), avec 2 Go de marge."""
+    if not m.get("hors_carte"):
+        return "auto"
+    ram = memoire_vive_go()
+    if not ram:
+        return "auto"
+    reste = min(ram // 2, ram - 24) - (-(-m["hors_carte"] // GIO)) - 2
+    return str(reste) if reste >= 4 else "non"
+
+
+def famille(m):
+    return next((f for f in IMAGES_VLLM_FAMILLE if m["type"].startswith(f)), None)
+
+
 def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
+    if moteur == "sglang" and m["type"].startswith(FAMILLES_SANS_SGLANG):
+        return [], "SGLang ne sert pas encore ce modèle sur cette station (vLLM seulement)"
     util = max(0.3, float(conf.get("VLLM_GPU_MEM") or 0.92) - part_documents(memoires))
     n = len(memoires)
     ctx_courant = min(m["contexte_max"], CONTEXTE_COURANT)
@@ -280,7 +345,10 @@ def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
             ("VLLM_ARGS_SUP" if moteur == "vllm" else "SGLANG_ARGS_SUP"): m["options"][moteur],
             "VLLM_REPARTITION": repartition, "VLLM_MAX_SEQS": str(seqs), "VLLM_MAX_BATCH_TOKENS": str(lot),
             "VLLM_SPECULATIF": speculatif[0], "VLLM_SPEC_BROUILLON": speculatif[1],
-            "VLLM_SPEC_TOKENS": TOKENS_SPEC.get(speculatif[0], "3"), "VLLM_ASYNC": "auto", "VLLM_KV_RAM": "auto",
+            "VLLM_SPEC_TOKENS": TOKENS_SPEC.get(speculatif[0], "3"), "VLLM_ASYNC": "auto", "VLLM_KV_RAM": cache_ram(m),
+            # Toujours ecrits (vides pour les autres modeles) : un changement de modele les remet a zero
+            "VLLM_IMAGE_MODELE": IMAGES_VLLM_FAMILLE[famille(m)] if famille(m) and moteur == "vllm" else "",
+            "VLLM_MTP_INDEX_PARTAGE": "oui" if m["type"].startswith("qwen4") and speculatif[0] == "mtp" else "",
         }
         liste.append({
             "nom": nom, "titre": TITRES[nom], "description": description, "reglages": reglages, "moteur": moteur,
@@ -324,7 +392,8 @@ def inventaire():
         if "brouillon_pour" in m:
             continue
         actuel = m["depot"] == conf.get("VLLM_MODELE")
-        fiche = {"depot": m["depot"], "taille_go": round(m["poids"] / 1e9, 1), "quantification": m["quantification"],
+        fiche = {"depot": m["depot"], "taille_go": round(m.get("poids_fichiers", m["poids"]) / 1e9, 1),
+                 "quantification": m["quantification"],
                  "type": m["type"], "moe": m["moe"], "contexte_max": m["contexte_max"], "mtp": m["mtp"], "actuel": actuel}
         for moteur in MOTEURS:
             cle = "prereglages" if moteur == "vllm" else f"prereglages_{moteur}"

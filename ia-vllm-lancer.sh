@@ -11,6 +11,8 @@ set -euo pipefail
 . "${IA_VLLM_CONF:-/etc/ia/vllm.conf}"
 # Second modele (option « deux modeles », service vllm2) : ses reglages s'ajoutent a ceux du principal
 # (meme image, memes mises a jour) et le placent sur la seconde carte, port 8001.
+# Image et options propres au modele principal (ia-prereglages) : pas transmises au second modele
+if [ -n "${IA_VLLM_INSTANCE:-}" ]; then unset VLLM_IMAGE_MODELE VLLM_MTP_INDEX_PARTAGE; fi
 # shellcheck source=/dev/null
 [ -n "${IA_VLLM_INSTANCE:-}" ] && . "$IA_VLLM_INSTANCE"
 MOTEUR=${VLLM_MOTEUR:-vllm}
@@ -120,7 +122,9 @@ if [ "$DP" = 1 ]; then OPTS+=(--tensor-parallel-size 1 --data-parallel-size "$CA
 case "$SPEC" in
   ngram)  OPTS+=(--speculative-config "{\"method\":\"ngram\",\"num_speculative_tokens\":$N,\"prompt_lookup_max\":4}") ;;
   eagle3|dflash) OPTS+=(--speculative-config "{\"method\":\"$SPEC\",\"model\":\"$BROUILLON\",\"num_speculative_tokens\":$N}") ;;
-  mtp)    OPTS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$N}") ;;
+  mtp)    # Qwen 4 : l'index de l'attention creuse est partage entre les etapes MTP (recette vLLM)
+          PARTAGE=""; [ "${VLLM_MTP_INDEX_PARTAGE:-}" = oui ] && PARTAGE=',"index_share_for_mtp_iteration":true'
+          OPTS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$N$PARTAGE}") ;;
 esac
 # Ordonnancement asynchrone : actif par defaut depuis vLLM 0.14 ; « non » le coupe
 [ "${VLLM_ASYNC:-auto}" = non ] && OPTS+=(--no-async-scheduling)
@@ -172,6 +176,14 @@ elif [ -z "${IA_VLLM_INSTANCE:-}" ] && [ -n "${VLLM_LORA:-}" ]; then
   fi
 fi
 
+# Image : celle de vLLM (VLLM_IMAGE, mises a jour par ia-maj-vllm), sauf pour un modele qui demande
+# une image publiee pour lui (VLLM_IMAGE_MODELE, fixe par ia-prereglages ; ex. vllm/vllm-openai:qwen4).
+IMAGE=$VLLM_IMAGE
+if [ -n "${VLLM_IMAGE_MODELE:-}" ]; then
+  IMAGE=$VLLM_IMAGE_MODELE
+  echo "Image propre au modele : $IMAGE (au lieu de $VLLM_IMAGE)." >&2
+fi
+
 # NCCL_P2P_DISABLE=1 et --disable-custom-all-reduce : les RTX 5090 (cartes grand public)
 # n'ont ni NVLink ni acces direct d'une carte a l'autre ; les echanges passent par la
 # memoire de l'ordinateur. Sans ces reglages, le demarrage peut rester bloque.
@@ -189,7 +201,7 @@ exec docker run --rm --name "$CONTENEUR" --gpus "$GPUS" --ipc=host \
   -v /opt/ia/cache/flashinfer:/root/.cache/flashinfer \
   -v /opt/ia/cache/triton:/root/.triton \
   "${LORA_VOL[@]}" \
-  --entrypoint vllm "$VLLM_IMAGE" serve "$VLLM_MODELE" \
+  --entrypoint vllm "$IMAGE" serve "$VLLM_MODELE" \
   --host 0.0.0.0 --port 8000 \
   --served-model-name "$NOM_SERVI" \
   --max-model-len "$VLLM_MAX_LEN" \

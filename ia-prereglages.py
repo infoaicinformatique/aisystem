@@ -392,7 +392,11 @@ def inventaire():
         if "brouillon_pour" in m:
             continue
         actuel = m["depot"] == conf.get("VLLM_MODELE")
+        n = max(1, len(memoires))
         fiche = {"depot": m["depot"], "taille_go": round(m.get("poids_fichiers", m["poids"]) / 1e9, 1),
+                 # Memoire minimale par carte, sans cache KV : poids, activations, graphes CUDA (ia-images)
+                 "besoin_carte_mio": {"tp": int((m["poids"] * 1.03 / n + RESERVE_CARTE) / 2 ** 20),
+                                      "dp": int((m["poids"] * 1.02 + RESERVE_CARTE) / 2 ** 20)},
                  "quantification": m["quantification"],
                  "type": m["type"], "moe": m["moe"], "contexte_max": m["contexte_max"], "mtp": m["mtp"], "actuel": actuel}
         for moteur in MOTEURS:

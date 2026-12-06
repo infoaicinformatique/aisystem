@@ -156,6 +156,10 @@ def options_modele(depot, type_, quant, moteur="vllm"):
                     + f"--tool-call-parser {ANALYSEURS_OUTILS[outils][i]}")
     if quant == "modelopt" and moteur == "vllm":
         opts.append("--quantization modelopt")   # NVFP4 de NVIDIA (recommande sur leurs fiches)
+        # Sur 2 cartes, l'auto-reglage FlashInfer des noyaux fp8_gemm peut choisir des noyaux differents
+        # d'une carte a l'autre (« Autotune group plan mismatch ») et vLLM refuse de demarrer.
+        # Notation pointee, sans guillemets : la valeur est ecrite entre guillemets dans vllm.conf.
+        opts.append("--kernel-config.enable_flashinfer_autotune=false")
     return " ".join(opts)
 
 

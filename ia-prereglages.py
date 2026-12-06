@@ -5,11 +5,14 @@
   ia-prereglages --json                                     la meme chose pour la console web
   ia-prereglages appliquer <depot> <prereglage> [moteur]    applique (vllm par defaut, ou sglang) ;
                                                             retour automatique si le moteur ne demarre pas
+  ia-prereglages --mesurer                                  garde les mesures du cache KV des derniers demarrages
 
 Pour chaque modele present dans le cache Hugging Face (/opt/ia/huggingface), la configuration
 du modele (couches, tetes d'attention, quantification, contexte maximal, MoE, MTP) et la memoire
 des cartes graphiques donnent la place des poids, celle qui reste pour le cache KV, et donc le
-contexte et le nombre de requetes simultanees possibles. Prereglages proposes :
+contexte et le nombre de requetes simultanees possibles. Des que vLLM a deja demarre avec un modele
+(meme modele, meme cache, meme decodage speculatif), le cout reel d'un token et de chaque requete,
+lu dans son journal, remplace le calcul (/var/lib/ia/mesures-cache-kv.json). Prereglages proposes :
 
   equilibre    le meilleur compromis pour un usage courant
   reactivite   une personne a la fois : reponses les plus rapides (decodage speculatif)
@@ -237,6 +240,17 @@ def lire_modele(dossier):
         couches_kv = couches // t["full_attention_interval"]
     else:
         couches_kv = couches
+    # Attention lineaire (Qwen 3.5/3.6/3.8/4...) : vLLM range ces couches et celles a attention complete dans des
+    # pages de meme taille, si bien qu'un token coute a peu pres comme si toutes les couches gardaient le contexte ;
+    # chaque requete garde en plus un etat de taille fixe (memoire prise sur le cache).
+    lineaires = sum(1 for x in (t.get("layer_types") or []) if x == "linear_attention") or \
+        (couches - couches_kv if t.get("full_attention_interval") else 0)
+    etat_requete = 0
+    if lineaires:
+        tk, tv = t.get("linear_num_key_heads") or 16, t.get("linear_num_value_heads") or 32
+        dk, dv = t.get("linear_key_head_dim") or 128, t.get("linear_value_head_dim") or 128
+        noyau = t.get("linear_conv_kernel_dim") or 4
+        etat_requete = lineaires * (tv * dk * dv + (2 * tk * dk + tv * dv) * (noyau - 1)) * 2
     mla = bool(t.get("kv_lora_rank"))
     if mla:   # DeepSeek : cache compresse, identique sur chaque carte
         kv_valeurs = couches_kv * (t["kv_lora_rank"] + t.get("qk_rope_head_dim", 64))
@@ -249,6 +263,7 @@ def lire_modele(dossier):
         "incomplet": incomplet, "type": type_,
         "quantification": quantification(cfg), "contexte_max": int(t.get("max_position_embeddings") or 32768),
         "moe": int(experts) if experts else None, "kv_valeurs_par_token": kv_valeurs, "mla": mla,
+        "facteur_hybride": couches / couches_kv if lineaires and couches_kv else 1, "etat_requete": etat_requete,
         "tetes_kv": tetes_kv, "mtp": bool(t.get("num_nextn_predict_layers") or t.get("mtp_num_hidden_layers")
                                         or type_ == "qwen3_next"),
         "options": {mo: options_modele(depot, type_, (cfg.get("quantization_config") or t.get("quantization_config") or {})
@@ -257,21 +272,129 @@ def lire_modele(dossier):
     }
 
 
-def capacite(m, memoires, util, repartition, kv):
+# ---------------------------------------------------------------- mesures reelles du cache KV
+# Chaque demarrage de vLLM ecrit dans son journal la memoire laissee au cache et le nombre de tokens qu'elle tient.
+# Ces mesures (gardees dans MESURES, le journal ne vit que quelques jours) servent a estimer le cache des
+# prereglages a la place du calcul theorique, souvent loin de la realite (modeles hybrides, decodage speculatif).
+MESURES = os.path.join(os.environ.get("IA_ETAT_DIR", "/var/lib/ia"), "mesures-cache-kv.json")
+SEQS_DEFAUT = 256   # max_num_seqs de vLLM quand il n'est pas fixe
+
+
+def lire_mesures():
+    try:
+        with open(MESURES, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def demarrages_journal(texte):
+    """Demarrages de vLLM lus dans le journal : [{modele, kv, spec, seqs, copie_octets, tokens}]."""
+    sortie, cur = [], None
+    for ligne in texte.splitlines():
+        if "non-default args:" in ligne:
+            a = ligne.split("non-default args:", 1)[1]
+            val = lambda cle, motif=r"'([^']*)'": (re.search(rf"'{cle}': {motif}", a) or [None, None])[1]
+            spec = re.search(r"'speculative_config': \{[^}]*'method': '([^']+)'", a)
+            cur = {"modele": val("model"), "kv": val("kv_cache_dtype") or "auto", "spec": spec[1] if spec else "non",
+                   "tp": int(val("tensor_parallel_size", r"(\d+)") or 1), "seqs": int(val("max_num_seqs", r"(\d+)") or SEQS_DEFAUT),
+                   "kv_gio": None}
+            continue
+        if not cur or not cur["modele"]:
+            continue
+        m = re.search(r"Available KV cache memory: ([0-9.]+) GiB", ligne)
+        if m:
+            cur["kv_gio"] = float(m[1])
+        m = re.search(r"GPU KV cache size: ([0-9,]+) tokens", ligne)
+        if m and cur["kv_gio"]:
+            # Une copie du modele (coupee sur tp cartes) : memoire de toutes ses cartes, tokens de son cache
+            sortie.append({**{k: cur[k] for k in ("modele", "kv", "spec", "seqs")},
+                           "copie_octets": int(cur["kv_gio"] * GIO * cur["tp"]), "tokens": int(m[1].replace(",", ""))})
+            cur = dict(cur, modele=None) if "EngineCore_DP" not in ligne else cur
+    return sortie
+
+
+def mesurer():
+    """Ajoute aux mesures gardees celles du journal de vLLM ; rend le nombre de mesures nouvelles."""
+    try:
+        texte = subprocess.run(["journalctl", "-u", "vllm", "-o", "cat", "--no-pager", "-g",
+                                "non-default args|Available KV cache memory|GPU KV cache size"],
+                               capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    mesures, nouvelles = lire_mesures(), 0
+    for d in demarrages_journal(texte):
+        cle = f"{d['modele']}|{d['kv']}|{d['spec']}"
+        point = [d["copie_octets"], d["tokens"], d["seqs"]]
+        liste = mesures.setdefault(cle, [])
+        if point not in liste:
+            liste.append(point)
+            del liste[:-8]   # les 8 dernieres suffisent
+            nouvelles += 1
+    if nouvelles:
+        try:
+            os.makedirs(os.path.dirname(MESURES), exist_ok=True)
+            with open(MESURES + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(mesures, f, indent=1, sort_keys=True)
+            os.replace(MESURES + ".tmp", MESURES)
+        except OSError:
+            return 0
+    return nouvelles
+
+
+def cout_mesure(points):
+    """(octets par token, octets par requete) ajustes sur les mesures : memoire = a * tokens + b * requetes."""
+    if len({(t, q) for _, t, q in points}) >= 2:
+        # Moindres carres a deux inconnues
+        stt = sum(t * t for _, t, _ in points); sqq = sum(q * q for _, _, q in points)
+        stq = sum(t * q for _, t, q in points); smt = sum(o * t for o, t, _ in points); smq = sum(o * q for o, _, q in points)
+        det = stt * sqq - stq * stq
+        if det:
+            a, b = (smt * sqq - smq * stq) / det, (stt * smq - stq * smt) / det
+            if a > 0 and b >= 0:
+                return a, b
+    # Une seule situation mesuree : tout est compte au token (prudent si on demande moins de requetes)
+    return max(o / t for o, t, _ in points), 0.0
+
+
+def cout_token(m, kv, spec, seqs, mesures=None):
+    """(octets par token d'une copie, octets reserves aux requetes, origine) pour ce reglage."""
+    points = (lire_mesures() if mesures is None else mesures).get(f"{m['depot']}|{kv}|{spec}")
+    if points:
+        a, b = cout_mesure(points)
+        return a, b * seqs, "mesure"
+    octets = 1 if kv == "fp8" else 2
+    par_token = m["kv_valeurs_par_token"] * octets
+    reserve = 0
+    if m.get("facteur_hybride", 1) > 1:
+        # Coefficients recales sur les mesures de Qwen 3.6, 3.8 et 4 sur cette station (vLLM 0.34) :
+        # un token coute environ la moitie de « toutes les couches gardent le contexte », chaque requete
+        # environ 40 % de l'etat theorique des couches lineaires, et le decodage speculatif multiplie le cout
+        # d'un token (etats des tokens proposes) : x1,7 (DFlash, EAGLE, n-gram), x2,8 (MTP).
+        par_token *= m["facteur_hybride"] / 2
+        reserve = m.get("etat_requete", 0) * 0.4 * seqs
+        par_token *= {"non": 1, "mtp": 2.8}.get(spec, 1.7)
+        # Marge : l'ecart restant va de 0,5 a 1,6 fois la realite ; mieux vaut sous-estimer (contexte accepte)
+        par_token *= 1.25
+    return par_token, reserve, "calcul"
+
+
+def capacite(m, memoires, util, repartition, kv, spec="non", seqs=64, mesures=None):
     """Tokens que le cache KV peut contenir (au total, toutes copies confondues) ; None si le modele ne tient pas."""
     n = len(memoires)
-    octets = 1 if kv == "fp8" else 2
     utile = min(memoires) * util - RESERVE_CARTE
-    par_token = m["kv_valeurs_par_token"] * octets
+    par_token, reserve, _ = cout_token(m, kv, spec, seqs, mesures)
     if repartition == "dp" and n > 1:
         libre = utile - m["poids"] * 1.02
-        return None if libre <= 0 else int(libre / par_token) * n
+        if libre <= 0:
+            return None
+        return max(0, int((libre - reserve) / par_token)) * n
     # Modele coupe : poids et tetes KV partages entre les cartes (sauf cache MLA, recopie partout)
     libre = utile - m["poids"] * 1.03 / n
     if libre <= 0:
         return None
     partage = 1 if m["mla"] else min(n, max(1, m["tetes_kv"]))
-    return int(libre / (par_token / partage))
+    return max(0, int((libre * partage - reserve) / par_token))
 
 
 def arrondi(x, pas=1024):
@@ -355,9 +478,15 @@ def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
 
     def ajouter(nom, description, repartition, kv, ctx, seqs, lot, speculatif, minimum_requetes=1, pleins_auto=2):
         # Precision d'origine si le cache tient au moins « pleins_auto » contextes pleins, sinon FP8
-        if kv == "auto" and (capacite(m, memoires, util, repartition, "auto") or 0) < ctx * max(pleins_auto, minimum_requetes):
+        if kv == "auto" and (capacite(m, memoires, util, repartition, "auto", speculatif[0], seqs) or 0) \
+                < ctx * max(pleins_auto, minimum_requetes):
             kv = kv_fp8   # pas assez de place en precision d'origine : cache KV FP8
-        cap = capacite(m, memoires, util, repartition, kv)
+        cap = capacite(m, memoires, util, repartition, kv, speculatif[0], seqs)
+        # Modeles hybrides : chaque requete admise reserve un etat ; trop de requetes simultanees etouffent le
+        # cache. On en admet moins tant que le cache ne tient pas la moitie d'entre elles (requetes courantes).
+        while cap is not None and seqs > 16 and cap // REQUETE_TYPE < seqs // 2:
+            seqs //= 2
+            cap = capacite(m, memoires, util, repartition, kv, speculatif[0], seqs)
         if cap is None:
             return
         par_copie = cap // (n if repartition == "dp" else 1)
@@ -380,7 +509,8 @@ def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
         liste.append({
             "nom": nom, "titre": TITRES[nom], "description": description, "reglages": reglages, "moteur": moteur,
             "estimation": {"tokens_cache": cap, "requetes_courantes": cap // REQUETE_TYPE,
-                           "requetes_contexte_plein": cap // ctx},
+                           "requetes_contexte_plein": cap // ctx,
+                           "origine": cout_token(m, kv, speculatif[0], seqs)[2]},
         })
 
     repart_eq = "dp" if dp_possible and m["poids"] < 0.35 * min(memoires) else "tp"
@@ -401,6 +531,8 @@ def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
 
 
 def inventaire():
+    if os.geteuid() == 0 and not os.environ.get("IA_TEST"):
+        mesurer()   # demarrages recents de vLLM : estimations au plus pres de la realite
     conf = lire_conf()
     memoires = cartes(conf)
     trouves = [x for x in (lire_modele(d) for d in sorted(glob.glob(f"{HUB}/models--*"))) if x]
@@ -499,6 +631,8 @@ def main():
     args = sys.argv[1:]
     if args[:1] == ["--json"]:
         print(json.dumps(inventaire(), ensure_ascii=False))
+    elif args[:1] == ["--mesurer"]:
+        print(f"{mesurer()} mesure(s) nouvelle(s) du cache KV ({MESURES}).")
     elif args[:1] == ["appliquer"] and len(args) in (3, 4):
         appliquer(args[1], args[2], args[3] if len(args) == 4 else "vllm")
     elif not args:

@@ -53,6 +53,8 @@ CATALOGUE = [
     ("nvidia/Qwen3.8-27B-NVFP4", 21.9, "Généraliste", "Le même au format 4 bits natif des RTX 50xx : tient sur une carte (une copie par carte)."),
     ("nvidia/Qwen3.6-35B-A3B-NVFP4", 23.4, "Rapide", "MoE 35B (3B actifs) en 4 bits natif : très rapide, tient sur une carte, MTP intégré."),
     ("Qwen/Qwen3.6-35B-A3B-FP8", 37.5, "Rapide", "Le même en FP8 : un peu plus précis, réparti sur les deux cartes."),
+    ("Qwen/Qwen4-35B-A3B-FP8", 60.2, "Rapide", "Qwen 4 MoE 35B (3B actifs, décembre 2026) en FP8 : agents, contexte 1M, MTP intégré. "
+     "39,7 Go sur les cartes, sa table n-gram (20 Go) reste en mémoire vive. Demande l'image vLLM « qwen4 »."),
     ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4", 21.6, "Rapide", "Nemotron 3.5 de NVIDIA (MoE hybride Mamba) : très rapide sur les longs contextes."),
     ("nvidia/Gemma-4-31B-IT-NVFP4", 32.6, "Vision", "Gemma 4 31B de Google : multilingue, comprend les images et les documents scannés."),
     ("nvidia/Gemma-4-26B-A4B-NVFP4", 18.8, "Vision", "Gemma 4 MoE 26B (4B actifs) : rapide, comprend les images, tient sur une carte."),

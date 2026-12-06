@@ -26,6 +26,8 @@ photo-realiste, texte dans l'image), Qwen-Image 2512 (le meilleur pour le texte,
 Qwen-Image-Edit 2511 (retouche d'une image envoyee dans la discussion).
 FLUX 3 Image Klein (flux3-klein, Black Forest Labs) : licence FLUX Kommunity, usage non commercial ;
 depot verrouille, il faut accepter la licence sur Hugging Face et enregistrer un jeton de ce compte.
+Ming-Image 0.2 Design (ming-image, inclusionAI, licence MIT) : graphisme et mises en page riches en
+texte ; seconde carte entiere seulement (26 Go).
 """
 import fcntl
 import json
@@ -115,6 +117,38 @@ NOEUDS_GENERATION = [
 ]
 
 
+def _ming_image():
+    """Ming-Image 0.2 Design (inclusionAI) : 12 etapes, echantillonneur euler, sans guidage (BasicGuider),
+    decalage ModelSamplingFlux calcule sur la taille de l'image, comme le modele de chaine officiel de
+    ComfyUI. Encodeur Ling-mini-2.0 en int8 (19,5 Go) : ComfyUI le decharge apres l'encodage du texte."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "ming_image_0.2_design_int8_convrot.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors", "type": "qwen_image", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "ming_image_vae_bf16.safetensors"}},
+        "4": {"class_type": "ModelSamplingFlux", "inputs": {"model": ["1", 0], "max_shift": 1.15, "base_shift": 0.5, "width": 1024, "height": 1024}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+        "7": {"class_type": "EmptyLatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+        "11": {"class_type": "RandomNoise", "inputs": {"noise_seed": 0}},
+        "12": {"class_type": "BasicGuider", "inputs": {"model": ["4", 0], "conditioning": ["5", 0]}},
+        "13": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "14": {"class_type": "BasicScheduler", "inputs": {"model": ["4", 0], "scheduler": "simple", "steps": 12, "denoise": 1.0}},
+        "8": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["11", 0], "guider": ["12", 0], "sampler": ["13", 0], "sigmas": ["14", 0], "latent_image": ["7", 0]}},
+        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": "ia-station/ming-image"}},
+    }
+
+
+NOEUDS_MING = [
+    {"type": "prompt", "key": "text", "node_ids": ["5"]},
+    {"type": "width", "key": "width", "node_ids": ["7", "4"]},
+    {"type": "height", "key": "height", "node_ids": ["7", "4"]},
+    {"type": "n", "key": "batch_size", "node_ids": ["7"]},
+    {"type": "steps", "key": "steps", "node_ids": ["14"]},
+    {"type": "seed", "key": "noise_seed", "node_ids": ["11"]},
+]
+
+
 def _qwen_image():
     """Qwen-Image 2512 : 30 etapes, guidage 4."""
     return {
@@ -166,7 +200,8 @@ NOEUDS_RETOUCHE = [
 ZI = "Comfy-Org/z_image_turbo"
 QI = "Comfy-Org/Qwen-Image_ComfyUI"
 QE = "Comfy-Org/Qwen-Image-Edit_ComfyUI"
-FK = "black-forest-labs/flux-3-image-klein-comfy"   # depot verrouille : licence a accepter sur Hugging Face
+FK = "black-forest-labs/flux-3-image-klein-comfy"
+MI = "Comfy-Org/Ming-Image"   # depot verrouille : licence a accepter sur Hugging Face
 # fichier : (depot Hugging Face, chemin dans le depot, dossier de ComfyUI, taille approximative en Go)
 FICHIERS = {
     "z_image_turbo_bf16.safetensors": (ZI, "split_files/diffusion_models/z_image_turbo_bf16.safetensors", "diffusion_models", 12.3),
@@ -183,6 +218,9 @@ FICHIERS = {
     "qwen3vl_4b_bf16.safetensors": (FK, "text_encoders/qwen3vl_4b_bf16.safetensors", "text_encoders", 8.9),
     "qwen3vl_4b_int8_convrot.safetensors": (FK, "text_encoders/qwen3vl_4b_int8_convrot.safetensors", "text_encoders", 4.9),
     "flux2-vae.safetensors": (FK, "vae/flux2-vae.safetensors", "vae", 0.3),
+    "ming_image_0.2_design_int8_convrot.safetensors": (MI, "diffusion_models/ming_image_0.2_design_int8_convrot.safetensors", "diffusion_models", 6.2),
+    "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors": (MI, "text_encoders/ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors", "text_encoders", 19.5),
+    "ming_image_vae_bf16.safetensors": (MI, "vae/ming_image_vae_bf16.safetensors", "vae", 0.3),
 }
 
 CATALOGUE = {
@@ -217,6 +255,15 @@ CATALOGUE = {
         "workflow": lambda: _flux3_klein("flux3-image-klein-bf16.safetensors", "qwen3vl_4b_bf16.safetensors"),
         "fichiers_leger": ["flux3-image-klein-int8-convrot.safetensors", "qwen3vl_4b_int8_convrot.safetensors", "flux2-vae.safetensors"],
         "workflow_leger": lambda: _flux3_klein("flux3-image-klein-int8-convrot.safetensors", "qwen3vl_4b_int8_convrot.safetensors"),
+        "taille": "1024x1024", "retouche": False,
+    },
+    "ming-image": {
+        "nom": "Ming-Image 0.2 Design",
+        "description": "Graphisme (inclusionAI) : affiches, pages web, cartes, logos, mises en page avec beaucoup de texte "
+                       "(environ 30 s par image). Seconde carte entière seulement.",
+        "fichiers": ["ming_image_0.2_design_int8_convrot.safetensors", "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors",
+                     "ming_image_vae_bf16.safetensors"],
+        "workflow": _ming_image, "noeuds": NOEUDS_MING,
         "taille": "1024x1024", "retouche": False,
     },
 }
@@ -571,9 +618,11 @@ def essai_generation(nom, place):
     if CATALOGUE[nom]["retouche"]:
         return
     w = workflow_de(nom, place)
-    w["5"]["inputs"]["text"] = "a red apple on a wooden table"
-    w["7"]["inputs"].update({"width": 256, "height": 256})
-    w["8"]["inputs"].update({"steps": 4, "seed": 1})
+    valeurs = {"prompt": "a red apple on a wooden table", "width": 256, "height": 256, "steps": 4, "seed": 1}
+    for n in CATALOGUE[nom].get("noeuds", NOEUDS_GENERATION):
+        if n["type"] in valeurs:
+            for i in n["node_ids"]:
+                w[i]["inputs"][n["key"]] = valeurs[n["type"]]
     debut = time.time()
     reponse = http(f"{URL}/prompt", {"prompt": w, "client_id": str(uuid.uuid4())}, timeout=30)
     if reponse.get("node_errors"):
@@ -715,7 +764,7 @@ def connexions_webui(r):
                            "edit_workflow": flux, "edit_nodes": NOEUDS_RETOUCHE})
         else:
             config.update({"capabilities": {"image_generation": True, "image_edit": False},
-                           "workflow": flux, "nodes": NOEUDS_GENERATION})
+                           "workflow": flux, "nodes": m.get("noeuds", NOEUDS_GENERATION)})
         connexions.append({"id": PREFIXE_CONNEXION + nom, "name": m["nom"], "type": "comfyui", "url": URL, "key": "", "config": config})
     return connexions
 

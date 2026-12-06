@@ -313,6 +313,30 @@ def famille(m):
     return next((f for f in IMAGES_VLLM_FAMILLE if m["type"].startswith(f)), None)
 
 
+# Modeles qu'ia-maj-vllm a fait passer avec succes sur une version stable : lignes « depot version »
+STABLES_OK = os.path.join(os.environ.get("IA_ETAT_DIR", "/var/lib/ia"), "vllm-image-modele-inutile")
+
+
+def version(tag):
+    return tuple(int(x) for x in re.findall(r"\d+", tag or "")[:3])
+
+
+def image_modele(m, moteur, conf):
+    """Image propre au modele (VLLM_IMAGE_MODELE), vide si la version stable installee le sert deja."""
+    if moteur != "vllm" or not famille(m):
+        return ""
+    stable = version(conf.get("VLLM_IMAGE", "").rpartition(":")[2])
+    try:
+        with open(STABLES_OK) as f:
+            for ligne in f:
+                depot, _, tag = ligne.strip().partition(" ")
+                if depot == m["depot"] and stable and stable >= version(tag):
+                    return ""
+    except OSError:
+        pass
+    return IMAGES_VLLM_FAMILLE[famille(m)]
+
+
 def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
     if moteur == "sglang" and m["type"].startswith(FAMILLES_SANS_SGLANG):
         return [], "SGLang ne sert pas encore ce modèle sur cette station (vLLM seulement)"
@@ -347,10 +371,10 @@ def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
             "VLLM_SPECULATIF": speculatif[0], "VLLM_SPEC_BROUILLON": speculatif[1],
             "VLLM_SPEC_TOKENS": TOKENS_SPEC.get(speculatif[0], "3"), "VLLM_ASYNC": "auto", "VLLM_KV_RAM": cache_ram(m),
             # Toujours ecrits (vides pour les autres modeles) : un changement de modele les remet a zero
-            "VLLM_IMAGE_MODELE": IMAGES_VLLM_FAMILLE[famille(m)] if famille(m) and moteur == "vllm" else "",
+            "VLLM_IMAGE_MODELE": image_modele(m, moteur, conf),
             # Modele pour lequel ces deux reglages ont ete ecrits : ia-vllm-lancer les ignore pour un autre
             # (changement de modele par la console ou ia-modele sans passer par un prereglage)
-            "VLLM_IMAGE_MODELE_POUR": m["depot"] if famille(m) and moteur == "vllm" else "",
+            "VLLM_IMAGE_MODELE_POUR": m["depot"] if image_modele(m, moteur, conf) else "",
             "VLLM_MTP_INDEX_PARTAGE": "oui" if m["type"].startswith("qwen4") and speculatif[0] == "mtp" else "",
         }
         liste.append({

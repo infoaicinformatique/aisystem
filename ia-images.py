@@ -615,15 +615,17 @@ async def main():
         except ImportError:
             connexions = []
     connexions = [c for c in (connexions or []) if not str(c.get("id", "")).startswith(prefixe)]
+    # « ia » est global : le reaffecter ici en ferait une variable locale (UnboundLocalError a chaque appel)
+    nouvelles = ia
     try:
         from open_webui.utils.images.connections import normalize_image_connection
-        ia = [normalize_image_connection(c) for c in ia]
+        nouvelles = [normalize_image_connection(c) for c in ia]
     except ImportError:
         pass
-    toutes = connexions + ia
+    toutes = connexions + nouvelles
     maj = {"images.connections": toutes}
-    gen = [c for c in ia if c["config"].get("workflow")]
-    ret = [c for c in ia if c["config"].get("edit_workflow")]
+    gen = [c for c in nouvelles if c["config"].get("workflow")]
+    ret = [c for c in nouvelles if c["config"].get("edit_workflow")]
     defaut_gen = await Config.get("image_generation.default_model") or ""
     defaut_ret = await Config.get("images.edit.default_model") or ""
     ids = {c["id"] for c in toutes}
@@ -640,7 +642,8 @@ async def main():
     # Versions d'Open WebUI d'avant les « connexions » : reglages a moteur unique
     maj.update(legacy)
     await Config.upsert(maj)
-    print(json.dumps({"generation": defaut_gen, "retouche": defaut_ret, "connexions": len(toutes)}))
+    # Marque : la ligne se retrouve meme si Open WebUI ecrit d'autres messages
+    print("IA-RESULTAT " + json.dumps({"generation": defaut_gen, "retouche": defaut_ret, "connexions": len(toutes)}))
 asyncio.run(main())
 '''
 
@@ -683,13 +686,23 @@ def regler_webui(r):
         dire("Open WebUI n'est pas demarre : le reglage des images sera fait a son prochain demarrage (ia-images appliquer).")
         return
     connexions = connexions_webui(r)
-    sortie = executer("docker", "exec", "-i", "-w", "/app/backend", "open-webui", "python3", "-c", SCRIPT_WEBUI,
-                      json.dumps(connexions), PREFIXE_CONNEXION, json.dumps(anciens_reglages(connexions)), check=False, timeout=120)
     try:
-        resultat = json.loads(sortie.strip().splitlines()[-1])
+        p = subprocess.run(["docker", "exec", "-i", "-w", "/app/backend", "open-webui", "python3", "-c", SCRIPT_WEBUI,
+                            json.dumps(connexions), PREFIXE_CONNEXION, json.dumps(anciens_reglages(connexions))],
+                           capture_output=True, text=True, timeout=120)
+        sortie, erreurs = p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        sortie, erreurs = "", "Open WebUI n'a pas repondu en 2 minutes"
+    lignes = [l[len("IA-RESULTAT "):] for l in sortie.splitlines() if l.startswith("IA-RESULTAT ")]
+    try:
+        resultat = json.loads(lignes[-1])
     except (ValueError, IndexError):
-        dire("ATTENTION : Open WebUI n'a pas pu etre regle automatiquement (version differente ?).")
-        dire(f"  A la main : Administration > Reglages > Images, connexion ComfyUI, URL {URL}.")
+        dire("ATTENTION : Open WebUI n'a pas pu etre regle automatiquement.")
+        # Cause (fin du message d'erreur de Python) : pour comprendre sans rejouer
+        for l in [l for l in (erreurs or sortie).strip().splitlines() if l.strip()][-3:]:
+            dire(f"  Open WebUI : {l.strip()[:200]}")
+        dire(f"  A la main : Administration > Reglages > Images, connexion ComfyUI, URL {URL}."
+             " Ou plus tard : sudo ia-images appliquer.")
         return
     executer("docker", "restart", "open-webui", check=False)
     if connexions:

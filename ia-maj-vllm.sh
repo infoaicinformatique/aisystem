@@ -16,6 +16,10 @@
 #   - controle apres coup (VLLM_MAJ_CONTROLE=oui) : debit (1 flux, 8 en parallele) et questions a
 #     reponse connue, mesures avant et apres ; plus lente de VLLM_MAJ_TOLERANCE % (10 par defaut)
 #     ou moins juste : retour a l'ancienne version et liste noire.
+#   - modele servi par une image publiee pour lui (VLLM_IMAGE_MODELE, ex. Qwen 4) : chaque nouvelle
+#     version stable est essayee AVEC ce modele, sans son image ; si elle le sert, le modele revient sur
+#     la version stable (et ses mises a jour), sinon il garde son image et la version est notee comme
+#     refusee pour ce modele seulement.
 set -euo pipefail
 # shellcheck source=ia-commun.sh
 . "${IA_LIB:-/usr/local/lib/ia}/ia-commun.sh"
@@ -35,9 +39,23 @@ VLLM_MAJ_CONTROLE=${VLLM_MAJ_CONTROLE:-oui}
 VLLM_MAJ_TOLERANCE=${VLLM_MAJ_TOLERANCE:-10}
 
 etat() { echo "$(date '+%F %H:%M') : $*" > "$ETAT"; journal "$*"; }
-basculer() { fixer VLLM_IMAGE "$1"; redemarrer_et_verifier; }   # basculer <image>
+STABLES_OK=$DOSSIER/vllm-image-modele-inutile   # lu par ia-prereglages : « depot version »
 
 ACTUELLE=${VLLM_IMAGE##*:}
+# Image propre au modele en service (meme regle qu'ia-vllm-lancer)
+IMAGE_MODELE=""
+if [ -n "${VLLM_IMAGE_MODELE:-}" ] && { [ -z "${VLLM_IMAGE_MODELE_POUR:-}" ] || [ "$VLLM_IMAGE_MODELE_POUR" = "${VLLM_MODELE:-}" ]; }; then
+  IMAGE_MODELE=$VLLM_IMAGE_MODELE
+fi
+# basculer <image stable> [image du modele] : la seconde est vide pour essayer le modele sur la stable
+basculer() {
+  fixer VLLM_IMAGE "$1"
+  if [ -n "$IMAGE_MODELE" ]; then
+    fixer VLLM_IMAGE_MODELE "${2:-}"
+    fixer VLLM_IMAGE_MODELE_POUR "${2:+$VLLM_MODELE}"
+  fi
+  redemarrer_et_verifier
+}
 
 if [ "$MODE" != --verifier ] && ! verrou_moteur; then
   etat "réglage automatique ou comparaison en cours : mise à jour de vLLM reportée"; exit 0
@@ -52,7 +70,11 @@ if [ "$MODE" = --retour ]; then
   [ -n "${VLLM_IMAGE_PRECEDENTE:-}" ] || { echo "Aucune version precedente enregistree." >&2; exit 1; }
   journal "Retour manuel de $ACTUELLE a ${VLLM_IMAGE_PRECEDENTE##*:}"
   fixer VLLM_IMAGE_PRECEDENTE "$VLLM_IMAGE"
-  if basculer "$VLLM_IMAGE_PRECEDENTE"; then etat "retour manuel a ${VLLM_IMAGE_PRECEDENTE##*:} reussi"
+  # Le modele avait quitte son image avec cette mise a jour : il la retrouve
+  if [ -n "${VLLM_IMAGE_MODELE_PRECEDENTE:-}" ]; then
+    IMAGE_MODELE=$VLLM_IMAGE_MODELE_PRECEDENTE; fixer VLLM_IMAGE_MODELE_PRECEDENTE ""
+  fi
+  if basculer "$VLLM_IMAGE_PRECEDENTE" "$IMAGE_MODELE"; then etat "retour manuel a ${VLLM_IMAGE_PRECEDENTE##*:} reussi"
   else etat "retour manuel a ${VLLM_IMAGE_PRECEDENTE##*:} : vLLM ne repond pas"; exit 1; fi
   exit 0
 fi
@@ -72,14 +94,19 @@ if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+ ]] || [ "$(jq -r '.prerelease' <<< "$JSON")" 
 fi
 
 PLUS_RECENTE=$(printf '%s\n%s\n' "$ACTUELLE" "$TAG" | sort -V | tail -1)
+SUR_IMAGE=${IMAGE_MODELE:+ ; ${VLLM_MODELE:-le modele} tourne sur son image $IMAGE_MODELE}
 if [ "$TAG" = "$ACTUELLE" ] || [ "$PLUS_RECENTE" = "$ACTUELLE" ]; then
-  etat "à jour ($ACTUELLE)"; exit 0
+  etat "à jour ($ACTUELLE$SUR_IMAGE)"; exit 0
 fi
 if [ "$MODE" = --verifier ]; then
-  echo "Nouvelle version disponible : $TAG (installee : $ACTUELLE, parue le ${PUBLIEE%%T*})"; exit 0
+  echo "Nouvelle version disponible : $TAG (installee : $ACTUELLE, parue le ${PUBLIEE%%T*})$SUR_IMAGE"
+  [ -n "$IMAGE_MODELE" ] && echo "Elle sera essayee avec ce modele, sans son image ; retour a l'image en cas d'echec."
+  exit 0
 fi
-if [ "$MODE" != --forcer ] && [ -f "$REJETS" ] && grep -qxF "$TAG" "$REJETS"; then
-  etat "$TAG a echoue au test precedemment, on reste en $ACTUELLE"; exit 0
+# Un refus avec une image de modele ne vaut que pour ce modele : « version depot »
+CLE_REJET=$TAG${IMAGE_MODELE:+ ${VLLM_MODELE:-}}
+if [ "$MODE" != --forcer ] && [ -f "$REJETS" ] && grep -qxF -e "$TAG" -e "$CLE_REJET" "$REJETS"; then
+  etat "$TAG a echoue au test precedemment, on reste en $ACTUELLE$SUR_IMAGE"; exit 0
 fi
 
 AGE_JOURS=$(( ( $(date +%s) - $(date -d "$PUBLIEE" +%s) ) / 86400 ))
@@ -105,9 +132,9 @@ if [ "$VLLM_MAJ_CONTROLE" = oui ] && curl -sf -m 5 "$VLLM_URL/health" >/dev/null
   AVANT=$(controle_moteur || true)
   journal "Avant : $(resume_controle "$AVANT")"
 fi
-journal "Bascule de $ACTUELLE vers $TAG (vLLM indisponible quelques minutes ; « ia » passe par le cloud entre-temps)"
+journal "Bascule de $ACTUELLE vers $TAG${IMAGE_MODELE:+ (essai de ${VLLM_MODELE:-} sans son image $IMAGE_MODELE)} (vLLM indisponible quelques minutes ; « ia » passe par le cloud entre-temps)"
 OK=0
-if basculer "$DEPOT_IMAGE:$TAG"; then
+if basculer "$DEPOT_IMAGE:$TAG" ""; then
   OK=1
   if [ -n "$AVANT" ]; then
     APRES=$(controle_moteur || true)
@@ -117,16 +144,24 @@ if basculer "$DEPOT_IMAGE:$TAG"; then
 fi
 if [ "$OK" = 1 ]; then
   fixer VLLM_IMAGE_PRECEDENTE "$ANCIENNE"
-  etat "mise à jour réussie : $ACTUELLE -> $TAG${APRES:+ ($(resume_controle "$APRES"))}"
+  fixer VLLM_IMAGE_MODELE_PRECEDENTE "$IMAGE_MODELE"   # pour --retour
+  if [ -n "$IMAGE_MODELE" ]; then
+    # Le modele n'a plus besoin de son image : ia-prereglages ne la remettra plus
+    { grep -vF "${VLLM_MODELE:-} " "$STABLES_OK" 2>/dev/null || true; echo "${VLLM_MODELE:-} $TAG"; } > "$STABLES_OK.tmp"
+    mv "$STABLES_OK.tmp" "$STABLES_OK"
+    journal "${VLLM_MODELE:-} passe sur la version stable $TAG : image $IMAGE_MODELE abandonnee"
+  fi
+  etat "mise à jour réussie : $ACTUELLE -> $TAG${IMAGE_MODELE:+ (sans son image $IMAGE_MODELE)}${APRES:+ ($(resume_controle "$APRES"))}"
   webhook maj.terminee "vLLM mis à jour" "vLLM $ACTUELLE -> $TAG : modèle rechargé et testé${APRES:+ ; $(resume_controle "$APRES")}." retour
-  # Garde seulement la version actuelle et la precedente (pour --retour)
+  # Garde seulement la version actuelle, la precedente (pour --retour) et l'image de modele (idem)
   docker images --format '{{.Repository}}:{{.Tag}}' "$DEPOT_IMAGE" \
-    | grep -vxF -e "$DEPOT_IMAGE:$TAG" -e "$ANCIENNE" | xargs -r docker rmi >/dev/null 2>&1 || true
+    | grep -vxF -e "$DEPOT_IMAGE:$TAG" -e "$ANCIENNE" -e "${IMAGE_MODELE:-$ANCIENNE}" -e "${VLLM_IMAGE_MODELE:-$ANCIENNE}" \
+    | xargs -r docker rmi >/dev/null 2>&1 || true
 else
-  echo "$TAG" >> "$REJETS"
+  echo "$CLE_REJET" >> "$REJETS"
   CAUSE=${RAISON:-modèle non chargé ou test raté}
   journal "$TAG refusée ($CAUSE) : retour a $ACTUELLE"
-  if basculer "$ANCIENNE"; then
+  if basculer "$ANCIENNE" "$IMAGE_MODELE"; then
     etat "ÉCHEC de $TAG ($CAUSE) : retour à $ACTUELLE réussi"
     webhook maj.echec "Mise à jour de vLLM ratée" "$TAG refusée ($CAUSE) : retour à $ACTUELLE réussi." alerte
   else

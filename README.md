@@ -777,6 +777,8 @@ Deux places possibles :
 
 Si le modèle de texte ne redémarre pas avec la nouvelle place, la configuration d'avant revient toute seule. Incompatible avec « Deux modèles en même temps », qui occupe aussi la seconde carte.
 
+FLUX 3 Image Klein (Black Forest Labs, `flux3-klein`) est aussi proposé, sous licence FLUX Kommunity : usage non commercial seulement. Son dépôt Hugging Face est verrouillé : acceptez la licence sur https://huggingface.co/black-forest-labs/flux-3-image-klein-comfy avec votre compte, enregistrez un jeton de ce compte dans la console, puis `sudo ia-images modele ajouter flux3-klein`. Klein attend une description complète de la scène ; Open WebUI la fait écrire par le modèle de texte avant la génération.
+
 ComfyUI est construit sur la machine (PyTorch officiel pour CUDA 13 et code de ComfyUI à la version fixée par IA-Station), sans image Docker tierce. Son interface peut être ouverte au réseau local (port 8188) pour composer vos propres chaînes de traitement : elle n'a pas de mot de passe et reste donc limitée aux réseaux autorisés du pare-feu, comme Open WebUI.
 
 ```bash

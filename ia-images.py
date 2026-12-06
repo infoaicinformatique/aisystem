@@ -21,9 +21,11 @@ Deux places possibles :
            assez de place et indique, sinon, la memoire maximale possible pour les images.
 Si le modele de texte ne redemarre pas avec la nouvelle place, la configuration d'avant revient.
 
-Modeles (tous sous licence Apache 2.0, utilisables commercialement) : Z-Image Turbo (rapide,
+Modeles sous licence Apache 2.0, utilisables commercialement : Z-Image Turbo (rapide,
 photo-realiste, texte dans l'image), Qwen-Image 2512 (le meilleur pour le texte, affiches, schemas),
 Qwen-Image-Edit 2511 (retouche d'une image envoyee dans la discussion).
+FLUX 3 Image Klein (flux3-klein, Black Forest Labs) : licence FLUX Kommunity, usage non commercial ;
+depot verrouille, il faut accepter la licence sur Hugging Face et enregistrer un jeton de ce compte.
 """
 import fcntl
 import json
@@ -80,6 +82,26 @@ def _z_image(diffusion, encodeur):
             "seed": 0, "steps": 8, "cfg": 1.0, "sampler_name": "res_multistep", "scheduler": "simple", "denoise": 1.0}},
         "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
         "10": {"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": "ia-station/z-image"}},
+    }
+
+
+def _flux3_klein(diffusion, encodeur):
+    """FLUX 3 Image Klein (distille) : 15 etapes, sans guidage (cfg 1), echantillonneur er_sde, comme le
+    modele de chaine officiel de ComfyUI. Klein attend une description complete de la scene : Open WebUI
+    la fait ecrire par le modele de texte (generation de la consigne d'image), d'ou l'absence ici du
+    reecrivain de consignes de BFL (Qwen3.5 9B, 7 a 19 Go de plus)."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": diffusion, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": encodeur, "type": "flux3", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae.safetensors"}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+        "7": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+        "8": {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0], "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0],
+            "seed": 0, "steps": 15, "cfg": 1.0, "sampler_name": "er_sde", "scheduler": "simple", "denoise": 1.0}},
+        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": "ia-station/flux3-klein"}},
     }
 
 
@@ -144,6 +166,7 @@ NOEUDS_RETOUCHE = [
 ZI = "Comfy-Org/z_image_turbo"
 QI = "Comfy-Org/Qwen-Image_ComfyUI"
 QE = "Comfy-Org/Qwen-Image-Edit_ComfyUI"
+FK = "black-forest-labs/flux-3-image-klein-comfy"   # depot verrouille : licence a accepter sur Hugging Face
 # fichier : (depot Hugging Face, chemin dans le depot, dossier de ComfyUI, taille approximative en Go)
 FICHIERS = {
     "z_image_turbo_bf16.safetensors": (ZI, "split_files/diffusion_models/z_image_turbo_bf16.safetensors", "diffusion_models", 12.3),
@@ -155,6 +178,11 @@ FICHIERS = {
     "qwen_2.5_vl_7b_fp8_scaled.safetensors": (QI, "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors", "text_encoders", 9.4),
     "qwen_image_vae.safetensors": (QI, "split_files/vae/qwen_image_vae.safetensors", "vae", 0.3),
     "qwen_image_edit_2511_fp8mixed.safetensors": (QE, "split_files/diffusion_models/qwen_image_edit_2511_fp8mixed.safetensors", "diffusion_models", 20.5),
+    "flux3-image-klein-bf16.safetensors": (FK, "diffusion_models/flux3-image-klein-bf16.safetensors", "diffusion_models", 11.1),
+    "flux3-image-klein-int8-convrot.safetensors": (FK, "diffusion_models/flux3-image-klein-int8-convrot.safetensors", "diffusion_models", 5.8),
+    "qwen3vl_4b_bf16.safetensors": (FK, "text_encoders/qwen3vl_4b_bf16.safetensors", "text_encoders", 8.9),
+    "qwen3vl_4b_int8_convrot.safetensors": (FK, "text_encoders/qwen3vl_4b_int8_convrot.safetensors", "text_encoders", 4.9),
+    "flux2-vae.safetensors": (FK, "vae/flux2-vae.safetensors", "vae", 0.3),
 }
 
 CATALOGUE = {
@@ -180,6 +208,16 @@ CATALOGUE = {
         "fichiers": ["qwen_image_edit_2511_fp8mixed.safetensors", "qwen_2.5_vl_7b_fp8_scaled.safetensors", "qwen_image_vae.safetensors"],
         "workflow": _qwen_image_edit,
         "taille": "", "retouche": True,
+    },
+    "flux3-klein": {
+        "nom": "FLUX 3 Image Klein",
+        "description": "Black Forest Labs, très détaillé et photo-réaliste (une dizaine de secondes). Licence FLUX Kommunity : "
+                       "usage non commercial (à accepter sur Hugging Face avant l'installation).",
+        "fichiers": ["flux3-image-klein-bf16.safetensors", "qwen3vl_4b_bf16.safetensors", "flux2-vae.safetensors"],
+        "workflow": lambda: _flux3_klein("flux3-image-klein-bf16.safetensors", "qwen3vl_4b_bf16.safetensors"),
+        "fichiers_leger": ["flux3-image-klein-int8-convrot.safetensors", "qwen3vl_4b_int8_convrot.safetensors", "flux2-vae.safetensors"],
+        "workflow_leger": lambda: _flux3_klein("flux3-image-klein-int8-convrot.safetensors", "qwen3vl_4b_int8_convrot.safetensors"),
+        "taille": "1024x1024", "retouche": False,
     },
 }
 DEFAUT = "z-image-turbo"
@@ -392,6 +430,19 @@ def telecharger(nom_fichier):
                         palier = recu * 10 // total
                         dire(f"  {nom_fichier} : {palier * 10} %")
             break
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise Erreur(f"Telechargement de {nom_fichier} refuse par Hugging Face ({e.code}) : ce modele est verrouille. "
+                             f"Acceptez sa licence sur https://huggingface.co/{depot} avec votre compte, puis enregistrez "
+                             "un jeton Hugging Face de ce compte dans la console (onglet Modele & inference).")
+            if essai == 5:
+                raise Erreur(f"Telechargement de {nom_fichier} impossible : {e}")
+            dire(f"  coupure ({e}), nouvel essai dans {essai * 10} s")
+            time.sleep(essai * 10)
+            deja = os.path.getsize(partiel) if os.path.exists(partiel) else 0
+            if deja:
+                entetes["Range"] = f"bytes={deja}-"
+            req = urllib.request.Request(req.full_url, headers=entetes)
         except (OSError, urllib.error.URLError) as e:
             if essai == 5:
                 raise Erreur(f"Telechargement de {nom_fichier} impossible : {e}")

@@ -4,7 +4,9 @@
 ARG BASE=pytorch/pytorch:2.14.1-cuda13.0-cudnn9-runtime
 FROM ${BASE}
 ARG COMFYUI_VERSION=v0.47.2
-ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 HOME=/tmp
+# PIP_BREAK_SYSTEM_PACKAGES : les images PyTorch recentes marquent leur Python « externally-managed »
+# (PEP 668) ; dans ce conteneur jetable on installe a cote de leur PyTorch, sans environnement virtuel.
+ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_BREAK_SYSTEM_PACKAGES=1 HOME=/tmp
 WORKDIR /comfyui
 # Code de ComfyUI a la version demandee (archive de l'etiquette publiee sur GitHub)
 RUN python -c "import io, tarfile, urllib.request; \

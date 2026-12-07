@@ -81,8 +81,18 @@ def lire_conf(chemin=None):
     return valeurs
 
 
+# IA_UNE_CARTE=1 : estimations pour le modele seul sur la premiere carte, l'autre servant a autre chose
+# (images sur la seconde carte) ; les documents n'y prennent alors que leur part d'une carte.
+UNE_CARTE = os.environ.get("IA_UNE_CARTE") == "1"
+
+
 def cartes(conf):
     """Memoire de chaque carte (octets), lue par nvidia-smi ; a defaut, la configuration."""
+    toutes = cartes_machine(conf)
+    return toutes[:1] if UNE_CARTE else toutes
+
+
+def cartes_machine(conf):
     force = os.environ.get("IA_GPU_MEMOIRE_MIO")
     if force:
         return [int(x) * 1024 * 1024 for x in force.split(",")]
@@ -232,16 +242,16 @@ def lire_modele(dossier):
     # Poids reellement charges sur les cartes, mesures aux demarrages precedents (sans decodage speculatif
     # de preference) : les fichiers comptent parfois des parties que vLLM ne charge pas (Qwen3.6 NVFP4 :
     # 23,4 Go de fichiers, 12,7 Go charges)
-    par_tp = {}   # {cartes de la copie : {methode speculative : octets par carte}}
+    par_mode = {}   # {tp1, tp2, dp2... : {methode speculative : octets par carte}}
     for k, v in lire_mesures().items():
         morceaux = k.split("|")
-        if len(morceaux) == 4 and morceaux[:2] == ["poids", depot] and re.fullmatch(r"tp\d+", morceaux[3]) \
+        if len(morceaux) == 4 and morceaux[:2] == ["poids-carte", depot] and re.fullmatch(r"(tp|dp)\d+", morceaux[3]) \
                 and isinstance(v, int) and v > 0:
-            par_tp.setdefault(int(morceaux[3][2:]), {})[morceaux[2]] = v
+            par_mode.setdefault(morceaux[3], {})[morceaux[2]] = v
     # Sans decodage speculatif de preference, sinon la plus petite mesure (poids du brouillon en moins)
-    poids_carte = {tp: d.get("non") or min(d.values()) for tp, d in par_tp.items()}
-    if 1 in poids_carte:
-        poids = poids_carte[1]
+    poids_carte = {mode: d.get("non") or min(d.values()) for mode, d in par_mode.items()}
+    if "tp1" in poids_carte:
+        poids = poids_carte["tp1"]
     couches = t["num_hidden_layers"]
     tetes = t.get("num_attention_heads") or 1
     tetes_kv = t.get("num_key_value_heads") or tetes
@@ -311,6 +321,7 @@ def demarrages_journal(texte):
             spec = re.search(r"'speculative_config': \{[^}]*'method': '([^']+)'", a)
             cur = {"modele": val("model"), "kv": val("kv_cache_dtype") or "auto", "spec": spec[1] if spec else "non",
                    "tp": int(val("tensor_parallel_size", r"(\d+)") or 1), "seqs": int(val("max_num_seqs", r"(\d+)") or SEQS_DEFAUT),
+                   "dp": int(val("data_parallel_size", r"(\d+)") or 1),
                    "kv_gio": None}
             continue
         if not cur or not cur["modele"]:
@@ -328,7 +339,10 @@ def demarrages_journal(texte):
             sortie.append({**{k: cur[k] for k in ("modele", "kv", "spec", "seqs")},
                            "copie_octets": int(cur["kv_gio"] * GIO * cur["tp"]), "tokens": int(m[1].replace(",", "")),
                            # Poids reellement charges sur chaque carte (le decoupage n'est pas toujours moitie-moitie)
-                           "tp": cur["tp"], "poids_carte_octets": int(cur["charge_gio"] * GIO) if cur.get("charge_gio") else 0})
+                           # Mode de la copie : tpN (coupee sur N cartes) ou dpN (une par carte : vLLM repartit
+                           # alors les experts des modeles MoE sur les N cartes, d'ou moins de poids par carte)
+                           "mode": f"dp{cur['dp']}" if cur["dp"] > 1 else f"tp{cur['tp']}",
+                           "poids_carte_octets": int(cur["charge_gio"] * GIO) if cur.get("charge_gio") else 0})
             cur = dict(cur, modele=None) if "EngineCore_DP" not in ligne else cur
     return sortie
 
@@ -342,6 +356,10 @@ def mesurer():
     except (OSError, subprocess.TimeoutExpired):
         return 0
     mesures, nouvelles = lire_mesures(), 0
+    # Anciennes cles « poids|... » : le mode une copie par carte y etait pris pour une carte seule
+    for k in [k for k in mesures if k.startswith("poids|")]:
+        del mesures[k]
+        nouvelles += 1
     for d in demarrages_journal(texte):
         cle = f"{d['modele']}|{d['kv']}|{d['spec']}"
         point = [d["copie_octets"], d["tokens"], d["seqs"]]
@@ -352,8 +370,8 @@ def mesurer():
             nouvelles += 1
         if d.get("poids_carte_octets"):
             # Poids charges par carte, par methode speculative (MTP, EAGLE... ajoutent leurs propres poids)
-            # et par nombre de cartes de la copie
-            cle_p = f"poids|{d['modele']}|{d['spec']}|tp{d['tp']}"
+            # et par mode de la copie
+            cle_p = f"poids-carte|{d['modele']}|{d['spec']}|{d['mode']}"
             if mesures.get(cle_p) != d["poids_carte_octets"]:
                 mesures[cle_p] = d["poids_carte_octets"]
                 nouvelles += 1
@@ -407,11 +425,25 @@ def cout_token(m, kv, spec, seqs, mesures=None):
 
 def poids_par_carte(m, repartition, n):
     """Octets des poids sur chaque carte : mesures des demarrages precedents si possible, sinon calcul."""
-    cartes = 1 if repartition == "dp" or n == 1 else n
-    mesure = (m.get("poids_carte_mesure") or {}).get(cartes)
+    mode = "tp1" if n == 1 else (f"dp{n}" if repartition == "dp" else f"tp{n}")
+    mesure = (m.get("poids_carte_mesure") or {}).get(mode)
     if mesure:
         return mesure
-    return m["poids"] * 1.02 if cartes == 1 else m["poids"] * 1.03 / n
+    return m["poids"] * 1.02 if n == 1 or repartition == "dp" else m["poids"] * 1.03 / n
+
+
+def requetes_max(m, memoires, util, repartition):
+    """Modeles hybrides : vLLM reserve un bloc d'etat (couches lineaires) par requete admise et refuse de
+    demarrer si max_num_seqs depasse le nombre de blocs. Borne prudente : memoire du cache d'une carte /
+    etat d'une requete sur cette carte (vLLM 0.34 : 146 blocs pour 2,95 Go avec Qwen3.6, cette borne en
+    donne 96). None : pas de limite."""
+    etat = m.get("etat_requete") or 0
+    if not etat:
+        return None
+    n = len(memoires)
+    libre = min(memoires) * util - RESERVE_CARTE - poids_par_carte(m, repartition, n)
+    parts = n if repartition == "tp" and n > 1 else 1
+    return max(0, int(libre / (etat / parts)))
 
 
 def capacite(m, memoires, util, repartition, kv, spec="non", seqs=64, mesures=None):
@@ -442,8 +474,8 @@ def part_documents(memoires):
     if st.get("IA_RAG", "oui") == "non" or st.get("IA_RAG_GPU") != "oui" or not memoires:
         return 0.0
     go = int(st["IA_RAG_GPU_GO"]) if st.get("IA_RAG_GPU_GO", "").isdigit() else 3
-    if len(memoires) < 2:
-        go *= 2
+    if len(memoires) < 2 and not UNE_CARTE:
+        go *= 2   # une seule carte dans la machine : elle porte les deux services
     return go * GIO / min(memoires)
 
 
@@ -516,6 +548,11 @@ def prereglages(m, memoires, conf, brouillons, moteur="vllm"):
         if kv == "auto" and (capacite(m, memoires, util, repartition, "auto", speculatif[0], seqs) or 0) \
                 < ctx * max(pleins_auto, minimum_requetes):
             kv = kv_fp8   # pas assez de place en precision d'origine : cache KV FP8
+        borne = requetes_max(m, memoires, util, repartition)
+        if borne is not None and seqs > borne:
+            seqs = max(8, borne // 8 * 8)
+            if seqs > borne:
+                return   # meme 8 requetes ne tiennent pas
         cap = capacite(m, memoires, util, repartition, kv, speculatif[0], seqs)
         # Modeles hybrides : chaque requete admise reserve un etat ; trop de requetes simultanees etouffent le
         # cache. On en admet moins tant que le cache ne tient pas la moitie d'entre elles (requetes courantes).
@@ -590,7 +627,9 @@ def inventaire():
         fiche = {"depot": m["depot"], "taille_go": round(m.get("poids_fichiers", m["poids"]) / 1e9, 1),
                  # Memoire minimale par carte, sans cache KV : poids, activations, graphes CUDA (ia-images)
                  "besoin_carte_mio": {"tp": int((poids_par_carte(m, "tp", n) + RESERVE_CARTE) / 2 ** 20),
-                                      "dp": int((poids_par_carte(m, "dp", n) + RESERVE_CARTE) / 2 ** 20)},
+                                      "dp": int((poids_par_carte(m, "dp", n) + RESERVE_CARTE) / 2 ** 20),
+                                      # Seul sur une carte (images sur l'autre)
+                                      "une": int((poids_par_carte(m, "tp", 1) + RESERVE_CARTE) / 2 ** 20)},
                  "quantification": m["quantification"],
                  "type": m["type"], "moe": m["moe"], "contexte_max": m["contexte_max"], "mtp": m["mtp"], "actuel": actuel}
         for moteur in MOTEURS:

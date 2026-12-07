@@ -66,9 +66,14 @@ CATALOGUE = {
         "description": "Retouche d'une image envoyee dans la discussion (Apache 2.0), pleine qualite."},
 }
 DEFAUT = "qwen-image-2512"
+# Decodage VAE (image finale) par tuiles, reparti sur les deux cartes : sans lui, une image 1328 x 1328
+# deborde en mode qualite (27,5 Gio de poids par carte, decodage d'environ 4 Gio d'un bloc).
+VAE = ["--vae-use-tiling", "--vae-patch-parallel-size", "2"]
 MODES = {
-    "qualite": ["--tensor-parallel-size", "2", "--text-encoder-tp-size", "2"],
-    "vitesse": ["--usp", "2", "--quantization", "fp8", "--enable-cpu-offload"],
+    "qualite": ["--tensor-parallel-size", "2", "--text-encoder-tp-size", "2", *VAE],
+    # Transformeur en FP8 (une copie par carte), encodeur du texte en memoire vive entre deux images
+    "vitesse": ["--usp", "2", "--diffusion-quantization-config", '{"transformer":{"method":"fp8"}}',
+                "--enable-cpu-offload", *VAE],
 }
 
 
@@ -360,11 +365,14 @@ def essai(r):
         rep = http(f"{URL}/v1/images/edits", timeout=900, brut=corps,
                    entetes={"Content-Type": f"multipart/form-data; boundary={frontiere}"})
     else:
+        # Taille pleine (la memoire la plus demandee, au decodage), peu d'etapes : un debordement se voit ici
         rep = http(f"{URL}/v1/images/generations", {"model": m["depot"], "prompt": "a red apple on a wooden table",
-                                                     "size": "512x512", "num_inference_steps": 8, "seed": 1}, timeout=900)
+                                                     "size": m["taille"] or "1024x1024", "num_inference_steps": 4,
+                                                     "seed": 1}, timeout=900)
     if not ((rep or {}).get("data") or [{}])[0].get("b64_json"):
         raise Erreur(f"Image d'essai non recue : {json.dumps(rep)[:300]}")
-    dire(f"Essai {m['nom']} : image {'retouchee' if m['retouche'] else 'generee'} en {time.time() - debut:.0f} s (8 etapes, 512 x 512).")
+    dire(f"Essai {m['nom']} : image {'retouchee' if m['retouche'] else 'generee'} en {time.time() - debut:.0f} s "
+         f"({'8 etapes' if m['retouche'] else '4 etapes, ' + (m['taille'] or '1024x1024')}).")
 
 
 # ------------------------------------------------------------------------- commandes
@@ -567,7 +575,8 @@ def options(args):
     racine()
     if not image_presente():
         raise Erreur("vLLM-Omni n'est pas encore telecharge (ia-studio preparer).")
-    p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "vllm", IMAGE, "serve", "--help=all"],
+    # Une carte visible : vLLM en a besoin pour construire la liste des options (rien n'y est charge)
+    p = subprocess.run(["docker", "run", "--rm", "--gpus", "all", "--entrypoint", "vllm", IMAGE, "serve", "--omni", "--help=all"],
                        capture_output=True, text=True, timeout=300)
     print(p.stdout or p.stderr)
     return p.returncode

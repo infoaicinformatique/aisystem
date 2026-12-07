@@ -3589,13 +3589,13 @@ function afficherArchive(x) {
     const j = el('div', 'jauge'); j.innerHTML = '<i></i>'; j.firstChild.style.width = (a.total ? 100 * (1 - a.libre / a.total) : 0) + '%';
     blocs.push(el('h3', '', 'Sur le disque d\'archives'), j, el('small', '', `${go1(a.libre)} libres sur ${go1(a.total)}.`));
     blocs.push(...(a.modeles.length ? a.modeles.map(m => ligne(m.depot,
-      `${go1(m.octets)}` + (m.complet ? '' : ' · copie interrompue') + (m.sur_machine ? ' · aussi sur la machine' : ''),
+      `${go1(m.octets)}` + (m.inutilisable ? ' · copie INUTILISABLE (poids absents) : à supprimer, modèle à retélécharger' : m.complet ? '' : ' · copie interrompue') + (m.sur_machine ? ' · aussi sur la machine' : ''),
       [bouton('Ramener', 'petit', m.complet && !m.sur_machine, {action: 'ramener', depot: m.depot},
               `Recopier ${m.depot} (${go1(m.octets)}) sur la machine ? (la copie d'archives est gardée)`,
               m.sur_machine ? 'Déjà sur la machine' : ''),
        bouton('Supprimer', 'danger petit', true, {action: 'supprimer', depot: m.depot},
               `Supprimer la copie d'archives de ${m.depot} ?` + (m.sur_machine ? '' : ' Ce modèle n\'est plus sur la machine : il faudra le retélécharger.'))],
-      m.complet ? '' : 'etat-att')) : [el('p', 'discret', 'Aucun modèle rangé.')]));
+      m.inutilisable ? 'etat-ko' : m.complet ? '' : 'etat-att')) : [el('p', 'discret', 'Aucun modèle rangé.')]));
     blocs.push(el('h3', '', 'Sur la machine'));
     blocs.push(...x.machine.map(m => ligne(m.depot, `${go1(m.octets)}` + (m.en_service ? ' · en service' : '') + (m.archive ? ' · copie sur le disque d\'archives' : ''),
       [bouton(m.archive ? 'Ranger (immédiat)' : 'Ranger', 'petit', !m.en_service && !m.telechargement && m.complet,

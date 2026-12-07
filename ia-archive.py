@@ -139,27 +139,31 @@ def depot_de(nom):
 
 
 def taille(chemin):
-    total = 0
+    """Octets reels du modele. Les liens sont suivis : huggingface_hub range les gros fichiers dans un
+    magasin partage (hub/blobs/xx/...), hors du dossier du modele ; chaque fichier compte une fois."""
+    vus, total = set(), 0
     for racine, _, fichiers in os.walk(chemin):
         for f in fichiers:
-            p = os.path.join(racine, f)
-            if not os.path.islink(p):
-                try:
-                    total += os.path.getsize(p)
-                except OSError:
-                    pass
+            r = os.path.realpath(os.path.join(racine, f))
+            if r not in vus and os.path.isfile(r):
+                vus.add(r)
+                total += os.path.getsize(r)
     return total
 
 
 def inventaire(chemin):
-    """{chemin relatif : taille ou cible du lien} : sert a verifier qu'une copie est complete."""
+    """{chemin relatif : taille du fichier reel (liens suivis), ou « absent » pour un lien sans fichier} :
+    sert a verifier qu'une copie est complete, contenu compris."""
     vus = {}
-    for racine, dossiers, fichiers in os.walk(chemin):
-        for f in fichiers + [x for x in dossiers if os.path.islink(os.path.join(racine, x))]:
+    for racine, _, fichiers in os.walk(chemin):
+        for f in fichiers:
             p = os.path.join(racine, f)
-            rel = os.path.relpath(p, chemin)
-            vus[rel] = ("lien", os.readlink(p)) if os.path.islink(p) else ("fichier", os.path.getsize(p))
+            vus[os.path.relpath(p, chemin)] = os.path.getsize(p) if os.path.isfile(p) else "absent"
     return vus
+
+
+def liens_morts(chemin):
+    return [k for k, v in inventaire(chemin).items() if v == "absent"]
 
 
 def modeles_machine():
@@ -178,8 +182,10 @@ def modeles_archives():
     for nom in sorted(os.listdir(dossier_archive())):
         p = os.path.join(dossier_archive(), nom)
         if nom.startswith("models--") and os.path.isdir(p):
-            sortie.append({"depot": depot_de(nom), "octets": taille(p),
-                           "complet": not os.path.exists(os.path.join(p, ".ia-copie-en-cours"))})
+            # Copie faite avant la correction des liens : des liens vers des fichiers jamais copies
+            morts = liens_morts(p)
+            sortie.append({"depot": depot_de(nom), "octets": taille(p), "inutilisable": bool(morts),
+                           "complet": not morts and not os.path.exists(os.path.join(p, ".ia-copie-en-cours"))})
     return sortie
 
 
@@ -224,7 +230,9 @@ def afficher():
     if a["monte"]:
         print(f"\nDisque d'archives monte sur {a['chemin']} : {fr(a['libre'])} libres sur {fr(a['total'])}.")
         for m in a["modeles"]:
-            print(f"  {m['depot']:60} {fr(m['octets']):>9}" + ("" if m["complet"] else "  (copie interrompue)")
+            print(f"  {m['depot']:60} {fr(m['octets']):>9}"
+                  + ("  (copie INUTILISABLE : fichiers des poids absents, modele a retelecharger)" if m.get("inutilisable")
+                     else "" if m["complet"] else "  (copie interrompue)")
                   + ("  (aussi sur la machine)" if m["sur_machine"] else ""))
         if not a["modeles"]:
             print("  (aucun modele range)")
@@ -305,7 +313,9 @@ def copier(source, dest):
     """rsync avec progression par paliers de 10 % ; reprend une copie interrompue."""
     os.makedirs(dest, exist_ok=True)
     # --delete : copie exacte (anciens fichiers d'une version precedente retires), sauf la marque de copie en cours
-    p = subprocess.Popen(["rsync", "-a", "--delete", "--exclude=.ia-copie-en-cours", "--partial", "--inplace",
+    # --copy-links : les gros fichiers sont des liens vers le magasin partage de huggingface_hub ; la copie
+    # doit contenir les fichiers eux-memes (un lien sans fichier fait echouer rsync : rien n'est supprime)
+    p = subprocess.Popen(["rsync", "-a", "--copy-links", "--delete", "--exclude=.ia-copie-en-cours", "--partial", "--inplace",
                           "--no-inc-recursive", "--info=progress2",
                           source.rstrip("/") + "/", dest.rstrip("/") + "/"],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -343,6 +353,8 @@ def ranger(depot):
         raise Erreur(f"{depot} est en cours de telechargement ou incomplet : rien n'est range.")
     src = os.path.join(HUB, nom_dossier(depot))
     dst = os.path.join(dossier_archive(), nom_dossier(depot))
+    if liens_morts(src):
+        raise Erreur(f"{depot} est incomplet sur la machine (fichiers manquants) : rien n'est range.")
     besoin = taille(src) - (taille(dst) if os.path.isdir(dst) else 0)
     libre = shutil.disk_usage(MONTAGE).free
     if besoin > libre:
@@ -356,6 +368,9 @@ def ranger(depot):
     attendu, obtenu = inventaire(src), inventaire(dst)
     obtenu.pop(".ia-copie-en-cours", None)
     manquants = [k for k, x in attendu.items() if obtenu.get(k) != x]
+    # Garde-fou : la copie doit contenir les octets du modele, pas seulement des liens
+    if not manquants and (liens_morts(dst) or any(os.path.islink(os.path.join(r, f)) for r, _, fs in os.walk(dst) for f in fs)):
+        manquants = ["(liens au lieu des fichiers)"]
     if manquants:
         raise Erreur(f"Copie incomplete ({len(manquants)} fichier(s) differents, ex. {manquants[0]}) : le modele reste sur la machine.")
     os.remove(marque)
@@ -381,6 +396,9 @@ def ramener(depot):
     if os.path.exists(os.path.join(src, ".ia-copie-en-cours")):
         raise Erreur(f"La copie de {depot} sur le disque d'archives est incomplete (rangement interrompu) : "
                      "rangez-le de nouveau depuis la machine, ou supprimez cette copie.")
+    if liens_morts(src):
+        raise Erreur(f"La copie de {depot} sur le disque d'archives ne contient pas les poids du modele (rangee avant "
+                     "la correction de ia-archive) : supprimez-la et retelechargez le modele.")
     dst = os.path.join(HUB, nom_dossier(depot))
     besoin = taille(src) - (taille(dst) if os.path.isdir(dst) else 0)
     libre = shutil.disk_usage(HUB).free

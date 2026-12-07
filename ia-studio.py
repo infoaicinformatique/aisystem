@@ -19,7 +19,8 @@ Modes :
            reste en memoire vive : plus rapide, qualite un peu moindre (experimental).
 Si une carte manque de place, les services des documents (embeddings, reranker) sont arretes pendant la
 seance et reviennent a la fin. Le studio ne survit pas a un redemarrage de la machine : le texte revient.
-Dans Open WebUI, le studio remplace pendant la seance les modeles de ComfyUI (bouton « Image »).
+Dans Open WebUI, le studio apparait pendant la seance comme un modele (« Studio images : ... ») : choisissez-le
+et decrivez l'image voulue, aucun modele de texte n'est necessaire.
 """
 import fcntl
 import json
@@ -336,8 +337,234 @@ def regler_webui(r):
              f"({[l for l in (p.stderr or p.stdout).strip().splitlines() if l.strip()][-1:] or '?'}).")
         dire(f"  A la main : Administration > Reglages > Images, connexion OpenAI, URL {URL}/v1, modele {c['config']['model_ids'][0]}.")
         return
+    erreur = pipe_webui(r, "installer")
     executer("docker", "restart", "open-webui", check=False)
-    dire(f"Open WebUI regle : {c['name']} (bouton « Image » sous la zone de saisie).")
+    if erreur:
+        dire(f"ATTENTION : modele « Studio images » non installe dans Open WebUI ({erreur}).")
+    else:
+        dire(f"Open WebUI regle : choisissez le modele « Studio images : {CATALOGUE[r['modele']]['nom']} » "
+             "dans la liste des modeles et decrivez l'image voulue.")
+
+
+# ------------------------------------------------------------------------- Open WebUI : modele « Studio images »
+# Une fonction « pipe » d'Open WebUI qui apparait comme un modele dans la liste : chaque message est envoye tel quel
+# a vLLM-Omni (aucun modele de texte necessaire) et l'image revient dans la discussion. Activee au debut de la
+# seance, desactivee a la fin (la fiche du modele est gardee : reglages et droits d'acces conserves).
+ID_PIPE = "ia_studio"               # identifiant Open WebUI (sans point)
+
+CODE_PIPE = r'''"""
+title: Studio images (IA-Station)
+description: Images creees par le studio d'IA-Station (vLLM-Omni sur les deux cartes). Installe et retire par ia-studio.
+"""
+import asyncio
+import base64
+import json
+import re
+import time
+
+import aiohttp
+from pydantic import BaseModel, Field
+
+REGLAGES = __REGLAGES__
+FORMATS = {"carre": "1328x1328", "paysage": "1664x928", "portrait": "928x1664", "photo": "1472x1140",
+           "photo-portrait": "1140x1472"}
+VERROU = asyncio.Lock()     # une image a la fois : vLLM-Omni occupe les deux cartes
+
+
+class Pipe:
+    class Valves(BaseModel):
+        etapes: int = Field(default=REGLAGES["etapes"], ge=1, le=100, description="Etapes par defaut")
+        taille: str = Field(default=REGLAGES["taille"], description="Taille par defaut (LxH)")
+        negatif: str = Field(default="", description="Consigne negative par defaut")
+
+    def __init__(self):
+        self.valves = self.Valves()
+
+    @staticmethod
+    def _options(texte):
+        """Options ecrites dans le message : --paysage, --portrait, --carre, --taille 1664x928, --etapes 30,
+        --graine 42, --negatif "texte". Le reste est la consigne."""
+        o = {}
+        def prendre(m):
+            cle, val = m.group(1).lower(), (m.group(2) or m.group(3) or "").strip()
+            o[cle] = val
+            return " "
+        texte = re.sub(r'--(taille|etapes|étapes|graine|negatif|négatif)\s+(?:"([^"]*)"|(\S+))', prendre, texte, flags=re.I)
+        for nom, taille in FORMATS.items():
+            texte, n = re.subn(rf"--{nom}(?![\w-])", " ", texte, flags=re.I)
+            if n:
+                o["taille"] = taille
+        return " ".join(texte.split()), o
+
+    @staticmethod
+    def _consigne_et_image(messages):
+        dernier = next((m for m in reversed(messages or []) if m.get("role") == "user"), {})
+        c, texte, image = dernier.get("content"), "", None
+        if isinstance(c, str):
+            texte = c
+        for p in c if isinstance(c, list) else []:
+            if p.get("type") == "text":
+                texte += " " + (p.get("text") or "")
+            elif p.get("type") == "image_url" and image is None:
+                image = (p.get("image_url") or {}).get("url")
+        return texte.strip(), image
+
+    async def _image_jointe(self, url, user):
+        if not url:
+            return None
+        if not url.startswith("data:"):
+            from open_webui.utils.files import get_image_base64_from_url
+            url = await get_image_base64_from_url(url, user=user)
+        m = re.match(r"data:(image/[\w.+-]+);base64,(.*)", url or "", re.S)
+        return (m.group(1), base64.b64decode(m.group(2))) if m else None
+
+    async def _afficher(self, png, request, metadata, user):
+        """Image enregistree dans les fichiers d'Open WebUI (lien court dans la discussion) ; a defaut, image en ligne."""
+        try:
+            from open_webui.routers.images import upload_image
+            _, f = await upload_image(request, png, "image/png", metadata or {}, user, name="studio")
+            return f["url"]
+        except Exception:
+            return "data:image/png;base64," + base64.b64encode(png).decode()
+
+    async def pipe(self, body, __user__=None, __request__=None, __metadata__=None, __event_emitter__=None,
+                   __task__=None, __files__=None):
+        texte, url_image = self._consigne_et_image(body.get("messages"))
+        if __task__:
+            # Titres, etiquettes, suggestions : pas d'image, reponse immediate
+            if "title" in str(__task__):
+                return json.dumps({"title": (texte[:50] or "Image")})
+            return json.dumps({"tags": [], "follow_ups": [], "queries": []})
+
+        async def etat(description, fini=False):
+            if __event_emitter__:
+                await __event_emitter__({"type": "status", "data": {"description": description, "done": fini}})
+
+        consigne, o = self._options(texte)
+        if not consigne:
+            return ("Decrivez l'image voulue. Options : --paysage, --portrait, --carre, --taille 1664x928, "
+                    "--etapes 30, --graine 42, --negatif \"flou, texte\".")
+        from open_webui.models.users import Users
+        user = await Users.get_user_by_id((__user__ or {}).get("id", ""))
+        etapes = o.get("etapes") or o.get("étapes") or str(self.valves.etapes)
+        etapes = int(etapes) if etapes.isdigit() and 1 <= int(etapes) <= 100 else self.valves.etapes
+        taille = o.get("taille") or self.valves.taille
+        if not re.fullmatch(r"\d{3,4}x\d{3,4}", taille or ""):
+            taille = REGLAGES["taille"]
+        negatif = o.get("negatif") or o.get("négatif") or self.valves.negatif
+        graine = o.get("graine", "")
+
+        jointe = None
+        if REGLAGES["retouche"]:
+            if not url_image:
+                for f in __files__ or []:
+                    if f.get("type") == "image" or str(f.get("content_type", "")).startswith("image/"):
+                        url_image = f.get("url")
+            jointe = await self._image_jointe(url_image, user)
+            if not jointe:
+                return "Ce modele retouche une image : joignez une photo a votre message (trombone), avec la consigne."
+
+        if VERROU.locked():
+            await etat("Une autre image est en cours : attente...")
+        async with VERROU:
+            debut = time.time()
+            await etat(f"Creation de l'image ({etapes} etapes, {taille if not jointe else 'retouche'})...")
+            delai = aiohttp.ClientTimeout(total=1200)
+            try:
+                async with aiohttp.ClientSession(timeout=delai) as s:
+                    if jointe:
+                        form = aiohttp.FormData()
+                        for k, v in {"model": REGLAGES["depot"], "prompt": consigne, "num_inference_steps": str(etapes),
+                                     "output_format": "png", **({"seed": graine} if graine.isdigit() else {}),
+                                     **({"negative_prompt": negatif} if negatif else {})}.items():
+                            form.add_field(k, v)
+                        ext = jointe[0].split("/")[-1].replace("jpeg", "jpg")
+                        form.add_field("image", jointe[1], filename=f"photo.{ext}", content_type=jointe[0])
+                        req = s.post(REGLAGES["url"] + "/v1/images/edits", data=form)
+                    else:
+                        corps = {"model": REGLAGES["depot"], "prompt": consigne, "size": taille, "n": 1,
+                                 "num_inference_steps": etapes, "response_format": "b64_json"}
+                        if negatif:
+                            corps["negative_prompt"] = negatif
+                        if graine.isdigit():
+                            corps["seed"] = int(graine)
+                        req = s.post(REGLAGES["url"] + "/v1/images/generations", json=corps)
+                    async with req as r:
+                        rep = await r.json(content_type=None)
+            except Exception as e:
+                await etat("Echec", True)
+                return f"Le studio ne repond pas ({e}). La seance de studio est-elle toujours en cours ?"
+            b64 = ((rep or {}).get("data") or [{}])[0].get("b64_json") if isinstance(rep, dict) else None
+            if not b64:
+                await etat("Echec", True)
+                return "Le studio n'a pas renvoye d'image : " + json.dumps(rep, ensure_ascii=False)[:400]
+            lien = await self._afficher(base64.b64decode(b64), __request__, __metadata__, user)
+            duree = time.time() - debut
+        await etat(f"Image prete en {duree:.0f} s", True)
+        details = f"{REGLAGES['nom']}, {etapes} etapes" + ("" if jointe else f", {taille}") + (f", graine {graine}" if graine else "")
+        return f"![{consigne[:80]}]({lien})\n\n*{details}, {duree:.0f} s*"
+'''
+
+SCRIPT_PIPE = r'''
+import asyncio, json, sys
+
+async def principal():
+    from open_webui.models.functions import Functions, FunctionForm, FunctionMeta
+    from open_webui.models.models import Models, ModelForm, ModelMeta, ModelParams
+    from open_webui.models.users import Users
+    action, fid = sys.argv[1], sys.argv[2]
+    if action == "retirer":
+        if await Functions.get_function_by_id(fid):
+            await Functions.update_function_by_id(fid, {"is_active": False})
+        print("IA-RESULTAT retire")
+        return
+    p, code = json.loads(sys.argv[3]), sys.stdin.read()
+    admin = await Users.get_super_admin_user()
+    if not admin:
+        raise SystemExit("aucun administrateur dans Open WebUI")
+    description = p["description"]
+    if await Functions.get_function_by_id(fid):
+        await Functions.update_function_by_id(fid, {"name": p["nom"], "content": code,
+                                                    "meta": {"description": description}, "is_active": True})
+    else:
+        await Functions.insert_new_function(admin.id, "pipe", FunctionForm(id=fid, name=p["nom"], content=code,
+                                                                           meta=FunctionMeta(description=description)))
+        await Functions.update_function_by_id(fid, {"is_active": True})
+    capacites = {"vision": p["retouche"], "file_upload": p["retouche"], "web_search": False, "image_generation": False,
+                 "code_interpreter": False, "citations": False, "status_updates": True, "builtin_tools": False}
+    form = ModelForm(id=fid, base_model_id=None, name=p["nom"], params=ModelParams(), is_active=True,
+                     meta=ModelMeta(description=description, capabilities=capacites),
+                     access_grants=[{"principal_type": "user", "principal_id": "*", "permission": "read"}])
+    if await Models.get_model_by_id(fid):
+        await Models.update_model_by_id(fid, form)
+    else:
+        await Models.insert_new_model(form, admin.id)
+    print("IA-RESULTAT installe")
+
+asyncio.run(principal())
+'''
+
+
+def pipe_webui(r, action):
+    """Active (« installer ») ou desactive (« retirer ») le modele « Studio images » d'Open WebUI. Rend un message d'erreur ou ''."""
+    if TEST or etat_conteneur("open-webui") != "running":
+        return "" if TEST else "Open WebUI n'est pas demarre"
+    entree, args = "", [action, ID_PIPE]
+    if action == "installer":
+        m = CATALOGUE[r["modele"]]
+        reglages_pipe = {"depot": m["depot"], "nom": m["nom"], "retouche": m["retouche"], "url": URL,
+                         "taille": m["taille"] or "1024x1024",
+                         "etapes": int(r["etapes"]) if str(r["etapes"]).isdigit() else 40}
+        entree = CODE_PIPE.replace("__REGLAGES__", repr(reglages_pipe))
+        desc = ("Retouche de photos : joignez une image et decrivez la modification." if m["retouche"] else
+                "Decrivez l'image voulue. Options : --paysage, --portrait, --taille 1664x928, --etapes 30, --graine 42, --negatif \"...\".")
+        args.append(json.dumps({"nom": f"Studio images : {m['nom']}", "retouche": m["retouche"],
+                                "description": f"{desc} Disponible pendant une seance de studio (2 cartes)."}))
+    p = subprocess.run(["docker", "exec", "-i", "-w", "/app/backend", "open-webui", "python3", "-c", SCRIPT_PIPE, *args],
+                       input=entree, capture_output=True, text=True, timeout=120)
+    if "IA-RESULTAT " in p.stdout:
+        return ""
+    return ([l for l in (p.stderr or p.stdout).strip().splitlines() if l.strip()][-1:] or ["?"])[0]
 
 
 # ------------------------------------------------------------------------- essai
@@ -483,7 +710,7 @@ def demarrer(args):
         dire("Retour a la configuration d'avant...")
         arreter_seance()
         return 1
-    dire(f"OK : studio pret. Dans Open WebUI, bouton « Image » ({m['nom']}). Fin de seance : ia-studio arreter (ou la console).")
+    dire(f"OK : studio pret. Dans Open WebUI, modele « Studio images : {m['nom']} ». Fin de seance : ia-studio arreter (ou la console).")
     return 0
 
 
@@ -540,8 +767,12 @@ def retablir(args):
             executer("docker", "start", s["nom"], check=False)
     if not TEST and executer("systemctl", "is-active", "vllm", check=False).strip() not in ("active", "activating"):
         executer("systemctl", "start", "--no-block", "vllm", check=False)
-    # ComfyUI (s'il etait actif) et connexions d'images d'Open WebUI comme avant la seance
+    # Modele « Studio images » retire de la liste d'Open WebUI ; ComfyUI (s'il etait actif) et connexions
+    # d'images comme avant la seance (ia-images redemarre Open WebUI)
     if not TEST:
+        erreur = pipe_webui(None, "retirer")
+        if erreur:
+            dire(f"Open WebUI : modele « Studio images » non desactive ({erreur}).")
         p = subprocess.run([f"{BIN}/ia-images", "appliquer"], capture_output=True, text=True, timeout=1800)
         if p.returncode:
             dire("Images (ComfyUI) : " + ((p.stderr or p.stdout).strip().splitlines() or ["?"])[-1])

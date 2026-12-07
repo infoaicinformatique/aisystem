@@ -44,8 +44,10 @@ DEFAUTS = {
     "IA_MODELE_LOCAL": "local",
     # Utilise seulement si vLLM ne donne pas sa fenetre de contexte
     "IA_CTX_LOCAL": "32768",
-    # Mode « reflexion » des modeles qui en ont un (Qwen3...) : non = reponses directes et rapides
+    # Mode « reflexion » des modeles qui en ont un (Qwen3, Qwen4...) : non = reponses directes et rapides
     "IA_REFLEXION_LOCALE": "non",
+    # Niveau de reflexion quand elle est active (Qwen4 : low | high | xhigh ; ignore par Qwen3)
+    "IA_NIVEAU_REFLEXION": "high",
     "IA_MODELE_CLOUD": "claude-opus-5-5",
     "IA_EFFORT_CLOUD": "medium",
     # Controle de la reponse locale avant de la garder : aucun | local | cloud
@@ -170,6 +172,10 @@ def corps_local(messages, systeme=SYSTEME, **options):
     if CONF["IA_REFLEXION_LOCALE"] != "oui":
         # Ignore par les modeles sans mode reflexion
         corps["chat_template_kwargs"] = {"enable_thinking": False}
+    elif CONF.get("IA_NIVEAU_REFLEXION", "high") in ("low", "xhigh"):
+        # Qwen4 : niveau de reflexion (« high » est son defaut) ; variable ignoree par les autres modeles.
+        # Jamais avec enable_thinking=False : Qwen4 refuse cette combinaison.
+        corps["chat_template_kwargs"] = {"reasoning_effort": CONF["IA_NIVEAU_REFLEXION"]}
     return corps
 
 

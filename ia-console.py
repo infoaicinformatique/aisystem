@@ -1136,6 +1136,7 @@ def valider_routage(d):
         "IA_JUGE": choix(d.get("juge"), ("aucun", "local", "cloud"), "Juge"),
         "IA_SEUIL_JUGE": entier(d.get("seuil"), 1, 5, "Seuil"),
         "IA_REFLEXION_LOCALE": choix(d.get("reflexion"), OUI_NON, "Réflexion"),
+        "IA_NIVEAU_REFLEXION": choix(d.get("niveau_reflexion") or "high", ("low", "high", "xhigh"), "Niveau de réflexion"),
         "IA_MODELE_CLOUD": choix(d.get("modele_cloud"), MODELES_CLOUD, "Modèle cloud"),
         "IA_EFFORT_CLOUD": choix(d.get("effort"), ("low", "medium", "high", "xhigh", "max"), "Effort"),
         "IA_MODELE_JUGE": juge_modele,
@@ -2537,8 +2538,11 @@ PAGE = """<!doctype html>
     <section id="routage" class="onglet" hidden>
       <form id="f-routage" class="carte">
         <h2>Qualité des réponses locales</h2>
-        <label class="case"><input type="checkbox" name="reflexion"> Mode réflexion (Qwen3)
-          <small>Le modèle raisonne avant de répondre : meilleure qualité sur les questions difficiles, réponses plus lentes.</small></label>
+        <label class="case"><input type="checkbox" name="reflexion"> Mode réflexion (Qwen3, Qwen4)
+          <small>Le modèle raisonne avant de répondre : meilleure qualité sur les questions difficiles, réponses plus lentes. Concerne l'assistant en ligne de commande « ia » (dans Open WebUI, la réflexion se règle dans les paramètres de la discussion).</small></label>
+        <label>Niveau de réflexion (Qwen4)<select name="niveau_reflexion"><option value="low">Faible (plus rapide)</option>
+          <option value="high">Normal</option><option value="xhigh">Maximal (plus lent)</option></select>
+          <small>Utilisé seulement quand le mode réflexion est actif ; ignoré par les modèles qui n'ont pas de niveaux (Qwen3).</small></label>
         <label>Juge des réponses locales
           <select name="juge"><option value="aucun">Aucun (détecteurs seulement)</option>
           <option value="local">Local (privé, gratuit)</option><option value="cloud">Claude (plus fiable, payant)</option></select></label>
@@ -3290,7 +3294,7 @@ async function chargerConfig() {
   const options = (sel, liste, vide) => sel.replaceChildren(...(vide ? [[ '', vide ]] : []).concat(liste.map(m => [m, m]))
     .map(([valeur, texte]) => { const o = document.createElement('option'); o.value = valeur; o.textContent = texte; return o; }));
   options($('#modele-cloud'), c.modeles_cloud); options($('#modele-juge'), c.modeles_cloud, 'Le même que le modèle cloud');
-  fr.reflexion.checked = ia.IA_REFLEXION_LOCALE === 'oui'; fr.juge.value = ia.IA_JUGE || 'local'; fr.seuil.value = ia.IA_SEUIL_JUGE || 3;
+  fr.reflexion.checked = ia.IA_REFLEXION_LOCALE === 'oui'; fr.niveau_reflexion.value = ia.IA_NIVEAU_REFLEXION || 'high'; fr.juge.value = ia.IA_JUGE || 'local'; fr.seuil.value = ia.IA_SEUIL_JUGE || 3;
   fr.modele_cloud.value = ia.IA_MODELE_CLOUD || c.modeles_cloud[0]; fr.effort.value = ia.IA_EFFORT_CLOUD || 'medium';
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
@@ -3366,7 +3370,7 @@ formulaire('#f-station', '/api/config/station', f => ({limite_w: val(f, 'limite_
   mitigations: ouiNon(!val(f, 'mitigations_off'))}));
 formulaire('#f-maj', '/api/config/maj', f => ({maj_auto: ouiNon(val(f, 'maj_auto')), maj_delai: val(f, 'maj_delai'),
   maj_controle: ouiNon(val(f, 'maj_controle')), maj_tolerance: val(f, 'maj_tolerance')}));
-formulaire('#f-routage', '/api/config/routage', f => ({reflexion: ouiNon(val(f, 'reflexion')), juge: val(f, 'juge'), seuil: val(f, 'seuil'),
+formulaire('#f-routage', '/api/config/routage', f => ({reflexion: ouiNon(val(f, 'reflexion')), niveau_reflexion: val(f, 'niveau_reflexion'), juge: val(f, 'juge'), seuil: val(f, 'seuil'),
   modele_cloud: val(f, 'modele_cloud'), effort: val(f, 'effort'), modele_juge: val(f, 'modele_juge')}));
 $('#f-cloud').addEventListener('submit', async e => { e.preventDefault();
   try { message((await api('/api/config/cloud', {cle: e.target.cle.value})).message); e.target.reset(); chargerConfig(); } catch (err) { message(err.message, true); } });

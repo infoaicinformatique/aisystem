@@ -880,8 +880,10 @@ ecrire /etc/ia/ia.conf <<'EOF'
 # Configuration d'IA-Station (surchargeable dans ~/.config/ia/ia.conf)
 IA_VLLM=http://127.0.0.1:8000
 IA_MODELE_LOCAL=local
-# Mode reflexion des modeles Qwen3 : non = reponses directes et rapides
+# Mode reflexion des modeles Qwen3 et Qwen4 : non = reponses directes et rapides
 IA_REFLEXION_LOCALE=non
+# Niveau de reflexion quand elle est active (Qwen4) : low | high | xhigh
+IA_NIVEAU_REFLEXION=high
 IA_MODELE_CLOUD=claude-opus-5-5
 IA_EFFORT_CLOUD=medium
 # Passage automatique au cloud quand la reponse locale est mauvaise :

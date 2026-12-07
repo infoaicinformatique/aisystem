@@ -239,14 +239,27 @@ def appliquer(ident):
             print("ATTENTION : embeddings et reranker restent sur le processeur (voir ci-dessus).", flush=True)
     if st["images"] and (c["sorte"] == "texte" or st["place"] != ("carte" if c["sorte"] == "images" else "partage")):
         executer("ia-images", "desactiver")
-    if c["sorte"] == "images":
-        # Prereglage calcule pour le modele seul sur une carte (voir combinaisons)
-        executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"], env={"IA_UNE_CARTE": "1"})
-        executer("ia-images", "activer", "--place", "carte", "--modeles", ",".join(c["images"]))
-    elif c["sorte"] == "partage":
-        executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"])
-        executer("ia-images", "activer", "--place", "partage", "--memoire", str(c["memoire_images"]),
-                 "--modeles", "z-image-turbo")
+    if c["sorte"] in ("images", "partage"):
+        avant = open(VLLM_CONF).read()
+        try:
+            if c["sorte"] == "images":
+                # Prereglage calcule pour le modele seul sur une carte (voir combinaisons)
+                executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"], env={"IA_UNE_CARTE": "1"})
+                executer("ia-images", "activer", "--place", "carte", "--modeles", ",".join(c["images"]))
+            else:
+                executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"])
+                executer("ia-images", "activer", "--place", "partage", "--memoire", str(c["memoire_images"]),
+                         "--modeles", "z-image-turbo")
+        except Erreur:
+            # Les images n'ont pas pu etre activees : le modele de texte reprend ses reglages d'avant
+            # (sinon il resterait avec un prereglage prevu pour une seule carte)
+            if open(VLLM_CONF).read() != avant:
+                print("\nRetour du modele de texte a ses reglages d'avant...", flush=True)
+                proposee = VLLM_CONF + ".combinaison"
+                with open(proposee, "w") as f:
+                    f.write(avant)
+                subprocess.run([f"{BIN}/ia-appliquer-vllm", proposee])
+            raise
     else:
         executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"])
     print(f"\nOK : combinaison « {c['titre']} » en place.", flush=True)

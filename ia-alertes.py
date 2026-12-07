@@ -249,6 +249,10 @@ def constats(conf, etat):
                     sante = True
         except (OSError, ValueError):
             pass
+    # Seance de studio images : le modele de texte est arrete expres (ia-studio)
+    _, studio = executer(["systemctl", "is-active", "ia-studio"], 10)
+    if studio.strip() in ("active", "activating"):
+        sante = True
     if not sante:
         trouves.append(("vllm", "vllm", "critique", "Le moteur d'inférence ne répond plus",
                         f"Le moteur d'inférence (vLLM ou SGLang) ne répond plus (service : {actif}). Les questions passent par le cloud "

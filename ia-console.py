@@ -829,6 +829,7 @@ def configuration():
         "materiel": json_outil("ia-materiel", "etat", "--json", timeout=30),
         "disques": json_outil("ia-disques", "etat", "--json", "--cache", "600", timeout=60),
         "archive": json_outil("ia-archive", "etat", "--json", timeout=60),
+        "studio": json_outil("ia-studio", "etat", "--json", timeout=30),
         "claude_distance": json_outil("ia-claude-distance", "etat", "--json", timeout=30),
         "evaluations": json_outil("ia-evaluer", "--historique", "--json") or [],
         "lora": json_outil("ia-lora", "etat", "--json", timeout=20),
@@ -1525,6 +1526,18 @@ class Console(http.server.BaseHTTPRequestHandler):
                 if action == "ejecter":
                     return self.tache("archive", "Éjection du disque d'archives", commande("ia-archive", "ejecter"))
                 return self.json({"erreur": "Action inconnue."}, 400)
+            if url.path == "/api/studio":
+                action = d.get("action")
+                modele = motif(d.get("modele") or "qwen-image-2512", r"[a-z0-9-]{1,40}", "Modèle")
+                if action == "preparer":
+                    return self.tache("studio", "Préparation du studio images", commande("ia-studio", "preparer", "--modele", modele))
+                if action == "demarrer":
+                    mode = motif(d.get("mode") or "qualite", r"qualite|vitesse", "Mode")
+                    return self.tache("studio", "Démarrage du studio images",
+                                      commande("ia-studio", "demarrer", "--modele", modele, "--mode", mode))
+                if action == "arreter":
+                    return self.tache("studio", "Fin de la séance de studio", commande("ia-studio", "arreter"))
+                return self.json({"erreur": "Action inconnue."}, 400)
             if url.path == "/api/combinaison":
                 ident = motif(d.get("id"), r"[a-z0-9._-]{1,80}", "Combinaison")
                 return self.tache("combinaison", "Combinaison de modèles", commande("ia-combinaisons", "appliquer", ident))
@@ -2095,6 +2108,11 @@ PAGE = """<!doctype html>
         <h2>Combinaisons de modèles</h2>
         <p class="discret">Ce que chaque combinaison met sur les deux cartes (texte, images, documents), avec le contexte qu'elle permet. Estimations fondées sur les démarrages réels quand il y en a ; la bascule rend le modèle de texte indisponible quelques minutes.</p>
         <div id="combinaisons" class="combinaisons"><p class="discret">Calcul en cours…</p></div>
+      </div>
+      <div class="carte">
+        <h2>Studio images (2 cartes)</h2>
+        <p class="discret">Un modèle d'images en pleine qualité servi par vLLM-Omni sur les deux cartes. Pendant la séance, le modèle de texte est arrêté (les discussions ne répondent plus) ; « Terminer la séance » remet tout comme avant.</p>
+        <div id="studio"><p class="discret">Chargement…</p></div>
       </div>
       <div class="carte">
         <h2>Gestion des modèles</h2>
@@ -3275,7 +3293,7 @@ async function chargerConfig() {
   fr.modele_cloud.value = ia.IA_MODELE_CLOUD || c.modeles_cloud[0]; fr.effort.value = ia.IA_EFFORT_CLOUD || 'medium';
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
-  afficherModeles(c.modeles); afficherArchive(c.archive); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
+  afficherModeles(c.modeles); afficherArchive(c.archive); afficherStudio(c.studio); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
   afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes, c.sante); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel); afficherDisques(c.disques);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie); afficherLora(c.lora);
@@ -3607,6 +3625,55 @@ function afficherArchive(x) {
     }
     blocs.push(el('small', 'discret', 'La préparation efface tout le disque et crée une partition unique « IA-ARCHIVE » (ext4, lisible sous Linux). Seuls les disques USB sont proposés.'));
   }
+  zone.replaceChildren(...blocs);
+}
+
+function afficherStudio(x) {
+  const zone = $('#studio');
+  const el = (tag, cls, texte) => { const e = document.createElement(tag); if (cls) e.className = cls; if (texte != null) e.textContent = texte; return e; };
+  if (!x) { zone.replaceChildren(el('p', 'etat-ko', 'État du studio indisponible.')); return; }
+  const blocs = [];
+  const bouton = (texte, cls, actif, corps, question, titre) => {
+    const b = el('button', cls, texte); b.type = 'button'; b.disabled = !actif; if (titre) b.title = titre;
+    b.onclick = () => { if (question && !confirm(question)) return; lancerTache(api('/api/studio', corps)); }; return b;
+  };
+  const choisi = x.modeles[x.modele];
+  if (x.actif) {
+    blocs.push(el('p', x.pret ? 'etat-ok' : 'etat-att', `Séance en cours : ${choisi.nom}, mode « ${x.mode === 'vitesse' ? 'Vitesse' : 'Qualité'} » — `
+      + (x.pret ? 'prêt, bouton « Image » dans Open WebUI.' : 'chargement…') + ' Le modèle de texte est arrêté.'));
+    const b = el('div', 'boutons serre');
+    b.append(bouton('Terminer la séance', 'danger', true, {action: 'arreter'}, 'Terminer la séance de studio ? Le modèle de texte redémarre (quelques minutes).'));
+    blocs.push(b);
+    zone.replaceChildren(...blocs); return;
+  }
+  if (x.cartes < 2) { zone.replaceChildren(el('p', 'discret', 'Il faut deux cartes graphiques.')); return; }
+  const choix = el('div', 'boutons serre');
+  const selModele = el('select'); selModele.setAttribute('aria-label', 'Modèle du studio');
+  for (const [n, m] of Object.entries(x.modeles)) { const o = el('option', '', `${m.nom} (${m.retouche ? 'retouche' : 'création'})` + (m.installe ? '' : ' — à télécharger')); o.value = n; o.selected = n === x.modele; selModele.append(o); }
+  const selMode = el('select'); selMode.setAttribute('aria-label', 'Mode du studio');
+  for (const [n, t] of [['qualite', 'Qualité : modèle coupé en deux, pleine qualité'], ['vitesse', 'Vitesse : FP8, une copie par carte (expérimental)']]) {
+    const o = el('option', '', t); o.value = n; o.selected = n === x.mode; selMode.append(o); }
+  choix.append(selModele, selMode); blocs.push(choix);
+  const m = () => x.modeles[selModele.value];
+  const pretAPartir = () => x.image_presente && m().installe;
+  const info = el('p'); const actions = el('div', 'boutons serre');
+  const maj = () => {
+    const manque = [];
+    if (!x.image_presente) manque.push('vLLM-Omni (12,2 Go)');
+    if (!m().installe) manque.push(`${m().nom} (${m().taille_go.toLocaleString('fr-FR')} Go)`);
+    info.className = pretAPartir() ? 'etat-ok' : 'etat-att';
+    info.textContent = pretAPartir() ? 'Prêt à démarrer.' : `À télécharger : ${manque.join(' et ')}. Disque : ${go1(x.libre)} libres.`
+      + (selModele.value === x.modele && x.conseil ? ' ' + x.conseil : '');
+    actions.replaceChildren(
+      bouton('Télécharger', '', !pretAPartir(), {action: 'preparer', modele: selModele.value},
+             'Télécharger ce qui manque pour le studio ? Rien n\'est arrêté pendant le téléchargement.'),
+      bouton('Démarrer la séance', '', pretAPartir() && !x.deux_modeles, {action: 'demarrer', modele: selModele.value, mode: selMode.value},
+             'Démarrer le studio ? Le modèle de texte est arrêté pendant toute la séance (les discussions ne répondent plus).',
+             x.deux_modeles ? 'Désactivez d\'abord le mode « deux modèles »' : ''));
+  };
+  selModele.onchange = maj; selMode.onchange = maj; maj();
+  blocs.push(info, actions);
+  if (x.besoin_carte_mio) blocs.push(el('small', 'discret', `Mémoire estimée par carte (mode actuel) : ${(x.besoin_carte_mio / 1024).toFixed(1).replace('.', ',')} Gio sur ${(x.carte_mio / 1024).toFixed(1).replace('.', ',')}. Si la place manque, les services des documents sont arrêtés pendant la séance.`));
   zone.replaceChildren(...blocs);
 }
 

@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -59,7 +59,7 @@ avancement() { # avancement <statut> : en_cours | redemarrage | termine | echec
     "$1" "$nom" "$ETAPE_NUM" "$ETAPES_TOTAL" "$(date +%s)" > /var/lib/ia/installation.json.tmp \
     && mv /var/lib/ia/installation.json.tmp /var/lib/ia/installation.json
 }
-PAQUETS_BASE="curl ca-certificates gnupg git jq pciutils htop btop nvtop python3 python3-venv ubuntu-drivers-common
+PAQUETS_BASE="curl ca-certificates gnupg git jq rsync gdisk pciutils htop btop nvtop python3 python3-venv ubuntu-drivers-common
   mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode avahi-daemon libnss-mdns python3-yaml poppler-utils"
 etape() {
   printf '\n\033[1;36m==> %s\033[0m\n' "$*"
@@ -236,6 +236,7 @@ run install -m 755 /opt/ia-station/ia-reseau.py /usr/local/bin/ia-reseau
 run install -m 755 /opt/ia-station/ia-rapport.py /usr/local/bin/ia-rapport
 run install -m 755 /opt/ia-station/ia-images.py /usr/local/bin/ia-images
 run install -m 755 /opt/ia-station/ia-combinaisons.py /usr/local/bin/ia-combinaisons
+run install -m 755 /opt/ia-station/ia-archive.py /usr/local/bin/ia-archive
 run install -D -m 644 /opt/ia-station/comfyui.Dockerfile /usr/local/lib/ia/comfyui.Dockerfile
 run install -m 755 /opt/ia-station/ia-disques.py /usr/local/bin/ia-disques
 run install -m 755 /opt/ia-station/ia-mcp.py /usr/local/bin/ia-mcp

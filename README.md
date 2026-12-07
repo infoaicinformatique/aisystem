@@ -668,6 +668,30 @@ sudo ia-modeles telecharger Qwen/Qwen3-14B-FP8
 sudo ia-modeles supprimer Qwen/Qwen3-14B-FP8
 ```
 
+### Disque d'archives USB
+
+Pour libérer de la place sans tout retélécharger plus tard : rangez sur un disque USB (de préférence un SSD USB 3) les modèles dont vous ne vous servez pas. Console, onglet « Modèle & inférence », carte « Disque d'archives (USB) » :
+
+1. **Préparer le disque** (une seule fois) : « Effacer et préparer », puis tapez le code affiché (fin du numéro de série du disque). Tout le disque est effacé et reçoit une partition unique « IA-ARCHIVE » (ext4). Seuls les disques USB non montés sont proposés, jamais celui du système.
+2. **Ranger** un modèle : il est copié sur le disque, la copie est vérifiée, puis il est supprimé de la machine. Un modèle en service (ou son brouillon, ou ceux des documents) ne peut pas être rangé.
+3. **Ramener** un modèle : il est recopié sur la machine (la copie d'archives est gardée : le ranger de nouveau est alors immédiat), puis on le choisit comme d'habitude.
+4. **Éjecter** avant de débrancher le disque. Le disque est reconnu à son étiquette : il peut être rebranché sur un autre port, ou sur une autre station IA-Station.
+
+Une copie interrompue (disque débranché, coupure) reprend là où elle s'était arrêtée.
+
+```bash
+sudo ia-archive etat
+```
+```bash
+sudo ia-archive ranger Qwen/Qwen3.8-27B-FP8
+```
+```bash
+sudo ia-archive ramener Qwen/Qwen3.8-27B-FP8
+```
+```bash
+sudo ia-archive ejecter
+```
+
 ## Préréglages des modèles installés
 
 Pour chaque modèle **déjà téléchargé** sur la machine, IA-Station calcule des réglages adaptés à vos deux cartes. Il lit la configuration du modèle (couches, têtes d'attention, quantification, contexte maximal, MoE, MTP) et la mémoire des cartes, puis en déduit la place prise par les poids, celle qui reste pour le cache KV, et donc le contexte et le nombre de requêtes simultanées possibles.

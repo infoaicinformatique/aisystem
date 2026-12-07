@@ -62,6 +62,9 @@ CATALOGUE = [
     ("openai/gpt-oss-20b", 13.8, "Léger", "Modèle ouvert d'OpenAI (MoE 21B, 4 bits) : très rapide, contexte 128k."),
     ("incoai/Qwen3.8-27B-DFlash2", 3.8, "Accélération", "Brouillon DFlash 2 pour Qwen 3.8 27B (toutes versions) : propose 7 tokens d'un coup, génération bien plus rapide."),
     ("incoai/Qwen3.6-35B-A3B-DFlash2", 1.1, "Accélération", "Brouillon DFlash 2 pour Qwen 3.6 35B-A3B (toutes versions)."),
+    ("Qwen/Qwen-Image-2512", 57.7, "Studio images", "Création d'images sur les deux cartes (ia-studio) : pleine qualité, "
+     "le meilleur pour le texte dans l'image. Le modèle de texte est arrêté pendant la séance."),
+    ("Qwen/Qwen-Image-Edit-2511", 57.7, "Studio images", "Retouche d'images sur les deux cartes (ia-studio), pleine qualité."),
 ]
 
 
@@ -199,7 +202,7 @@ def infos_depot(depot):
     noms = [s["rfilename"] for s in fichiers]
     ignores = IGNORES + (["*.bin", "*.pt"] if any(n.endswith(".safetensors") for n in noms) else [])
     utiles = [s for s in fichiers if not any(fnmatch.fnmatch(s["rfilename"], p) for p in ignores)]
-    if not any(s["rfilename"] == "config.json" for s in utiles):
+    if not any(s["rfilename"] in ("config.json", "model_index.json") for s in utiles):
         raise SystemExit(f"{depot} n'est pas un modèle utilisable par vLLM (pas de config.json).")
     return {"taille": sum(s.get("size") or 0 for s in utiles), "ignores": ignores}
 
@@ -217,6 +220,8 @@ def en_service():
             actifs.add(c["VLLM_SPEC_BROUILLON"])
     if station.get("IA_RAG", "oui") == "oui":
         actifs |= {"Qwen/Qwen3-Embedding-0.6B", "BAAI/bge-reranker-v2-m3"}
+    if subprocess.run(["systemctl", "is-active", "--quiet", "ia-studio"], capture_output=True).returncode == 0:
+        actifs.add({"qwen-image-edit-2511": "Qwen/Qwen-Image-Edit-2511"}.get(station.get("IA_STUDIO_MODELE"), "Qwen/Qwen-Image-2512"))
     return actifs - {""}
 
 
@@ -251,6 +256,7 @@ def installes(telech):
     for d in sorted(glob.glob(os.path.join(HUB, "models--*"))):
         depot = os.path.basename(d)[len("models--"):].replace("--", "/", 1)
         configs = glob.glob(os.path.join(d, "snapshots", "*", "config.json"))
+        images = glob.glob(os.path.join(d, "snapshots", "*", "model_index.json"))   # modele d'images (studio)
         cfg = {}
         if configs:
             try:
@@ -261,7 +267,9 @@ def installes(telech):
         archis = " ".join(cfg.get("architectures") or [])
         nature = "brouillon" if (cfg.get("speculators_model_type") or "Eagle" in archis or "DFlash" in archis) else \
             ("embeddings" if re.search(r"Embedding|BertModel|XLMRobertaModel", archis + depot) else "modèle")
-        incomplet = not configs or bool(glob.glob(os.path.join(d, "blobs", "*.incomplete")))
+        if images and not configs:
+            nature = "images"
+        incomplet = not (configs or images) or bool(glob.glob(os.path.join(d, "blobs", "*.incomplete")))
         etat = lire_etat(depot)
         if etat and etat.get("etat") in ("annule", "echec"):
             incomplet = True

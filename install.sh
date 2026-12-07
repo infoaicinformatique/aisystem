@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py ia-studio.py comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -237,6 +237,7 @@ run install -m 755 /opt/ia-station/ia-rapport.py /usr/local/bin/ia-rapport
 run install -m 755 /opt/ia-station/ia-images.py /usr/local/bin/ia-images
 run install -m 755 /opt/ia-station/ia-combinaisons.py /usr/local/bin/ia-combinaisons
 run install -m 755 /opt/ia-station/ia-archive.py /usr/local/bin/ia-archive
+run install -m 755 /opt/ia-station/ia-studio.py /usr/local/bin/ia-studio
 run install -D -m 644 /opt/ia-station/comfyui.Dockerfile /usr/local/lib/ia/comfyui.Dockerfile
 run install -m 755 /opt/ia-station/ia-disques.py /usr/local/bin/ia-disques
 run install -m 755 /opt/ia-station/ia-mcp.py /usr/local/bin/ia-mcp
@@ -327,8 +328,41 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+# Studio images (ia-studio) : vLLM-Omni sur les deux cartes, a la place du modele de texte pendant une
+# seance. Jamais active au demarrage ; le nettoyage remet le texte, ComfyUI et les documents si la machine
+# a redemarre pendant une seance.
+ecrire /etc/systemd/system/ia-studio.service <<'EOF'
+[Unit]
+Description=IA-Station : studio images (vLLM-Omni sur les deux cartes)
+After=docker.service vllm.service vllm2.service
+Requires=docker.service
+Conflicts=vllm.service vllm2.service
+
+[Service]
+ExecStartPre=-/usr/bin/docker rm -f ia-studio
+ExecStart=/usr/local/bin/ia-studio lancer
+ExecStop=/usr/bin/docker stop -t 30 ia-studio
+ExecStopPost=/usr/local/bin/ia-studio retablir
+TimeoutStartSec=infinity
+TimeoutStopSec=40min
+EOF
+ecrire /etc/systemd/system/ia-studio-nettoyage.service <<'EOF'
+[Unit]
+Description=IA-Station : fin d'une seance de studio images interrompue par un redemarrage
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-studio retablir --demarrage
+TimeoutStartSec=40min
+
+[Install]
+WantedBy=multi-user.target
+EOF
 run systemctl daemon-reload
 run systemctl enable ia-console
+run systemctl enable ia-studio-nettoyage.service
 run systemctl enable --now ia-rapport.timer
 run systemctl enable --now ia-certificat.timer
 # Redemarree seulement si elle a change (sinon les personnes connectees seraient deconnectees)

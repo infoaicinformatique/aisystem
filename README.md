@@ -692,6 +692,34 @@ sudo ia-archive ramener Qwen/Qwen3.8-27B-FP8
 sudo ia-archive ejecter
 ```
 
+### Studio images (deux cartes)
+
+Pour des images en pleine qualité, le studio sert un modèle d'images avec **vLLM-Omni** sur les deux
+cartes à la fois. Qwen-Image 2512 pèse 57 Go en BF16 : il ne tient pas sur une carte de 32 Go, ComfyUI
+ne peut donc pas le charger tel quel. **Pendant une séance, le modèle de texte est arrêté** : les
+discussions ne répondent plus jusqu'à la fin de la séance.
+
+Console, onglet Modèle, carte « Studio images (2 cartes) » :
+
+1. **Télécharger** : vLLM-Omni (12,2 Go) et le modèle (57,7 Go), sans rien arrêter. S'il manque de la
+   place, la carte indique quels modèles ranger sur le disque d'archives USB.
+2. **Démarrer la séance** : arrête le modèle de texte (et ComfyUI), lance vLLM-Omni, fait une image
+   d'essai, puis met le studio dans Open WebUI (bouton « Image »). En cas d'échec, tout revient comme avant.
+3. **Terminer la séance** : le modèle de texte, ComfyUI et les services des documents reviennent.
+
+Modèles : Qwen-Image 2512 (création) ou Qwen-Image-Edit 2511 (retouche), un à la fois. Modes :
+- **Qualité** : le modèle est coupé en deux, une moitié par carte, poids d'origine ;
+- **Vitesse** (expérimental) : une copie FP8 par carte, chaque carte calcule une partie de l'image.
+
+Si la mémoire manque, les services des documents (embeddings, reranker) sont arrêtés pendant la séance.
+Pendant une séance, les opérations sur le moteur (réglage automatique, mise à jour de vLLM, entraînement)
+attendent ; « Redémarrer vLLM » termine la séance. Après un redémarrage de la machine, le texte revient
+de lui-même.
+
+En ligne de commande : `sudo ia-studio etat`, `preparer`, `demarrer [--modele NOM] [--mode qualite|vitesse]`,
+`arreter`. Options supplémentaires de vLLM-Omni : `IA_STUDIO_ARGS` dans /etc/ia/station.conf ;
+`sudo ia-studio options` liste celles de la version installée.
+
 ## Préréglages des modèles installés
 
 Pour chaque modèle **déjà téléchargé** sur la machine, IA-Station calcule des réglages adaptés à vos deux cartes. Il lit la configuration du modèle (couches, têtes d'attention, quantification, contexte maximal, MoE, MTP) et la mémoire des cartes, puis en déduit la place prise par les poids, celle qui reste pour le cache KV, et donc le contexte et le nombre de requêtes simultanées possibles.

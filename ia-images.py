@@ -735,15 +735,17 @@ async def main():
         pass
     toutes = connexions + nouvelles
     maj = {"images.connections": toutes}
-    gen = [c for c in nouvelles if c["config"].get("workflow")]
-    ret = [c for c in nouvelles if c["config"].get("edit_workflow")]
+    # Par capacite (ComfyUI : workflow ; studio vLLM-Omni : connexion « openai » avec son modele)
+    gen = [c for c in nouvelles if (c["config"].get("capabilities") or {}).get("image_generation")]
+    ret = [c for c in nouvelles if (c["config"].get("capabilities") or {}).get("image_edit")]
+    ref = lambda c: c["id"] + ":" + ((c["config"].get("model_ids") or [""])[0])
     defaut_gen = await Config.get("image_generation.default_model") or ""
     defaut_ret = await Config.get("images.edit.default_model") or ""
     ids = {c["id"] for c in toutes}
     if gen and (not defaut_gen or defaut_gen.split(":")[0] not in ids or defaut_gen.startswith(prefixe)):
-        defaut_gen = gen[0]["id"] + ":"
+        defaut_gen = ref(gen[0])
     if ret and (not defaut_ret or defaut_ret.split(":")[0] not in ids or defaut_ret.startswith(prefixe)):
-        defaut_ret = ret[0]["id"] + ":"
+        defaut_ret = ref(ret[0])
     if defaut_gen.split(":")[0] not in ids:
         defaut_gen = ""
     if defaut_ret.split(":")[0] not in ids:

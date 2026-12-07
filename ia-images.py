@@ -394,6 +394,9 @@ def verrou():
 # Cache KV minimal laisse au modele de texte en place « partage ». Large : l'estimation des poids ne compte ni
 # les brouillons de decodage speculatif (DFlash : ~2 Go par carte) ni l'encodeur d'images.
 KV_MINIMUM_MIO = 4096
+# Place « carte » : le modele est seul sur sa carte et son prereglage (ia-prereglages, IA_UNE_CARTE=1)
+# borne deja le nombre de requetes a la memoire restante ; il faut seulement un cache utile.
+KV_MINIMUM_CARTE_MIO = 2048
 
 
 def part_documents_mio(total):
@@ -451,7 +454,7 @@ def principal_tient_sur_une_carte():
     avant = v.get("VLLM_IMAGES_AVANT") or ";;;" + v.get("VLLM_GPU_MEM", "0.92")
     mem = float((avant.split(";") + ["", "", "", ""])[3] or 0.92)
     total = memoire_carte_mio(0)
-    return int(total * (mem - 0.01)) - part_documents_mio(total) - besoin >= KV_MINIMUM_MIO
+    return int(total * (mem - 0.01)) - part_documents_mio(total) - besoin >= KV_MINIMUM_CARTE_MIO
 
 
 # ------------------------------------------------------------------------- telechargements

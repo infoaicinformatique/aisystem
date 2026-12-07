@@ -8,12 +8,15 @@
 
 Trois sortes de combinaisons, pour chaque modele de texte installe :
   texte     le modele sur les deux cartes (prereglage Equilibre), sans images ;
-  images    le modele seul sur la carte 0 (prereglage Debit), la carte 1 entiere pour ComfyUI, les
-            embeddings sur le processeur (seulement si le modele tient sur une carte) ;
+  images    le modele seul sur la carte 0 (prereglage Debit), la carte 1 pour ComfyUI (seulement si
+            le modele tient sur une carte) ;
   partage   le modele sur les deux cartes, quelques Go laisses aux images sur la carte 1 (Z-Image Turbo
             leger seulement ; seulement s'il reste au moins 6 Go).
+Embeddings et reranker sont toujours sur les cartes de preference (IA_RAG_GPU=oui : embeddings carte 0,
+reranker carte 1, IA_RAG_GPU_GO Go chacun) : « appliquer » les y remet s'ils etaient sur le processeur
+(retour au processeur automatique si le moteur ne fonctionne pas avec moins de memoire).
 Les estimations viennent d'ia-prereglages (mesures reelles des demarrages precedents quand il y en a),
-recalculees pour chaque situation (documents sur le processeur, memoire laissee aux images).
+recalculees pour chaque situation (memoire laissee aux documents et aux images).
 """
 import json
 import os
@@ -58,6 +61,15 @@ def outil_json(*cmd, env=None, timeout=180):
         return None
 
 
+def conf_temporaire(chemin, changes):
+    d = lire_conf(chemin)
+    d.update(changes)
+    f = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False, encoding="utf-8")
+    f.write("".join(f'{k}="{v}"\n' for k, v in d.items()))
+    f.close()
+    return f.name
+
+
 def prereglages_avec(station=None, vllm=None):
     """Inventaire d'ia-prereglages avec des reglages modifies (copies temporaires), ou tels quels."""
     env, fichiers = {}, []
@@ -65,13 +77,8 @@ def prereglages_avec(station=None, vllm=None):
         for chemin, changes, cle in ((STATION, station, "IA_STATION_CONF"), (VLLM_CONF, vllm, "IA_VLLM_CONF")):
             if not changes:
                 continue
-            d = lire_conf(chemin)
-            d.update(changes)
-            f = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False, encoding="utf-8")
-            f.write("".join(f'{k}="{v}"\n' for k, v in d.items()))
-            f.close()
-            fichiers.append(f.name)
-            env[cle] = f.name
+            fichiers.append(conf_temporaire(chemin, changes))
+            env[cle] = fichiers[-1]
         return outil_json("ia-prereglages", "--json", env=env) or {}
     finally:
         for f in fichiers:
@@ -95,7 +102,8 @@ def situation():
     avant = v.get("VLLM_IMAGES_AVANT", "")
     mem = float((avant.split(";") + ["", "", "", ""])[3] or v.get("VLLM_GPU_MEM") or 0.92) if avant else float(v.get("VLLM_GPU_MEM") or 0.92)
     return {"modele": v.get("VLLM_MODELE", ""), "util": mem, "images": s.get("IA_IMAGES") == "oui",
-            "place": s.get("IA_IMAGES_PLACE", "carte"), "rag_gpu": s.get("IA_RAG", "oui") != "non" and s.get("IA_RAG_GPU") == "oui",
+            "place": s.get("IA_IMAGES_PLACE", "carte"), "rag": s.get("IA_RAG", "oui") != "non",
+            "rag_gpu": s.get("IA_RAG", "oui") != "non" and s.get("IA_RAG_GPU") == "oui",
             "rag_go": int(s["IA_RAG_GPU_GO"]) if s.get("IA_RAG_GPU_GO", "").isdigit() else 3}
 
 
@@ -108,10 +116,17 @@ def combinaisons():
     total = min(cartes)
     images = outil_json("ia-images", "etat", "--json", timeout=60) or {}
     modeles_images = [x for x in images.get("modeles") or [] if x.get("installe")]
-    sans_rag = prereglages_avec(station={"IA_RAG_GPU": "non"}) if st["rag_gpu"] else base
+    # Embeddings et reranker toujours sur les cartes de preference (IA_RAG_GPU=oui) : chaque combinaison
+    # est estimee ainsi, et « appliquer » les y remet s'ils etaient sur le processeur.
+    if st["rag"] and not st["rag_gpu"]:
+        base = prereglages_avec(station={"IA_RAG_GPU": "oui"})
     par_depot = lambda inv: {m["depot"]: m for m in inv.get("modeles") or []}
-    base_m, sans_rag_m = par_depot(base), par_depot(sans_rag)
-    rag_mio = st["rag_go"] * 1024 if st["rag_gpu"] else 0
+    base_m = par_depot(base)
+    # Prereglages « une carte » calcules sans la reserve des documents (ia-prereglages exige sinon de la
+    # place pour 8 conversations pleines par carte) ; le cache est ensuite reduit de cette reserve.
+    sans_rag_m = par_depot(prereglages_avec(station={"IA_RAG_GPU": "non"})) if st["rag"] else base_m
+    rag_mio = st["rag_go"] * 1024 if st["rag"] else 0
+    station_rag = {"IA_RAG_GPU": "oui"} if st["rag"] else None
     sortie = []
 
     def barre_texte(besoin, kv):
@@ -141,7 +156,7 @@ def combinaisons():
                 "id": f"{court.lower()}-texte", "sorte": "texte", "modele": depot, "prereglage": "equilibre",
                 "titre": f"{court} sur les deux cartes",
                 "description": "Texte seul, prérèglage Équilibré" + (f" (décodage {r['VLLM_SPECULATIF']})" if r["VLLM_SPECULATIF"] != "non" else "")
-                               + ". Pas de génération d'images. Documents " + ("sur les cartes." if rag_mio else "sur le processeur."),
+                               + ". Pas de génération d'images. Documents " + ("sur les cartes." if rag_mio else "désactivés."),
                 "cartes": cartes_seg, "contexte": int(r["VLLM_MAX_LEN"]), "tokens": e["tokens_cache"],
                 "origine": e.get("origine", "calcul"), "images": [],
                 "actuelle": st["modele"] == depot and not st["images"],
@@ -151,17 +166,23 @@ def combinaisons():
         p = next((x for x in mr.get("prereglages") or [] if x.get("moteur", "vllm") == "vllm"
                   and x["reglages"].get("VLLM_REPARTITION") == "dp"), None)
         carte_imgs = [x for x in modeles_images]
-        if p and carte_imgs and besoin.get("dp"):
+        kv0 = int(total * st["util"]) - besoin.get("dp", total)
+        if p and carte_imgs and besoin.get("dp") and kv0 - rag_mio > 0:
             r, e = p["reglages"], p["estimation"]
-            c0 = barre_texte(besoin["dp"], int(total * st["util"]) - besoin["dp"])
-            vram_img = min(int(total * 0.9), int(max(x.get("taille_go", 12) for x in carte_imgs) * 1024 * 0.9))
+            tokens = int(e["tokens_cache"] // 2 * (kv0 - rag_mio) / kv0)
+            c0 = barre_texte(besoin["dp"], int(total * st["util"]) - rag_mio - besoin["dp"])
+            vram_img = min(int(total * 0.9) - rag_mio, int(max(x.get("taille_go", 12) for x in carte_imgs) * 1024 * 0.9))
             c1 = [{"type": "images", "nom": "ComfyUI (images, au plus fort)", "mio": vram_img}]
+            if rag_mio:
+                c0.append({"type": "docs", "nom": "Embeddings", "mio": rag_mio})
+                c1.insert(0, {"type": "docs", "nom": "Reranker", "mio": rag_mio})
             sortie.append({
                 "id": f"{court.lower()}-images", "sorte": "images", "modele": depot, "prereglage": p["nom"],
                 "titre": f"{court} sur la carte 0, images sur la carte 1",
                 "description": f"Texte seul sur la carte 0 (prérèglage {p['titre']}), carte 1 entière pour les images : "
-                               + ", ".join(x["titre"] for x in carte_imgs) + ". Embeddings et reranker sur le processeur.",
-                "cartes": [c0, c1], "contexte": int(r["VLLM_MAX_LEN"]), "tokens": e["tokens_cache"] // 2,
+                               + ", ".join(x["titre"] for x in carte_imgs) + ". Documents "
+                               + ("sur les cartes (embeddings carte 0, reranker carte 1)." if rag_mio else "désactivés."),
+                "cartes": [c0, c1], "contexte": int(r["VLLM_MAX_LEN"]), "tokens": tokens,
                 "origine": e.get("origine", "calcul"), "images": [x["nom"] for x in carte_imgs],
                 "actuelle": st["modele"] == depot and st["images"] and st["place"] == "carte",
             })
@@ -171,7 +192,7 @@ def combinaisons():
             go = min(MAX_PARTAGE, maximum // 1024)
             if go >= MIN_PARTAGE:
                 part = min(st["util"], int((total * st["util"] - go * 1024) / total * 100) / 100)
-                inv = par_depot(prereglages_avec(vllm={"VLLM_GPU_MEM": f"{part:.2f}"}))
+                inv = par_depot(prereglages_avec(station=station_rag, vllm={"VLLM_GPU_MEM": f"{part:.2f}"}))
                 p = preset(inv.get(depot) or {}, "equilibre")
                 if p:
                     r, e = p["reglages"], p["estimation"]
@@ -196,9 +217,9 @@ def combinaisons():
     return {"cartes_mio": cartes, "combinaisons": sortie}
 
 
-def executer(*cmd):
+def executer(*cmd, env=None):
     print(f"\n$ {' '.join(cmd)}", flush=True)
-    code = subprocess.run([f"{BIN}/{cmd[0]}", *cmd[1:]]).returncode
+    code = subprocess.run([f"{BIN}/{cmd[0]}", *cmd[1:]], env={**os.environ, **(env or {})}).returncode
     if code:
         raise Erreur(f"{cmd[0]} a echoue (code {code}) ; les etapes suivantes ne sont pas faites.")
 
@@ -210,12 +231,21 @@ def appliquer(ident):
         raise Erreur(f"Combinaison inconnue : {ident} (voir : ia-combinaisons)")
     st = situation()
     print(f"Combinaison : {c['titre']}", flush=True)
+    if st["rag"] and not st["rag_gpu"]:
+        # Preference : documents sur les cartes. ia-services verifie le moteur et revient au processeur
+        # tout seul en cas d'echec ; la combinaison se poursuit alors quand meme.
+        print("\n$ ia-services rag-gpu oui", flush=True)
+        if subprocess.run([f"{BIN}/ia-services", "rag-gpu", "oui"]).returncode:
+            print("ATTENTION : embeddings et reranker restent sur le processeur (voir ci-dessus).", flush=True)
     if st["images"] and (c["sorte"] == "texte" or st["place"] != ("carte" if c["sorte"] == "images" else "partage")):
         executer("ia-images", "desactiver")
     if c["sorte"] == "images":
-        if st["rag_gpu"]:
-            executer("ia-services", "rag-gpu", "non")
-        executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"])
+        # Le prereglage « une carte » est celui calcule sans la reserve des documents (voir combinaisons)
+        tmp = conf_temporaire(STATION, {"IA_RAG_GPU": "non"})
+        try:
+            executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"], env={"IA_STATION_CONF": tmp})
+        finally:
+            os.unlink(tmp)
         executer("ia-images", "activer", "--place", "carte", "--modeles", ",".join(c["images"]))
     elif c["sorte"] == "partage":
         executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"])

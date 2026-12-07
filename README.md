@@ -795,7 +795,7 @@ sudo ia-images desactiver
 
 ### Combinaisons de modèles
 
-La console (onglet « Modèle & inférence », carte « Combinaisons de modèles ») propose, pour chaque modèle de texte installé, trois façons d'occuper les deux cartes : texte seul sur les deux cartes, texte sur la première carte et images sur la seconde, ou texte et Z-Image Turbo partageant les cartes. Chaque proposition montre l'occupation prévue de chaque carte (poids, activations, cache KV, documents, images), le contexte et la taille du cache. Les estimations reposent sur les démarrages réels du moteur quand il y en a. Le bouton « Appliquer » enchaîne les réglages nécessaires (préréglage, place des documents, ComfyUI).
+La console (onglet « Modèle & inférence », carte « Combinaisons de modèles ») propose, pour chaque modèle de texte installé, trois façons d'occuper les deux cartes : texte seul sur les deux cartes, texte sur la première carte et images sur la seconde, ou texte et Z-Image Turbo partageant les cartes. Chaque proposition montre l'occupation prévue de chaque carte (poids, activations, cache KV, documents, images), le contexte et la taille du cache. Les estimations reposent sur les démarrages réels du moteur quand il y en a. Le bouton « Appliquer » enchaîne les réglages nécessaires (préréglage, ComfyUI). Les embeddings et le reranker des documents restent toujours sur les cartes (3 Go chacun : embeddings carte 0, reranker carte 1), y compris avec les images ; s'ils étaient sur le processeur, « Appliquer » les remet d'abord sur les cartes, avec retour automatique au processeur si le moteur ne fonctionne pas avec moins de mémoire.
 
 ```bash
 sudo ia-combinaisons

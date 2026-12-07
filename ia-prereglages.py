@@ -229,6 +229,19 @@ def lire_modele(dossier):
     if t.get("ngram_vocab_size_base"):
         hors_carte = octets_tenseurs(glob.glob(f"{instantane}/*.safetensors"), "ngram_embedding")
         poids -= hors_carte
+    # Poids reellement charges sur les cartes, mesures aux demarrages precedents (sans decodage speculatif
+    # de preference) : les fichiers comptent parfois des parties que vLLM ne charge pas (Qwen3.6 NVFP4 :
+    # 23,4 Go de fichiers, 12,7 Go charges)
+    par_tp = {}   # {cartes de la copie : {methode speculative : octets par carte}}
+    for k, v in lire_mesures().items():
+        morceaux = k.split("|")
+        if len(morceaux) == 4 and morceaux[:2] == ["poids", depot] and re.fullmatch(r"tp\d+", morceaux[3]) \
+                and isinstance(v, int) and v > 0:
+            par_tp.setdefault(int(morceaux[3][2:]), {})[morceaux[2]] = v
+    # Sans decodage speculatif de preference, sinon la plus petite mesure (poids du brouillon en moins)
+    poids_carte = {tp: d.get("non") or min(d.values()) for tp, d in par_tp.items()}
+    if 1 in poids_carte:
+        poids = poids_carte[1]
     couches = t["num_hidden_layers"]
     tetes = t.get("num_attention_heads") or 1
     tetes_kv = t.get("num_key_value_heads") or tetes
@@ -259,7 +272,7 @@ def lire_modele(dossier):
     type_ = t.get("model_type") or cfg.get("model_type") or ""
     experts = t.get("num_experts") or t.get("num_local_experts") or t.get("n_routed_experts")
     return {
-        "depot": depot, "poids": poids, "poids_fichiers": poids_fichiers, "hors_carte": hors_carte,
+        "depot": depot, "poids": poids, "poids_fichiers": poids_fichiers, "hors_carte": hors_carte, "poids_carte_mesure": poids_carte,
         "incomplet": incomplet, "type": type_,
         "quantification": quantification(cfg), "contexte_max": int(t.get("max_position_embeddings") or 32768),
         "moe": int(experts) if experts else None, "kv_valeurs_par_token": kv_valeurs, "mla": mla,
@@ -302,6 +315,10 @@ def demarrages_journal(texte):
             continue
         if not cur or not cur["modele"]:
             continue
+        m = re.search(r"Model loading took ([0-9.]+) GiB", ligne)
+        if m:
+            cur["charge_gio"] = max(cur.get("charge_gio") or 0, float(m[1]))
+            continue
         m = re.search(r"Available KV cache memory: ([0-9.]+) GiB", ligne)
         if m:
             cur["kv_gio"] = float(m[1])
@@ -309,7 +326,9 @@ def demarrages_journal(texte):
         if m and cur["kv_gio"]:
             # Une copie du modele (coupee sur tp cartes) : memoire de toutes ses cartes, tokens de son cache
             sortie.append({**{k: cur[k] for k in ("modele", "kv", "spec", "seqs")},
-                           "copie_octets": int(cur["kv_gio"] * GIO * cur["tp"]), "tokens": int(m[1].replace(",", ""))})
+                           "copie_octets": int(cur["kv_gio"] * GIO * cur["tp"]), "tokens": int(m[1].replace(",", "")),
+                           # Poids reellement charges sur chaque carte (le decoupage n'est pas toujours moitie-moitie)
+                           "tp": cur["tp"], "poids_carte_octets": int(cur["charge_gio"] * GIO) if cur.get("charge_gio") else 0})
             cur = dict(cur, modele=None) if "EngineCore_DP" not in ligne else cur
     return sortie
 
@@ -318,7 +337,7 @@ def mesurer():
     """Ajoute aux mesures gardees celles du journal de vLLM ; rend le nombre de mesures nouvelles."""
     try:
         texte = subprocess.run(["journalctl", "-u", "vllm", "-o", "cat", "--no-pager", "-g",
-                                "non-default args|Available KV cache memory|GPU KV cache size"],
+                                "non-default args|Model loading took|Available KV cache memory|GPU KV cache size"],
                                capture_output=True, text=True, timeout=60).stdout
     except (OSError, subprocess.TimeoutExpired):
         return 0
@@ -331,6 +350,13 @@ def mesurer():
             liste.append(point)
             del liste[:-8]   # les 8 dernieres suffisent
             nouvelles += 1
+        if d.get("poids_carte_octets"):
+            # Poids charges par carte, par methode speculative (MTP, EAGLE... ajoutent leurs propres poids)
+            # et par nombre de cartes de la copie
+            cle_p = f"poids|{d['modele']}|{d['spec']}|tp{d['tp']}"
+            if mesures.get(cle_p) != d["poids_carte_octets"]:
+                mesures[cle_p] = d["poids_carte_octets"]
+                nouvelles += 1
     if nouvelles:
         try:
             os.makedirs(os.path.dirname(MESURES), exist_ok=True)
@@ -379,18 +405,27 @@ def cout_token(m, kv, spec, seqs, mesures=None):
     return par_token, reserve, "calcul"
 
 
+def poids_par_carte(m, repartition, n):
+    """Octets des poids sur chaque carte : mesures des demarrages precedents si possible, sinon calcul."""
+    cartes = 1 if repartition == "dp" or n == 1 else n
+    mesure = (m.get("poids_carte_mesure") or {}).get(cartes)
+    if mesure:
+        return mesure
+    return m["poids"] * 1.02 if cartes == 1 else m["poids"] * 1.03 / n
+
+
 def capacite(m, memoires, util, repartition, kv, spec="non", seqs=64, mesures=None):
     """Tokens que le cache KV peut contenir (au total, toutes copies confondues) ; None si le modele ne tient pas."""
     n = len(memoires)
     utile = min(memoires) * util - RESERVE_CARTE
     par_token, reserve, _ = cout_token(m, kv, spec, seqs, mesures)
     if repartition == "dp" and n > 1:
-        libre = utile - m["poids"] * 1.02
+        libre = utile - poids_par_carte(m, "dp", n)
         if libre <= 0:
             return None
         return max(0, int((libre - reserve) / par_token)) * n
     # Modele coupe : poids et tetes KV partages entre les cartes (sauf cache MLA, recopie partout)
-    libre = utile - m["poids"] * 1.03 / n
+    libre = utile - poids_par_carte(m, "tp", n)
     if libre <= 0:
         return None
     partage = 1 if m["mla"] else min(n, max(1, m["tetes_kv"]))
@@ -554,8 +589,8 @@ def inventaire():
         n = max(1, len(memoires))
         fiche = {"depot": m["depot"], "taille_go": round(m.get("poids_fichiers", m["poids"]) / 1e9, 1),
                  # Memoire minimale par carte, sans cache KV : poids, activations, graphes CUDA (ia-images)
-                 "besoin_carte_mio": {"tp": int((m["poids"] * 1.03 / n + RESERVE_CARTE) / 2 ** 20),
-                                      "dp": int((m["poids"] * 1.02 + RESERVE_CARTE) / 2 ** 20)},
+                 "besoin_carte_mio": {"tp": int((poids_par_carte(m, "tp", n) + RESERVE_CARTE) / 2 ** 20),
+                                      "dp": int((poids_par_carte(m, "dp", n) + RESERVE_CARTE) / 2 ** 20)},
                  "quantification": m["quantification"],
                  "type": m["type"], "moe": m["moe"], "contexte_max": m["contexte_max"], "mtp": m["mtp"], "actuel": actuel}
         for moteur in MOTEURS:

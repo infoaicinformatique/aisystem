@@ -83,7 +83,17 @@ def lire_conf(chemin=None):
 
 # IA_UNE_CARTE=1 : estimations pour le modele seul sur la premiere carte, l'autre servant a autre chose
 # (images sur la seconde carte) ; les documents n'y prennent alors que leur part d'une carte.
-UNE_CARTE = os.environ.get("IA_UNE_CARTE") == "1"
+# Sans IA_UNE_CARTE (0 pour forcer les deux cartes) : d'office quand les images occupent la seconde carte
+# (ia-images, place « carte » : modele de texte sur la carte 0, reglages d'avant gardes dans VLLM_IMAGES_AVANT).
+def _une_carte():
+    choix = os.environ.get("IA_UNE_CARTE", "")
+    if choix in ("0", "1"):
+        return choix == "1"
+    v = lire_conf()
+    return bool(v.get("VLLM_IMAGES_AVANT")) and v.get("VLLM_GPUS") == "device=0"
+
+
+UNE_CARTE = _une_carte()
 
 
 def cartes(conf):

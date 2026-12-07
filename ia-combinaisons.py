@@ -73,7 +73,7 @@ def conf_temporaire(chemin, changes):
 def prereglages_avec(station=None, vllm=None, une_carte=False):
     """Inventaire d'ia-prereglages avec des reglages modifies (copies temporaires), ou tels quels ;
     une_carte : estimations pour le modele seul sur la premiere carte (images sur la seconde)."""
-    env, fichiers = ({"IA_UNE_CARTE": "1"} if une_carte else {}), []
+    env, fichiers = {"IA_UNE_CARTE": "1" if une_carte else "0"}, []
     try:
         for chemin, changes, cle in ((STATION, station, "IA_STATION_CONF"), (VLLM_CONF, vllm, "IA_VLLM_CONF")):
             if not changes:
@@ -164,7 +164,9 @@ def combinaisons():
             })
         # 2) Texte sur la carte 0, images sur la carte 1
         mu = une_m.get(depot) or {}
-        p = preset(mu, "debit") or preset(mu, "equilibre")
+        # « Equilibre » d'abord : contexte de 32k, il faut de la place pour les photos envoyees (une photo de
+        # telephone lue par le modele : jusqu'a 20 000 tokens) ; « Debit » (16k) a defaut
+        p = preset(mu, "equilibre") or preset(mu, "debit")
         besoin_une = (mu.get("besoin_carte_mio") or {}).get("une")
         carte_imgs = [x for x in modeles_images]
         if p and carte_imgs and besoin_une:
@@ -247,7 +249,7 @@ def appliquer(ident):
                 executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"], env={"IA_UNE_CARTE": "1"})
                 executer("ia-images", "activer", "--place", "carte", "--modeles", ",".join(c["images"]))
             else:
-                executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"])
+                executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"], env={"IA_UNE_CARTE": "0"})
                 executer("ia-images", "activer", "--place", "partage", "--memoire", str(c["memoire_images"]),
                          "--modeles", "z-image-turbo")
         except Erreur:
@@ -261,7 +263,7 @@ def appliquer(ident):
                 subprocess.run([f"{BIN}/ia-appliquer-vllm", proposee])
             raise
     else:
-        executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"])
+        executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"], env={"IA_UNE_CARTE": "0"})
     print(f"\nOK : combinaison « {c['titre']} » en place.", flush=True)
 
 

@@ -695,6 +695,53 @@ def etat_telechargements():
 
 DOSSIER_SAUVEGARDES = f"{ETAT}/sauvegardes"
 DOSSIER_LORA_ENVOIS = "/opt/ia/lora/envois"
+
+# Studio images (ia-studio) : creation directement depuis la console. Pendant une seance le modele de texte
+# est arrete, Open WebUI ne peut donc pas discuter ; la console parle a vLLM-Omni sans lui.
+URL_STUDIO = os.environ.get("IA_STUDIO_URL", "http://127.0.0.1:8090")
+DOSSIER_STUDIO = os.environ.get("IA_STUDIO_IMAGES", "/var/lib/ia/studio-images")
+NOM_IMAGE_STUDIO = r"studio-\d{8}-\d{6}-[0-9a-f]{6}\.png"
+TAILLES_STUDIO = ("1328x1328", "1664x928", "928x1664", "1472x1140", "1140x1472", "1024x1024", "512x512")
+VERROU_STUDIO = threading.Lock()   # une image a la fois : vLLM-Omni occupe les deux cartes
+
+
+def modele_studio():
+    with urllib.request.urlopen(f"{URL_STUDIO}/v1/models", timeout=5) as r:
+        return (json.load(r).get("data") or [{}])[0].get("id", "")
+
+
+def requete_studio(chemin, corps, type_):
+    """Appel a vLLM-Omni ; rend la liste des noms d'images enregistrees (PNG) et la duree."""
+    debut = time.time()
+    req = urllib.request.Request(f"{URL_STUDIO}{chemin}", data=corps, headers={"Content-Type": type_})
+    try:
+        with urllib.request.urlopen(req, timeout=1200) as r:
+            rep = json.load(r)
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:400].decode(errors="replace")
+        raise Invalide(f"Le studio a refusé la demande ({e.code}) : {detail}")
+    except OSError as e:
+        raise Invalide(f"Studio injoignable ({e}) : la séance est-elle démarrée ?")
+    os.makedirs(DOSSIER_STUDIO, mode=0o750, exist_ok=True)
+    noms = []
+    for image in rep.get("data") or []:
+        if not image.get("b64_json"):
+            continue
+        nom = time.strftime("studio-%Y%m%d-%H%M%S-") + secrets.token_hex(3) + ".png"
+        with open(os.path.join(DOSSIER_STUDIO, nom), "wb") as f:
+            f.write(base64.b64decode(image["b64_json"]))
+        noms.append(nom)
+    if not noms:
+        raise Invalide("Le studio n'a renvoyé aucune image.")
+    return {"images": noms, "duree": round(time.time() - debut)}
+
+
+def images_studio(nombre=48):
+    try:
+        noms = [n for n in os.listdir(DOSSIER_STUDIO) if re.fullmatch(NOM_IMAGE_STUDIO, n)]
+    except OSError:
+        return []
+    return sorted(noms, reverse=True)[:nombre]
 DOSSIER_DIAGNOSTICS = f"{ETAT}/diagnostics"
 NOM_DIAGNOSTIC = r"ia-diagnostic-[A-Za-z0-9._-]{1,100}\.tar\.gz"
 ROUTEUR = os.environ.get("IA_ROUTEUR", "http://127.0.0.1:8100")
@@ -1233,6 +1280,17 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.json(TACHES.etat(int((q.get("depuis") or ["0"])[0] or 0)))
         if url.path == "/api/combinaisons":
             return self.json(json_outil("ia-combinaisons", "--json", timeout=150) or {"combinaisons": []})
+        if url.path == "/api/studio/images":
+            return self.json({"images": images_studio()})
+        if url.path == "/api/studio/image":
+            nom = (q.get("nom") or [""])[0]
+            chemin = os.path.join(DOSSIER_STUDIO, nom)
+            if not re.fullmatch(NOM_IMAGE_STUDIO, nom) or not os.path.isfile(chemin):
+                return self.json({"erreur": "image introuvable"}, 404)
+            with open(chemin, "rb") as f:
+                donnees = f.read()
+            entetes = [("Content-Disposition", f'attachment; filename="{nom}"')] if q.get("telecharger") else []
+            return self.envoyer(200, donnees, "image/png", entetes=entetes)
         if url.path == "/api/lora":
             return self.json(json_outil("ia-lora", "etat", "--json", timeout=20) or {})
         if url.path == "/api/sauvegarde/fichier":
@@ -1306,6 +1364,8 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.recevoir_sauvegarde()
         if url.path == "/api/lora/envoyer":
             return self.recevoir_exemples()
+        if url.path == "/api/studio/retouche":
+            return self.retouche_studio()
         try:
             d = self.corps()
             self.a_journaliser = d
@@ -1526,6 +1586,31 @@ class Console(http.server.BaseHTTPRequestHandler):
                 if action == "ejecter":
                     return self.tache("archive", "Éjection du disque d'archives", commande("ia-archive", "ejecter"))
                 return self.json({"erreur": "Action inconnue."}, 400)
+            if url.path == "/api/studio/image":
+                texte = str(d.get("prompt") or "").strip()
+                if not 1 <= len(texte) <= 4000:
+                    raise Invalide("Décrivez l'image (4000 caractères au plus).")
+                taille = d.get("taille") if d.get("taille") in TAILLES_STUDIO else "1328x1328"
+                etapes = int(d.get("etapes") or 40)
+                if not 1 <= etapes <= 100:
+                    raise Invalide("Étapes : entre 1 et 100.")
+                corps = {"model": "", "prompt": texte, "size": taille, "n": 1, "num_inference_steps": etapes}
+                negatif = str(d.get("negatif") or "").strip()[:2000]
+                if negatif:
+                    corps["negative_prompt"] = negatif
+                if str(d.get("graine") or "").strip():
+                    if not str(d["graine"]).strip().isdigit():
+                        raise Invalide("Graine : un nombre entier (ou vide pour une image au hasard).")
+                    corps["seed"] = int(str(d["graine"]).strip())
+                if not VERROU_STUDIO.acquire(blocking=False):
+                    return self.json({"erreur": "Une image est déjà en cours : attendez qu'elle soit finie."}, 409)
+                try:
+                    corps["model"] = modele_studio()
+                    return self.json(requete_studio("/v1/images/generations", json.dumps(corps).encode(), "application/json"))
+                except OSError as e:
+                    raise Invalide(f"Studio injoignable ({e}) : la séance est-elle démarrée ?")
+                finally:
+                    VERROU_STUDIO.release()
             if url.path == "/api/studio":
                 action = d.get("action")
                 modele = motif(d.get("modele") or "qwen-image-2512", r"[a-z0-9-]{1,40}", "Modèle")
@@ -1867,6 +1952,42 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.json({"erreur": str(e)}, 400)
         self.json({"erreur": "introuvable"}, 404)
 
+    def retouche_studio(self):
+        """Photo envoyee depuis le navigateur (corps brut) et consigne (en-tete X-Prompt, encode) : retouche."""
+        if not session_valide(self.jeton()):
+            return self.json({"erreur": "non connecte"}, 401)
+        from urllib.parse import unquote
+        texte = unquote(self.headers.get("X-Prompt", "")).strip()
+        type_image = self.headers.get("Content-Type", "")
+        n = int(self.headers.get("Content-Length") or 0)
+        if not 1 <= len(texte) <= 4000:
+            return self.json({"erreur": "Décrivez la retouche (4000 caractères au plus)."}, 400)
+        if type_image not in ("image/png", "image/jpeg", "image/webp"):
+            return self.json({"erreur": "Image PNG, JPEG ou WebP seulement."}, 400)
+        if not 1 <= n <= 30 * 1024 ** 2:
+            return self.json({"erreur": "Image vide ou trop grosse (30 Mo au plus)."}, 400)
+        self.a_journaliser = {"retouche": texte[:200]}
+        image = self.rfile.read(n)
+        etapes = self.headers.get("X-Etapes", "40")
+        etapes = etapes if etapes.isdigit() and 1 <= int(etapes) <= 100 else "40"
+        if not VERROU_STUDIO.acquire(blocking=False):
+            return self.json({"erreur": "Une image est déjà en cours : attendez qu'elle soit finie."}, 409)
+        try:
+            frontiere = secrets.token_hex(16)
+            champs = {"model": modele_studio(), "prompt": texte, "num_inference_steps": etapes, "output_format": "png"}
+            corps = b"".join(f'--{frontiere}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                             for k, v in champs.items())
+            ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[type_image]
+            corps += (f'--{frontiere}\r\nContent-Disposition: form-data; name="image"; filename="photo.{ext}"\r\n'
+                      f"Content-Type: {type_image}\r\n\r\n").encode() + image + f"\r\n--{frontiere}--\r\n".encode()
+            return self.json(requete_studio("/v1/images/edits", corps, f"multipart/form-data; boundary={frontiere}"))
+        except Invalide as e:
+            return self.json({"erreur": str(e)}, 400)
+        except OSError as e:
+            return self.json({"erreur": f"Studio injoignable ({e}) : la séance est-elle démarrée ?"}, 502)
+        finally:
+            VERROU_STUDIO.release()
+
     def recevoir_exemples(self):
         """Fichier d'exemples envoye depuis le navigateur, importe aussitot par ia-lora."""
         if not session_valide(self.jeton()):
@@ -2113,6 +2234,25 @@ PAGE = """<!doctype html>
         <h2>Studio images (2 cartes)</h2>
         <p class="discret">Un modèle d'images en pleine qualité servi par vLLM-Omni sur les deux cartes. Pendant la séance, le modèle de texte est arrêté (les discussions ne répondent plus) ; « Terminer la séance » remet tout comme avant.</p>
         <div id="studio"><p class="discret">Chargement…</p></div>
+        <div id="studio-creation" hidden>
+          <h3>Créer une image</h3>
+          <p class="discret" id="studio-aide">Pendant la séance, Open WebUI ne peut pas discuter (le modèle de texte est arrêté) : les images se créent ici.</p>
+          <form id="f-studio" class="formulaire">
+            <label id="studio-photo-l" hidden>Photo à retoucher <input type="file" id="studio-photo" accept="image/png,image/jpeg,image/webp"></label>
+            <label>Description <textarea id="studio-prompt" rows="3" maxlength="4000" placeholder="Ex. : affiche de concert, titre « Jazz au port », style rétro, couleurs chaudes"></textarea></label>
+            <label id="studio-negatif-l">À éviter (facultatif) <input type="text" id="studio-negatif" maxlength="2000" placeholder="flou, texte illisible"></label>
+            <div class="boutons serre">
+              <label id="studio-taille-l">Format <select id="studio-taille">
+                <option value="1328x1328">Carré 1328 × 1328</option><option value="1664x928">Paysage 16:9</option>
+                <option value="928x1664">Portrait 9:16</option><option value="1472x1140">Paysage 4:3</option>
+                <option value="1140x1472">Portrait 3:4</option><option value="1024x1024">Carré 1024 (plus rapide)</option></select></label>
+              <label>Étapes <input type="number" id="studio-etapes" min="1" max="100" value="40"></label>
+              <label id="studio-graine-l">Graine <input type="text" id="studio-graine" inputmode="numeric" placeholder="au hasard" size="10"></label>
+            </div>
+            <div class="boutons serre"><button type="submit" id="studio-go">Créer l'image</button><small id="studio-etat"></small></div>
+          </form>
+          <div id="studio-galerie" class="galerie"></div>
+        </div>
       </div>
       <div class="carte">
         <h2>Gestion des modèles</h2>
@@ -2896,6 +3036,8 @@ PAGE = """<!doctype html>
 """
 
 CSS = """
+.galerie { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: .5rem; margin-top: .75rem; }
+.galerie img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 6px; display: block; }
 [hidden]{display:none!important}
 fieldset.champs{border:0;padding:0;margin:0;min-width:0}fieldset.champs legend{font-weight:600;margin-bottom:4px}
 :root{--fond:#f4f5f7;--carte:#fff;--texte:#1d2330;--discret:#667085;--bord:#e2e5ea;--accent:#2f6fde;
@@ -3630,6 +3772,14 @@ function afficherArchive(x) {
 
 function afficherStudio(x) {
   const zone = $('#studio');
+  const enCours = !!(x && x.actif && x.pret);
+  const retouche = !!(x && x.modeles && x.modeles[x.modele] && x.modeles[x.modele].retouche);
+  if (enCours && $('#studio-creation').hidden) chargerGalerieStudio();
+  $('#studio-creation').hidden = !enCours;
+  $('#studio-creation').dataset.retouche = retouche ? '1' : '';
+  for (const id of ['#studio-photo-l']) $(id).hidden = !retouche;
+  for (const id of ['#studio-negatif-l', '#studio-taille-l', '#studio-graine-l']) $(id).hidden = retouche;
+  $('#studio-go').textContent = retouche ? 'Retoucher la photo' : 'Créer l\'image';
   const el = (tag, cls, texte) => { const e = document.createElement(tag); if (cls) e.className = cls; if (texte != null) e.textContent = texte; return e; };
   if (!x) { zone.replaceChildren(el('p', 'etat-ko', 'État du studio indisponible.')); return; }
   const blocs = [];
@@ -3676,6 +3826,41 @@ function afficherStudio(x) {
   if (x.besoin_carte_mio) blocs.push(el('small', 'discret', `Mémoire estimée par carte (mode actuel) : ${(x.besoin_carte_mio / 1024).toFixed(1).replace('.', ',')} Gio sur ${(x.carte_mio / 1024).toFixed(1).replace('.', ',')}. Si la place manque, les services des documents sont arrêtés pendant la séance.`));
   zone.replaceChildren(...blocs);
 }
+
+async function chargerGalerieStudio() {
+  try {
+    const d = await api('/api/studio/images');
+    $('#studio-galerie').replaceChildren(...d.images.map(nom => {
+      const a = document.createElement('a'); a.href = '/api/studio/image?nom=' + encodeURIComponent(nom); a.target = '_blank'; a.rel = 'noopener';
+      a.title = nom; const i = document.createElement('img'); i.src = a.href; i.loading = 'lazy'; i.alt = nom; a.append(i); return a;
+    }));
+  } catch { /* console deconnectee */ }
+}
+$('#f-studio').onsubmit = async (e) => {
+  e.preventDefault();
+  const retouche = $('#studio-creation').dataset.retouche === '1';
+  const texte = $('#studio-prompt').value.trim();
+  if (!texte) { message('Décrivez l\'image voulue.', true); return; }
+  const debut = Date.now(); const etat = $('#studio-etat'); $('#studio-go').disabled = true;
+  const minuteur = setInterval(() => { etat.textContent = `En cours… ${Math.round((Date.now() - debut) / 1000)} s`; }, 1000);
+  try {
+    let d;
+    if (retouche) {
+      const photo = $('#studio-photo').files[0];
+      if (!photo) throw new Error('Choisissez la photo à retoucher.');
+      const r = await fetch('/api/studio/retouche', {method: 'POST', credentials: 'same-origin', body: photo,
+        headers: {'X-IA-Console': '1', 'Content-Type': photo.type, 'X-Prompt': encodeURIComponent(texte), 'X-Etapes': $('#studio-etapes').value}});
+      d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.erreur || ('Erreur ' + r.status));
+    } else {
+      d = await api('/api/studio/image', {prompt: texte, negatif: $('#studio-negatif').value, taille: $('#studio-taille').value,
+                                          etapes: $('#studio-etapes').value, graine: $('#studio-graine').value});
+    }
+    etat.textContent = `Image prête en ${d.duree} s.`;
+    chargerGalerieStudio();
+  } catch (err) { etat.textContent = ''; message(err.message, true); }
+  finally { clearInterval(minuteur); $('#studio-go').disabled = false; }
+};
 
 // ---------------------------------------------------------------- ssh et onduleur
 function afficherSsh(x) {

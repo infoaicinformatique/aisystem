@@ -57,6 +57,8 @@ scrape_configs:
     static_configs: [{targets: ["127.0.0.1:9100"]}]
   - job_name: ia-station
     static_configs: [{targets: ["127.0.0.1:9835"]}]
+  - job_name: studio
+    static_configs: [{targets: ["127.0.0.1:8090"]}]
 EOF
   cat > "$DOSSIER/provisioning/datasources/ia-station.yaml" <<'EOF'
 apiVersion: 1

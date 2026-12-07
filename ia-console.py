@@ -2236,7 +2236,7 @@ PAGE = """<!doctype html>
         <div id="studio"><p class="discret">Chargement…</p></div>
         <div id="studio-creation" hidden>
           <h3>Créer une image</h3>
-          <p class="discret" id="studio-aide">Pendant la séance, Open WebUI ne peut pas discuter (le modèle de texte est arrêté) : les images se créent ici.</p>
+          <p class="discret" id="studio-aide">Pendant la séance, le modèle de texte est arrêté : les images se créent ici, ou dans Open WebUI avec le modèle « Studio images ».</p>
           <form id="f-studio" class="formulaire">
             <label id="studio-photo-l" hidden>Photo à retoucher <input type="file" id="studio-photo" accept="image/png,image/jpeg,image/webp"></label>
             <label>Description <textarea id="studio-prompt" rows="3" maxlength="4000" placeholder="Ex. : affiche de concert, titre « Jazz au port », style rétro, couleurs chaudes"></textarea></label>

@@ -502,7 +502,9 @@ class Pipe:
             duree = time.time() - debut
         await etat(f"Image prete en {duree:.0f} s", True)
         details = f"{REGLAGES['nom']}, {etapes} etapes" + ("" if jointe else f", {taille}") + (f", graine {graine}" if graine else "")
-        return f"![{consigne[:80]}]({lien})\n\n*{details}, {duree:.0f} s*"
+        # Texte de remplacement sans mise en forme : *, `, [, ], retours a la ligne casseraient l'image Markdown
+        legende = " ".join(re.sub(r"[^\w\s,.'-]", " ", consigne).split())[:80] or "image"
+        return f"![{legende}]({lien})\n\n*{details}, {duree:.0f} s*"
 '''
 
 SCRIPT_PIPE = r'''

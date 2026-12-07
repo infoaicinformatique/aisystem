@@ -716,6 +716,9 @@ Console, onglet Modèle, carte « Studio images (2 cartes) » :
 3. **Terminer la séance** : le modèle de texte, ComfyUI et les services des documents reviennent ; le
    modèle « Studio images » disparaît de la liste d'Open WebUI jusqu'à la séance suivante.
 
+Pendant une séance, les graphiques du moteur de texte de Grafana restent vides (moteur arrêté) ; la
+rangée « Studio images » montre les images en cours, faites et le temps par image.
+
 Modèles : Qwen-Image 2512 (création) ou Qwen-Image-Edit 2511 (retouche), un à la fois. Modes :
 - **Qualité** : le modèle est coupé en deux, une moitié par carte, poids d'origine ;
 - **Vitesse** (expérimental) : une copie FP8 par carte, chaque carte calcule une partie de l'image.

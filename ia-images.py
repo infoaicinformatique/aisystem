@@ -431,11 +431,9 @@ def memoire_images_max_mio():
 
 
 def principal_tient_sur_une_carte():
-    """Le modele de texte actuel tient-il sur une carte : poids, activations, embeddings et reranker s'ils
-    sont sur les cartes (IA_RAG_GPU=oui) et un cache KV minimal ? Un prereglage « une copie par carte »
-    suffit aussi, mais ia-prereglages n'en propose que s'il reste de la place pour 8 conversations
-    pleines par carte : avec les documents sur les cartes, il n'y en a souvent plus, alors que le
-    modele tient tres bien seul sur la carte 0."""
+    """Le modele de texte actuel tient-il seul sur une carte : poids, activations, embeddings et reranker
+    s'ils sont sur les cartes (IA_RAG_GPU=oui) et un cache KV minimal ? (Le mode « une copie par carte »
+    ne le dit pas : pour un modele MoE, vLLM y repartit les experts sur les deux cartes.)"""
     if TEST:
         return os.environ.get("IA_TEST_UNE_CARTE", "oui") == "oui"
     try:
@@ -447,9 +445,7 @@ def principal_tient_sur_une_carte():
     m = next((x for x in inv.get("modeles", []) if x.get("actuel") or x.get("depot") == modele), None)
     if not m:
         return False
-    if any((p.get("reglages") or {}).get("VLLM_REPARTITION") == "dp" for p in m.get("prereglages") or []):
-        return True
-    besoin = (m.get("besoin_carte_mio") or {}).get("dp")
+    besoin = (m.get("besoin_carte_mio") or {}).get("une") or (m.get("besoin_carte_mio") or {}).get("dp")
     if not besoin:
         return False
     avant = v.get("VLLM_IMAGES_AVANT") or ";;;" + v.get("VLLM_GPU_MEM", "0.92")

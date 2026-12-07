@@ -506,7 +506,10 @@ class Pipe:
 '''
 
 SCRIPT_PIPE = r'''
-import asyncio, json, sys
+import asyncio, json, os, sys
+for f in (os.environ.get("WEBUI_SECRET_KEY_FILE") or ".webui_secret_key", "/app/backend/.webui_secret_key"):
+    if not os.environ.get("WEBUI_SECRET_KEY") and os.path.isfile(f):   # comme ia-images (cle creee au 1er lancement)
+        os.environ["WEBUI_SECRET_KEY"] = open(f).read().strip()
 
 async def principal():
     from open_webui.models.functions import Functions, FunctionForm, FunctionMeta

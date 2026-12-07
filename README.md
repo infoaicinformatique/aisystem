@@ -704,15 +704,13 @@ Console, onglet Modèle, carte « Studio images (2 cartes) » :
 1. **Télécharger** : vLLM-Omni (12,2 Go) et le modèle (57,7 Go), sans rien arrêter. S'il manque de la
    place, la carte indique quels modèles ranger sur le disque d'archives USB.
 2. **Démarrer la séance** : arrête le modèle de texte (et ComfyUI), lance vLLM-Omni et fait une image
-   d'essai. En cas d'échec, tout revient comme avant. Les images se créent ensuite :
-   - **dans Open WebUI** : choisir le modèle « Studio images : … » dans la liste des modèles et décrire
-     l'image ; chaque message donne une image, sans modèle de texte. Options dans le message :
-     `--paysage`, `--portrait`, `--carre`, `--taille 1664x928`, `--etapes 30`, `--graine 42`,
-     `--negatif "flou, texte"`. Avec le modèle de retouche, joindre la photo au message. Les réglages
-     par défaut (étapes, taille) se changent dans Administration > Fonctions > Studio images (Valves).
-     Les autres modèles de la liste ne répondent pas pendant la séance ;
-   - **dans la carte même** (description, format, étapes, graine ; photo pour la retouche), images
-     gardées dans /var/lib/ia/studio-images et affichées dans la galerie de la carte.
+   d'essai. En cas d'échec, tout revient comme avant. Les images se créent ensuite **dans Open WebUI** :
+   choisir le modèle « Studio images : … » dans la liste des modèles et décrire l'image ; chaque message
+   donne une image, sans modèle de texte. Options dans le message : `--paysage`, `--portrait`,
+   `--carre`, `--taille 1664x928`, `--etapes 30`, `--graine 42`, `--negatif "flou, texte"`. Avec le
+   modèle de retouche, joindre la photo au message. Les réglages par défaut (étapes, taille) se
+   changent dans Administration > Fonctions > Studio images (Valves). Les autres modèles de la liste
+   ne répondent pas pendant la séance.
 3. **Terminer la séance** : le modèle de texte, ComfyUI et les services des documents reviennent ; le
    modèle « Studio images » disparaît de la liste d'Open WebUI jusqu'à la séance suivante.
 

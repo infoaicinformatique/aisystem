@@ -162,14 +162,18 @@ def combinaisons():
                 "actuelle": st["modele"] == depot and not st["images"],
             })
         # 2) Texte sur la carte 0, images sur la carte 1
-        mr = sans_rag_m.get(depot) or m
-        p = next((x for x in mr.get("prereglages") or [] if x.get("moteur", "vllm") == "vllm"
-                  and x["reglages"].get("VLLM_REPARTITION") == "dp"), None)
+        une_carte = lambda inv: next((x for x in (inv or {}).get("prereglages") or [] if x.get("moteur", "vllm") == "vllm"
+                                      and x["reglages"].get("VLLM_REPARTITION") == "dp"), None)
+        # Prereglage « une copie par carte » avec les documents sur les cartes ; a defaut, celui calcule sans
+        # eux, dont le cache est reduit de leur place
+        p, sans_docs = une_carte(m), False
+        if not p and rag_mio:
+            p, sans_docs = une_carte(sans_rag_m.get(depot)), True
         carte_imgs = [x for x in modeles_images]
         kv0 = int(total * st["util"]) - besoin.get("dp", total)
         if p and carte_imgs and besoin.get("dp") and kv0 - rag_mio > 0:
             r, e = p["reglages"], p["estimation"]
-            tokens = int(e["tokens_cache"] // 2 * (kv0 - rag_mio) / kv0)
+            tokens = int(e["tokens_cache"] // 2 * ((kv0 - rag_mio) / kv0 if sans_docs else 1))
             c0 = barre_texte(besoin["dp"], int(total * st["util"]) - rag_mio - besoin["dp"])
             vram_img = min(int(total * 0.9) - rag_mio, int(max(x.get("taille_go", 12) for x in carte_imgs) * 1024 * 0.9))
             c1 = [{"type": "images", "nom": "ComfyUI (images, au plus fort)", "mio": vram_img}]
@@ -178,6 +182,7 @@ def combinaisons():
                 c1.insert(0, {"type": "docs", "nom": "Reranker", "mio": rag_mio})
             sortie.append({
                 "id": f"{court.lower()}-images", "sorte": "images", "modele": depot, "prereglage": p["nom"],
+                "prereglage_sans_documents": sans_docs,
                 "titre": f"{court} sur la carte 0, images sur la carte 1",
                 "description": f"Texte seul sur la carte 0 (prérèglage {p['titre']}), carte 1 entière pour les images : "
                                + ", ".join(x["titre"] for x in carte_imgs) + ". Documents "
@@ -240,12 +245,15 @@ def appliquer(ident):
     if st["images"] and (c["sorte"] == "texte" or st["place"] != ("carte" if c["sorte"] == "images" else "partage")):
         executer("ia-images", "desactiver")
     if c["sorte"] == "images":
-        # Le prereglage « une carte » est celui calcule sans la reserve des documents (voir combinaisons)
-        tmp = conf_temporaire(STATION, {"IA_RAG_GPU": "non"})
-        try:
-            executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"], env={"IA_STATION_CONF": tmp})
-        finally:
-            os.unlink(tmp)
+        if c.get("prereglage_sans_documents"):
+            # Prereglage « une carte » calcule sans la reserve des documents (voir combinaisons)
+            tmp = conf_temporaire(STATION, {"IA_RAG_GPU": "non"})
+            try:
+                executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"], env={"IA_STATION_CONF": tmp})
+            finally:
+                os.unlink(tmp)
+        else:
+            executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"])
         executer("ia-images", "activer", "--place", "carte", "--modeles", ",".join(c["images"]))
     elif c["sorte"] == "partage":
         executer("ia-prereglages", "appliquer", c["modele"], c["prereglage"])

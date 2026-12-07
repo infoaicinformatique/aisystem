@@ -431,16 +431,31 @@ def memoire_images_max_mio():
 
 
 def principal_tient_sur_une_carte():
-    """Le modele de texte actuel a-t-il un prereglage « une copie par carte » (il tient dans 32 Go) ?"""
+    """Le modele de texte actuel tient-il sur une carte : poids, activations, embeddings et reranker s'ils
+    sont sur les cartes (IA_RAG_GPU=oui) et un cache KV minimal ? Un prereglage « une copie par carte »
+    suffit aussi, mais ia-prereglages n'en propose que s'il reste de la place pour 8 conversations
+    pleines par carte : avec les documents sur les cartes, il n'y en a souvent plus, alors que le
+    modele tient tres bien seul sur la carte 0."""
     if TEST:
         return os.environ.get("IA_TEST_UNE_CARTE", "oui") == "oui"
     try:
         inv = json.loads(executer(f"{BIN}/ia-prereglages", "--json", timeout=120) or "{}")
     except (Erreur, ValueError, subprocess.TimeoutExpired):
         return False
-    modele = lire_conf(VLLM_CONF).get("VLLM_MODELE", "")
+    v = lire_conf(VLLM_CONF)
+    modele = v.get("VLLM_MODELE", "")
     m = next((x for x in inv.get("modeles", []) if x.get("actuel") or x.get("depot") == modele), None)
-    return bool(m) and any((p.get("reglages") or {}).get("VLLM_REPARTITION") == "dp" for p in m.get("prereglages") or [])
+    if not m:
+        return False
+    if any((p.get("reglages") or {}).get("VLLM_REPARTITION") == "dp" for p in m.get("prereglages") or []):
+        return True
+    besoin = (m.get("besoin_carte_mio") or {}).get("dp")
+    if not besoin:
+        return False
+    avant = v.get("VLLM_IMAGES_AVANT") or ";;;" + v.get("VLLM_GPU_MEM", "0.92")
+    mem = float((avant.split(";") + ["", "", "", ""])[3] or 0.92)
+    total = memoire_carte_mio(0)
+    return int(total * (mem - 0.01)) - part_documents_mio(total) - besoin >= KV_MINIMUM_MIO
 
 
 # ------------------------------------------------------------------------- telechargements

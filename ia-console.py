@@ -828,6 +828,7 @@ def configuration():
         "sauvegarde_auto": config_sauvegarde_auto(),
         "materiel": json_outil("ia-materiel", "etat", "--json", timeout=30),
         "disques": json_outil("ia-disques", "etat", "--json", "--cache", "600", timeout=60),
+        "archive": json_outil("ia-archive", "etat", "--json", timeout=60),
         "claude_distance": json_outil("ia-claude-distance", "etat", "--json", timeout=30),
         "evaluations": json_outil("ia-evaluer", "--historique", "--json") or [],
         "lora": json_outil("ia-lora", "etat", "--json", timeout=20),
@@ -1509,6 +1510,21 @@ class Console(http.server.BaseHTTPRequestHandler):
             if url.path == "/api/onduleur/desactiver":
                 code, sortie, erreurs = lancer_outil("ia-onduleur", "desactiver")
                 return self.json({"erreur": erreurs or sortie}, 400) if code else self.json({"message": sortie})
+            if url.path == "/api/archive":
+                action = d.get("action")
+                if action == "preparer":
+                    disque = motif(d.get("disque"), r"[a-z][a-z0-9]{1,15}", "Disque")
+                    code = motif(d.get("code"), r"[A-Za-z0-9]{1,6}", "Code de confirmation")
+                    return self.tache("archive", "Préparation du disque d'archives",
+                                      commande("ia-archive", "preparer", disque, "--confirmer", code))
+                if action in ("ranger", "ramener", "supprimer"):
+                    depot = motif(d.get("depot"), r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}", "Dépôt")
+                    titres = {"ranger": "Rangement sur le disque d'archives", "ramener": "Retour du modèle sur la machine",
+                              "supprimer": "Suppression de la copie d'archives"}
+                    return self.tache("archive", titres[action], commande("ia-archive", action, depot))
+                if action == "ejecter":
+                    return self.tache("archive", "Éjection du disque d'archives", commande("ia-archive", "ejecter"))
+                return self.json({"erreur": "Action inconnue."}, 400)
             if url.path == "/api/combinaison":
                 ident = motif(d.get("id"), r"[a-z0-9._-]{1,80}", "Combinaison")
                 return self.tache("combinaison", "Combinaison de modèles", commande("ia-combinaisons", "appliquer", ident))
@@ -2100,6 +2116,11 @@ PAGE = """<!doctype html>
         </form>
         <small id="etat-jeton"></small>
         <small>Facultatif mais conseillé : sans jeton, Hugging Face limite le débit et le nombre de téléchargements, et refuse les modèles à accès restreint (Llama, Gemma…). Jeton gratuit, en lecture seule : huggingface.co, Settings, Access Tokens, « Read ».</small>
+      </div>
+      <div class="carte">
+        <h2>Disque d'archives (USB)</h2>
+        <p class="discret">Rangez sur un disque USB les modèles dont vous ne vous servez pas : la place est libérée sur la machine, et le modèle revient en quelques minutes, sans être retéléchargé. Le disque peut être débranché après « Éjecter ».</p>
+        <div id="archive"><p class="discret">Chargement…</p></div>
       </div>
       <div class="carte">
         <h2>Modèles installés : préréglages</h2>
@@ -3254,7 +3275,7 @@ async function chargerConfig() {
   fr.modele_cloud.value = ia.IA_MODELE_CLOUD || c.modeles_cloud[0]; fr.effort.value = ia.IA_EFFORT_CLOUD || 'medium';
   fr.modele_juge.value = ia.IA_MODELE_JUGE || '';
   afficherApi(c); afficherSecurite(c); afficherStats(c.stats); afficherInstalles(c.installes);
-  afficherModeles(c.modeles); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
+  afficherModeles(c.modeles); afficherArchive(c.archive); afficherSauvegardes(c.sauvegardes); afficherSsh(c.ssh);
   afficherRegler(c.regler); afficherDeux(c.deux_modeles, c.installes, c.sante); afficherImages(c.images); afficherServices(c); afficherWebui(c); afficherReseau(c.reseau); afficherMcp(c.mcp);
   afficherDiagnostics(c.diagnostics || []); afficherSauvAuto(c.sauvegarde_auto); afficherMateriel(c.materiel); afficherDisques(c.disques);
   afficherEvaluations(c.evaluations || []); afficherEnergie(c.regler && c.regler.energie); afficherLora(c.lora);
@@ -3529,6 +3550,65 @@ $('#suppr-jeton').onclick = async () => { if (!confirm('Supprimer le jeton Huggi
 $('#f-jeton').addEventListener('submit', async e => { e.preventDefault(); if (!e.target.jeton.value.trim()) return;
   try { message((await api('/api/modeles/jeton', {jeton: e.target.jeton.value})).message); e.target.reset(); chargerConfig(); }
   catch (err) { message(err.message, true); } });
+
+// ---------------------------------------------------------------- disque d'archives USB
+function afficherArchive(x) {
+  const zone = $('#archive');
+  const el = (tag, cls, texte) => { const e = document.createElement(tag); if (cls) e.className = cls; if (texte != null) e.textContent = texte; return e; };
+  if (!x) { zone.replaceChildren(el('p', 'etat-ko', 'État du disque d\'archives indisponible.')); return; }
+  const a = x.archive, blocs = [];
+  if (a.erreur) blocs.push(el('p', 'etat-att', a.erreur));
+  const ligne = (texte, detail, boutons, cls) => {
+    const l = el('div', 'ligne-modele'); const n = el('span', '', texte); const i = el('small', cls || '', detail); n.append(i);
+    l.append(n, ...boutons); return l;
+  };
+  const bouton = (texte, cls, actif, corps, question, titre) => {
+    const b = el('button', cls, texte); b.type = 'button'; b.disabled = !actif; if (titre) b.title = titre;
+    b.onclick = () => { if (question && !confirm(question)) return; lancerTache(api('/api/archive', corps)); }; return b;
+  };
+  if (a.monte) {
+    const j = el('div', 'jauge'); j.innerHTML = '<i></i>'; j.firstChild.style.width = (a.total ? 100 * (1 - a.libre / a.total) : 0) + '%';
+    blocs.push(el('h3', '', 'Sur le disque d\'archives'), j, el('small', '', `${go1(a.libre)} libres sur ${go1(a.total)}.`));
+    blocs.push(...(a.modeles.length ? a.modeles.map(m => ligne(m.depot,
+      `${go1(m.octets)}` + (m.complet ? '' : ' · copie interrompue') + (m.sur_machine ? ' · aussi sur la machine' : ''),
+      [bouton('Ramener', 'petit', m.complet && !m.sur_machine, {action: 'ramener', depot: m.depot},
+              `Recopier ${m.depot} (${go1(m.octets)}) sur la machine ? (la copie d'archives est gardée)`,
+              m.sur_machine ? 'Déjà sur la machine' : ''),
+       bouton('Supprimer', 'danger petit', true, {action: 'supprimer', depot: m.depot},
+              `Supprimer la copie d'archives de ${m.depot} ?` + (m.sur_machine ? '' : ' Ce modèle n\'est plus sur la machine : il faudra le retélécharger.'))],
+      m.complet ? '' : 'etat-att')) : [el('p', 'discret', 'Aucun modèle rangé.')]));
+    blocs.push(el('h3', '', 'Sur la machine'));
+    blocs.push(...x.machine.map(m => ligne(m.depot, `${go1(m.octets)}` + (m.en_service ? ' · en service' : '') + (m.archive ? ' · copie sur le disque d\'archives' : ''),
+      [bouton(m.archive ? 'Ranger (immédiat)' : 'Ranger', 'petit', !m.en_service && !m.telechargement && m.complet,
+              {action: 'ranger', depot: m.depot},
+              `Ranger ${m.depot} sur le disque d'archives ? Il sera supprimé de la machine après vérification de la copie (${go1(m.octets)} libérés).`,
+              m.en_service ? 'Modèle en service : choisissez-en d\'abord un autre' : '')],
+      m.en_service ? 'etat-ok' : '')));
+    const ej = el('div', 'boutons serre'); ej.append(bouton('Éjecter le disque', '', true, {action: 'ejecter'}, null)); blocs.push(ej);
+  } else if (a.present) {
+    blocs.push(el('p', 'etat-att', 'Disque d\'archives branché mais pas monté.'));
+  }
+  const libres = x.disques_usb.filter(d => !d.archive);
+  if (!a.present && !libres.length) blocs.push(el('p', 'discret', 'Aucun disque USB branché. Branchez un disque (de préférence un SSD USB 3), puis rechargez la page.'));
+  if (libres.length) {
+    blocs.push(el('h3', '', a.present ? 'Autres disques USB' : 'Disques USB branchés'));
+    for (const d of libres) {
+      const parts = d.partitions.map(p => `${p.nom} ${go1(p.taille)} ${p.type || 'vide'}${p.etiquette ? ' « ' + p.etiquette + ' »' : ''}`).join(', ') || 'aucune partition';
+      const b = el('button', 'danger petit', 'Effacer et préparer'); b.type = 'button';
+      b.disabled = d.montages.length > 0; if (d.montages.length) b.title = `Monté sur ${d.montages.join(', ')} : démontez-le d'abord`;
+      b.onclick = () => {
+        const code = prompt(`ATTENTION : tout le contenu de ${d.modele} (${go1(d.taille)}, /dev/${d.nom}) sera DÉFINITIVEMENT effacé.\n` +
+                            `Partitions actuelles : ${parts}.\n\nPour confirmer, tapez le code ${d.code} :`);
+        if (code == null) return;
+        if (code.trim().toUpperCase() !== d.code) { message('Code incorrect : rien n\'est effacé.', true); return; }
+        lancerTache(api('/api/archive', {action: 'preparer', disque: d.nom, code: code.trim()}));
+      };
+      blocs.push(ligne(`${d.modele} · ${go1(d.taille)}`, `/dev/${d.nom} · ${parts}` + (d.serie ? ` · n° ${d.serie}` : ''), [b]));
+    }
+    blocs.push(el('small', 'discret', 'La préparation efface tout le disque et crée une partition unique « IA-ARCHIVE » (ext4, lisible sous Linux). Seuls les disques USB sont proposés.'));
+  }
+  zone.replaceChildren(...blocs);
+}
 
 // ---------------------------------------------------------------- ssh et onduleur
 function afficherSsh(x) {

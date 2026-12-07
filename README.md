@@ -703,8 +703,11 @@ Console, onglet Modèle, carte « Studio images (2 cartes) » :
 
 1. **Télécharger** : vLLM-Omni (12,2 Go) et le modèle (57,7 Go), sans rien arrêter. S'il manque de la
    place, la carte indique quels modèles ranger sur le disque d'archives USB.
-2. **Démarrer la séance** : arrête le modèle de texte (et ComfyUI), lance vLLM-Omni, fait une image
-   d'essai, puis met le studio dans Open WebUI (bouton « Image »). En cas d'échec, tout revient comme avant.
+2. **Démarrer la séance** : arrête le modèle de texte (et ComfyUI), lance vLLM-Omni et fait une image
+   d'essai. En cas d'échec, tout revient comme avant. **Les images se créent alors dans la carte même**
+   (description, format, étapes, graine ; photo à envoyer pour la retouche) : Open WebUI ne peut pas
+   discuter pendant la séance, faute de modèle de texte. Les images sont gardées dans
+   /var/lib/ia/studio-images et affichées dans la galerie de la carte.
 3. **Terminer la séance** : le modèle de texte, ComfyUI et les services des documents reviennent.
 
 Modèles : Qwen-Image 2512 (création) ou Qwen-Image-Edit 2511 (retouche), un à la fois. Modes :

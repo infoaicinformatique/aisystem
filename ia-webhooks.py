@@ -62,6 +62,7 @@ EVENEMENTS = [
     ("securite.echec_connexion", "admin", "Mot de passe ou code de double authentification refusé sur la console"),
     ("api.cle", "admin", "Clé d'API créée, modifiée ou supprimée"),
     ("reseau.adresse", "admin", "L'adresse IP de la machine a changé"),
+    ("indexation.terminee", "admin", "Indexation de nuit des documents terminée (fichiers indexés, en erreur, restants)"),
     ("lora.termine", "admin", "Entraînement d'un adaptateur LoRA terminé"),
     ("lora.echec", "admin", "Entraînement d'un adaptateur LoRA en échec"),
     ("rapport.hebdomadaire", "admin", "Rapport de la semaine : utilisation, consommation, mises à jour, sauvegardes, disques, alertes"),

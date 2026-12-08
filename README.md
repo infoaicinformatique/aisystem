@@ -955,6 +955,23 @@ sudo ia-base etat                    # taille, tables, dernière copie
 - Copie de la base chaque nuit à 00:15 (`/var/lib/ia/base`, 7 jours), incluse dans la sauvegarde
   automatique de la station. `sudo ia-base restaurer FICHIER.dump` remet une copie.
 
+### Agent dans Open WebUI
+
+```bash
+sudo ia-base agent            # installe (ou met à jour) l'outil et le modèle, puis les essaie
+sudo ia-base agent retirer    # les retire
+```
+
+- Outil « Base IA (documents et chiffres) », visible par tous les utilisateurs, avec trois fonctions que
+  le modèle appelle seul : `recherche_docs` (recherche hybride vecteurs + mots dans `docs.morceaux`,
+  classement par le reranker, passages rendus avec leur source), `decrire_base` (tables, colonnes et
+  fiches de `meta.fiches`) et `requete_sql` (une requête SELECT, compte `ia_lecture` en lecture seule,
+  100 lignes au plus).
+- Modèle « Assistant documents » : le modèle de texte de la station avec cet outil branché, l'appel
+  d'outils natif et une consigne (citer les sources, ne jamais inventer un chiffre).
+- Les réglages de l'outil (adresse de la base et de l'API, nombre de passages...) se changent dans
+  Open WebUI, Espace de travail > Outils ; relancer `sudo ia-base agent` remet ceux de la station.
+
 ## n8n (automatisations)
 
 Désactivé par défaut. n8n sur la station, à côté de la base et des modèles : import des Excel dans la

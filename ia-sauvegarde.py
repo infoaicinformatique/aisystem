@@ -7,7 +7,8 @@
   ia-sauvegarde supprimer <nom>
 
 Contenu : tous les reglages (/etc/ia : vLLM, console, cles de l'API, pare-feu, alertes, Grafana,
-certificat), la cle Anthropic de la commande « ia », les mesures et recettes, les conversations
+certificat), la cle Anthropic de la commande « ia », les mesures et recettes, la derniere copie de la
+base de donnees (ia-base), les conversations
 et documents d'Open WebUI, les tableaux et comptes Grafana. Pas les modeles (ils se
 retelechargent) ni l'historique des statistiques.
 
@@ -53,6 +54,7 @@ PLACE_VLLM = ("VLLM_GPUS", "VLLM_TP_AVANT", "VLLM_REPARTITION_AVANT", "VLLM_KV_R
               "VLLM_VEILLE", "VLLM_GPU_MEM")
 PLACE_STATION = ("IA_DEUX_MODELES", "IA_DEUX_MODELES_MODE", "IA_IMAGES", "IA_IMAGES_PLACE")
 LORA = os.environ.get("IA_LORA_ADAPTATEURS", "/opt/ia/lora/adaptateurs")
+COPIES_BASE = os.environ.get("IA_BASE_COPIES", "/var/lib/ia/base")
 CLES_PAREFEU = ("IA_PAREFEU", "IA_PAREFEU_RESEAUX", "IA_PAREFEU_API_PARTOUT")
 
 
@@ -190,6 +192,12 @@ def creer(mdp, conversations=True, libelle="", tourner=True):
         if os.path.isdir(f"{ETAT}/recette"):
             copier_arbre(f"{ETAT}/recette", f"{prep}/etat/recette")
         contenu.append("mesures et recettes")
+        # Base de donnees (ia-base) : sa derniere copie (pg_dump, faite chaque nuit a 00:15)
+        copies = sorted(glob.glob(f"{COPIES_BASE}/ia-*.dump"))
+        if copies:
+            os.makedirs(f"{prep}/base", exist_ok=True)
+            shutil.copy2(copies[-1], f"{prep}/base/{os.path.basename(copies[-1])}")
+            contenu.append("base de données (dernière copie)")
         if os.path.isfile(f"{DONNEES}/grafana/grafana.db"):
             os.makedirs(f"{prep}/grafana", exist_ok=True)
             copier_arbre(f"{DONNEES}/grafana", f"{prep}/grafana", exclure=("plugins", "csv", "png", "pdf"))
@@ -330,6 +338,12 @@ def restaurer(chemin, mdp, conversations=True, client=None):
             os.makedirs(LORA, exist_ok=True)
             copier_arbre(f"{base}/lora", LORA)
             etapes.append("adaptateurs LoRA")
+        # 4 ter. Copie de la base de donnees : remise a cote des autres, restauration a la demande
+        for f in glob.glob(f"{base}/base/ia-*.dump"):
+            os.makedirs(COPIES_BASE, mode=0o700, exist_ok=True)
+            shutil.copy2(f, os.path.join(COPIES_BASE, os.path.basename(f)))
+            etapes.append(f"copie de la base ({os.path.basename(f)} : sudo ia-base activer, puis "
+                          f"sudo ia-base restaurer {COPIES_BASE}/{os.path.basename(f)})")
         # 5. Grafana
         if os.path.isfile(f"{base}/grafana/grafana.db"):
             lancer(["docker", "stop", "ia-grafana"], timeout=60)

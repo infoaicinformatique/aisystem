@@ -601,6 +601,7 @@ Pour prévenir d'autres applications : automatisations (n8n, Make, Zapier, Home 
 | `securite.connexion`, `securite.echec_connexion` | administrateur | connexion à la console, mot de passe ou code refusé |
 | `api.cle` | administrateur | clé d'API créée, modifiée ou supprimée |
 | `reseau.adresse` | administrateur | l'adresse IP de la machine a changé |
+| `indexation.terminee` | administrateur | fin de l'indexation de nuit des documents (indexés, en erreur, restants) |
 | `installation.terminee` | administrateur | fin de l'installation (réussie ou en échec) |
 
 **Formats** : JSON signé (n8n, Make, Zapier, Home Assistant, programme maison), Slack (aussi Mattermost et Google Chat), Discord.
@@ -1048,6 +1049,34 @@ nouvelles installations ; console : case « … sur une carte graphique » sous 
 ```bash
 sudo ia-services docling-gpu oui   # Docling sur la seconde carte
 sudo ia-services docling-gpu non   # retour au processeur (le moteur reprend 2 Go par carte)
+```
+
+### Indexation de nuit d'un dossier Nextcloud
+
+`ia-indexation` lit chaque nuit un dossier Nextcloud (WebDAV, compte en lecture seule) et range ses documents
+dans la base (`docs.morceaux`), où l'agent « Assistant documents » d'Open WebUI les retrouve. Rien n'est copié
+sur la station : chaque fichier est téléchargé dans un dossier temporaire, lu, puis effacé.
+
+- **Fenêtre de nuit** (00:30 à 02:00 par défaut) : le modèle de texte est mis en pause, Docling prend la
+  seconde carte entière (OCR des scans, tableaux), les embeddings restent sur la première. À 01:48 au plus tard
+  la passe s'arrête proprement, Docling est supprimé, le modèle redémarre et sa réponse est vérifiée (alerte
+  sinon). Ce qui reste est repris la nuit suivante.
+- **Pas de pause** pendant une séance du studio d'images, en mode deux modèles ou avec ComfyUI : Docling
+  travaille alors sur le processeur, sans toucher au modèle.
+- **Seulement ce qui change** : un fichier nouveau ou modifié (empreinte Nextcloud) est réindexé, un fichier
+  supprimé sur Nextcloud disparaît de la base, un fichier en erreur est retenté trois fois. Les plus petits
+  d'abord, pour avancer le plus possible chaque nuit.
+- **Pris en compte** : PDF (scans compris), Word, Excel, PowerPoint, texte, images contenant du texte, archives
+  zip (ouvertes dans un dossier temporaire, 4 Go et 3000 fichiers au plus). Ignorés : plans DWG, vidéos.
+- **Suivi** : `sudo ia-indexation etat`, table `docs.fichiers` (statut de chaque fichier), `meta.journal`,
+  webhook `indexation.terminee`.
+
+```bash
+sudo ia-indexation configurer --url https://nextcloud.exemple.fr --compte svc-lecture --dossier "Documents"
+sudo ia-indexation mot-de-passe < fichier-du-mot-de-passe   # mot de passe d'application Nextcloud
+sudo ia-indexation inventaire        # ce qui sera indexé, sans rien changer
+sudo ia-indexation lancer --fichiers 20   # essai de jour, sur le processeur, modèle en service
+sudo ia-indexation activer           # chaque nuit (télécharge une fois l'image Docling pour carte)
 ```
 
 ## Qualité des réponses

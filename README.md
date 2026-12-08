@@ -977,6 +977,10 @@ sudo ia-n8n maj          # nouvelle version de n8n
   /etc/ia/n8n.secret. Les deux sont dans la sauvegarde de la station (sans la clé, les identifiants
   d'une sauvegarde sont illisibles).
 - Ni statistiques d'usage, ni vérification de version envoyées à n8n.
+- Claude (prise en main à distance) peut piloter ce n8n en local : dans n8n, Settings > MCP Access,
+  activer l'accès et créer un jeton, puis l'ajouter à Claude Code sur la station (serveur MCP HTTP
+  `https://127.0.0.1:5678/...` donné par n8n). Le service de Claude reconnaît le certificat de la station
+  (`sudo ia-claude-distance activer`, puis redémarrage du service).
 
 ## Documents (recherche dans vos fichiers)
 

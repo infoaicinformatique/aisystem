@@ -5,7 +5,8 @@
 #   ia-claude-distance connecter     premiere connexion (une fois, dans un terminal : ssh) : compte claude.ai
 #                                    puis acceptation de Remote Control et du dossier de travail
 #   ia-claude-distance activer       service permanent : la machine apparait dans claude.ai/code et
-#                                    l'application Claude (onglet Code), prete a etre prise en main
+#                                    l'application Claude (onglet Code), prete a etre prise en main ;
+#                                    met aussi a jour les reglages du service
 #   ia-claude-distance desactiver    coupe le service (plus aucune prise en main possible)
 #   ia-claude-distance acces limite|complet
 #   ia-claude-distance etat [--json]
@@ -90,6 +91,8 @@ Wants=network-online.target
 User=$COMPTE
 Environment=HOME=$MAISON
 Environment=PATH=$MAISON/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Certificat de la station reconnu : Claude joint en HTTPS les services locaux (n8n, console...)
+Environment=NODE_EXTRA_CA_CERTS=$ETC/console.crt
 WorkingDirectory=$DOSSIER
 # Un pseudo-terminal (script) : Claude Code s'attend a en avoir un
 ExecStart=/usr/bin/script -qefc "$CLAUDE remote-control --name 'IA-Station $(hostname -s)' --spawn same-dir" /dev/null
@@ -137,7 +140,13 @@ case "${1:-}" in
   activer)
     racine
     [ -f "$UNITE" ] || { echo "Installez d'abord : sudo ia-claude-distance installer" >&2; exit 1; }
+    avant=$(cat "$UNITE")
+    ecrire_unite   # unite a jour (nouveaux reglages) ; le service en marche n'est pas coupe
     systemctl enable --now ia-claude-distance >/dev/null 2>&1 || { echo "Demarrage impossible : journalctl -u ia-claude-distance" >&2; exit 1; }
+    if [ "$avant" != "$(cat "$UNITE")" ] && systemctl is-active --quiet ia-claude-distance; then
+      echo "Reglages du service mis a jour : ils s'appliqueront au prochain redemarrage du service"
+      echo "  (sudo systemctl restart ia-claude-distance : coupe les sessions Claude en cours)."
+    fi
     fixer_station IA_CLAUDE_DISTANCE oui
     echo "Prise en main a distance active : « IA-Station $(hostname -s) » dans claude.ai/code et l'application Claude." ;;
   desactiver)

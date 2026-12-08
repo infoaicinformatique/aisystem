@@ -969,6 +969,9 @@ sudo ia-base agent retirer    # les retire
   100 lignes au plus).
 - Modèle « Assistant documents » : le modèle de texte de la station avec cet outil branché, l'appel
   d'outils natif et une consigne (citer les sources, ne jamais inventer un chiffre).
+  Ce qu'on lui ajoute dans Open WebUI (bases de connaissances existantes, autres outils, image,
+  droits d'accès) est gardé quand on relance `sudo ia-base agent` ; seuls la consigne, la description
+  et l'outil « Base IA » sont remis.
 - Les réglages de l'outil (adresse de la base et de l'API, nombre de passages...) se changent dans
   Open WebUI, Espace de travail > Outils ; relancer `sudo ia-base agent` remet ceux de la station.
 

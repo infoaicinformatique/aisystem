@@ -955,6 +955,29 @@ sudo ia-base etat                    # taille, tables, dernière copie
 - Copie de la base chaque nuit à 00:15 (`/var/lib/ia/base`, 7 jours), incluse dans la sauvegarde
   automatique de la station. `sudo ia-base restaurer FICHIER.dump` remet une copie.
 
+## n8n (automatisations)
+
+Désactivé par défaut. n8n sur la station, à côté de la base et des modèles : import des Excel dans la
+base, ingestion des documents, alertes.
+
+```bash
+sudo ia-n8n activer      # installe et démarre ; puis https://<machine>:5678 : créer le compte propriétaire
+sudo ia-n8n etat
+sudo ia-n8n maj          # nouvelle version de n8n
+```
+
+- n8n tourne sur le réseau de la machine : dans ses identifiants « Postgres », hôte `127.0.0.1`,
+  port 5432, base `ia`, utilisateur `ia_ecriture` (mot de passe : `sudo ia-base identifiants`), SSL
+  désactivé (connexion locale). Modèles : identifiants « OpenAI » avec l'URL `http://127.0.0.1:8100/v1`
+  (routeur de la station) et une clé de l'API de la station.
+- Accès à l'éditeur depuis les réseaux autorisés par le pare-feu (port 5678), certificat de la console.
+  Adresse des webhooks : celle de la machine (réglable : `IA_N8N_ADRESSE` dans station.conf, puis
+  `sudo ia-n8n appliquer`).
+- Données dans /opt/ia/n8n ; les identifiants enregistrés dans n8n sont chiffrés avec la clé de
+  /etc/ia/n8n.secret. Les deux sont dans la sauvegarde de la station (sans la clé, les identifiants
+  d'une sauvegarde sont illisibles).
+- Ni statistiques d'usage, ni vérification de version envoyées à n8n.
+
 ## Documents (recherche dans vos fichiers)
 
 Activé par défaut. Deux services tournent sur le processeur, sans prendre de mémoire graphique au modèle, pour environ 5 Go de mémoire vive :

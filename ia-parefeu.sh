@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pare-feu d'IA-Station (nftables) : SSH, la console, l'API, Open WebUI et Grafana ne sont accessibles
-# que depuis les reseaux autorises ; la base de donnees (ia-base) seulement depuis ses clients declares ;
+# que depuis les reseaux autorises, comme n8n (ia-n8n) ; la base de donnees (ia-base) seulement depuis ses clients declares ;
 # tous les autres ports sont fermes.
 #
 #   ia-parefeu appliquer [--client IP] [--force]   (re)charge les regles depuis /etc/ia/station.conf
@@ -84,6 +84,7 @@ ports_reseaux() { # ports ouverts aux seuls reseaux autorises
   local p; p="$(ports_ssh), $(port_console)"
   [ "${IA_WEBUI:-oui}" = oui ] && p="$p, 3000"
   [ "${IA_STATS:-non}" = oui ] && p="$p, 3001"
+  [ "${IA_N8N:-non}" = oui ] && p="$p, ${IA_N8N_PORT:-5678}"
   [ "${IA_IMAGES:-non}" = oui ] && [ "${IA_IMAGES_INTERFACE:-non}" = oui ] && p="$p, 8188"
   [ "$IA_PAREFEU_API_PARTOUT" = oui ] || p="$p$(ports_api)"
   echo "$p"

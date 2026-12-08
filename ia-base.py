@@ -771,17 +771,25 @@ async def principal():
                                                        access_grants=PUBLIC), specs, module=module)
     await Tools.update_tool_valves_by_id(tid, p["valves"])
 
+    # Mise a jour : on garde ce que l'administrateur a ajoute dans Open WebUI (bases de connaissances,
+    # autres outils, image, etiquettes, temperature...) et ses droits d'acces ; seuls la consigne,
+    # la description, l'outil Base IA et l'appel d'outils natif sont remis
+    ancien = await Models.get_model_by_id(mid)
+    meta = ancien.meta.model_dump(exclude_none=True) if ancien else {}
+    params = ancien.params.model_dump(exclude_none=True) if ancien else {"temperature": 0.2}
+    meta["description"] = p["description_agent"]
+    meta["toolIds"] = [tid] + [x for x in meta.get("toolIds") or [] if x != tid]
+    meta["capabilities"] = {**{"citations": True, "status_updates": True, "file_upload": True, "web_search": False,
+                               "image_generation": False, "code_interpreter": False, "builtin_tools": False},
+                            **(meta.get("capabilities") or {}), "citations": True, "status_updates": True}
+    params.update({"system": p["consigne"], "function_calling": "native"})
     form = ModelForm(id=mid, base_model_id=p["modele_base"], name=p["nom_agent"], is_active=True,
-                     params=ModelParams(system=p["consigne"], function_calling="native", temperature=0.2),
-                     meta=ModelMeta(description=p["description_agent"], toolIds=[tid],
-                                    capabilities={"citations": True, "status_updates": True, "file_upload": True,
-                                                  "web_search": False, "image_generation": False,
-                                                  "code_interpreter": False, "builtin_tools": False}),
-                     access_grants=PUBLIC)
-    if await Models.get_model_by_id(mid):
-        await Models.update_model_by_id(mid, form)
+                     params=ModelParams(**params), meta=ModelMeta(**meta), access_grants=PUBLIC)
+    if ancien:
+        await Models.update_model_by_id(mid, form)   # droits d'acces inchanges
     else:
         await Models.insert_new_model(form, admin.id)
+    print("IA-CONNAISSANCES " + str(len(meta.get("knowledge") or [])))
 
     # Essai : l'outil tel qu'Open WebUI va l'executer (memes reglages)
     module.valves = module.Valves(**p["valves"])
@@ -832,6 +840,8 @@ def agent(args):
     print("Open WebUI : outil « Base IA (documents et chiffres) » et modele « Assistant documents » installes,")
     print("visibles par tous les utilisateurs (base en lecture seule, compte ia_lecture).")
     for l in s.stdout.splitlines():
+        if l.startswith("IA-CONNAISSANCES ") and l.split()[1] != "0":
+            print(f"Bases de connaissances rattachees au modele (conservees) : {l.split()[1]}")
         if l.startswith("IA-ESSAI "):
             e = json.loads(l[9:])
             print("\nEssai de l'outil :")

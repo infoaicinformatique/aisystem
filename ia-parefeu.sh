@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Pare-feu d'IA-Station (nftables) : SSH, la console, l'API, Open WebUI et Grafana ne sont accessibles
-# que depuis les reseaux autorises ; tous les autres ports sont fermes.
+# que depuis les reseaux autorises ; la base de donnees (ia-base) seulement depuis ses clients declares ;
+# tous les autres ports sont fermes.
 #
 #   ia-parefeu appliquer [--client IP] [--force]   (re)charge les regles depuis /etc/ia/station.conf
 #   ia-parefeu etat [--json]                       regles en place, ports ouverts, connexions refusees
@@ -106,6 +107,14 @@ regles() {
     vpn="udp dport ${IA_VPN_PORT:-51820} accept
     iifname \"wg-ia\" tcp dport { $(ports_reseaux)$( [ "$IA_PAREFEU_API_PARTOUT" != oui ] || ports_api) } accept"
   fi
+  # Base de donnees (ia-base) : ouverte seulement aux clients declares (n8n...), quel que soit le reseau
+  local base="" b4 b6
+  if [ "${IA_BASE:-non}" = oui ] && [ -n "${IA_BASE_CLIENTS:-}" ]; then
+    { read -r b4; read -r b6; } < <(classer $IA_BASE_CLIENTS)
+    [ -n "$b4" ] && base="ip saddr { $b4 } tcp dport ${IA_BASE_PORT:-5432} accept"
+    [ -n "$b6" ] && base="$base
+    ip6 saddr { $b6 } tcp dport ${IA_BASE_PORT:-5432} accept"
+  fi
   [ -n "$v4" ] && v4=" elements = { $v4 };"
   [ -n "$v6" ] && v6=" elements = { $v6 };"
   cat <<EOF
@@ -137,6 +146,7 @@ table inet $TABLE {
     ip6 saddr @reseaux6 udp dport 5353 accept
     ip6 saddr @reseaux6 tcp dport { $(ports_reseaux) } accept
     $partout
+    $base
     $vpn
     counter name "refuses" drop
   }
@@ -211,6 +221,7 @@ EOF
       echo "Pare-feu actif. Reseaux autorises : $IA_PAREFEU_RESEAUX ($(reseaux))."
       echo "Ports ouverts a ces reseaux : $(ports_reseaux)"
       [ "$IA_PAREFEU_API_PARTOUT" = oui ] && echo "API ouverte a tous (protegee par cle) : port(s)$(ports_api | sed 's/^,//')"
+      [ "${IA_BASE:-non}" = oui ] && [ -n "${IA_BASE_CLIENTS:-}" ] && echo "Base de donnees (port ${IA_BASE_PORT:-5432}) ouverte a : $IA_BASE_CLIENTS"
       echo "Connexions refusees depuis l'activation : $(refuses) (dont SSH freine : $(compteur ssh_freines))"
     else
       echo "Pare-feu inactif$( [ "$IA_PAREFEU" = oui ] && echo " (alors qu'il devrait l'etre : sudo ia-parefeu appliquer)")."

@@ -927,6 +927,34 @@ sudo ia-lora activer support                               # servi sous le nom �
 Fichiers : `/opt/ia/lora/donnees` (jeux d'exemples), `/opt/ia/lora/adaptateurs` (adaptateurs, inclus dans
 `ia-diagnostic`), journal `/var/log/ia/lora.log`.
 
+## Base de données (documents et chiffres)
+
+Désactivée par défaut. PostgreSQL 17 + pgvector, dans une seule base « ia » : le texte des documents y est
+rangé en vecteurs (recherche sémantique), les chiffres des fichiers Excel en tables SQL (calculés en
+SQL, jamais devinés par le modèle). Socle du RAG ; pourra être déplacée plus tard sur un autre serveur
+(copie `pg_dump`, rien à réindexer).
+
+```bash
+sudo ia-base activer                 # installe, démarre, crée schémas et comptes
+sudo ia-base clients 192.168.1.20    # adresse de n8n (connexion depuis le réseau) ; sans adresse : machine seule
+sudo ia-base identifiants            # adresse, port, comptes, mots de passe
+sudo ia-base etat                    # taille, tables, dernière copie
+```
+
+- Schémas : `finance` (tables Excel), `capex` (projets), `docs` (morceaux de texte + vecteurs),
+  `meta` (fiches descriptives des tables, journal des imports). Tables prêtes : `docs.morceaux`,
+  `capex.projets`, `meta.fiches`, `meta.journal`.
+- Comptes : `ia_ecriture` (n8n, ingestion : crée et remplit les tables) et `ia_lecture` (l'agent :
+  lecture seule, requêtes limitées à 15 s). Toute table créée par `ia_ecriture` est lisible par l'agent.
+- Vecteurs de 1024 dimensions : Qwen3-Embedding-0.6B, le modèle d'embeddings de la station. Le même
+  modèle doit servir à l'ingestion et aux questions ; en changer impose de tout réindexer.
+- Accès réseau : seulement les adresses déclarées (`ia-base clients`), connexion chiffrée obligatoire
+  (certificat de la console) et mot de passe ; le pare-feu n'ouvre le port 5432 qu'à elles.
+  Dans n8n (identifiants « Postgres ») : hôte = adresse de la station, base `ia`, utilisateur
+  `ia_ecriture`, SSL « require » (si le certificat de la station est auto-signé : cocher « Ignore SSL issues »).
+- Copie de la base chaque nuit à 00:15 (`/var/lib/ia/base`, 7 jours), incluse dans la sauvegarde
+  automatique de la station. `sudo ia-base restaurer FICHIER.dump` remet une copie.
+
 ## Documents (recherche dans vos fichiers)
 
 Activé par défaut. Deux services tournent sur le processeur, sans prendre de mémoire graphique au modèle, pour environ 5 Go de mémoire vive :

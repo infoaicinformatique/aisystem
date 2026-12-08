@@ -23,7 +23,8 @@ GPUS=${VLLM_GPUS:-all}   # all, ou device=0 / device=1 en mode deux modeles
 
 # Embeddings et reranker sur les cartes (IA_RAG_GPU=oui dans station.conf, ia-services rag-gpu) :
 # le moteur laisse IA_RAG_GPU_GO (3 par defaut) Go de plus par carte (le double avec une seule carte,
-# qui porte alors les deux services). Calcule ici pour suivre tous les modes (deux modeles, images...).
+# qui porte alors les deux services ; 5 avec Docling sur la seconde carte, ia-services docling-gpu).
+# Calcule ici pour suivre tous les modes (deux modeles, images...).
 VLLM_GPU_MEM=${VLLM_GPU_MEM:-0.92}
 STATION=${IA_STATION_CONF:-/etc/ia/station.conf}
 station_val() { sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" "$STATION" 2>/dev/null | tail -1; }

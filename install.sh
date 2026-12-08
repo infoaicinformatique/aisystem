@@ -147,6 +147,8 @@ IA_VOIX="non"
 IA_DEUX_MODELES="non"
 # Open WebUI : lecture des documents (Docling), recherche web (SearXNG), execution du code (bac a sable)
 IA_DOCLING="oui"
+# Docling sur la seconde carte quand les documents sont sur les cartes : sudo ia-services docling-gpu oui|non
+IA_DOCLING_GPU="oui"
 IA_RECHERCHE_WEB="oui"
 IA_CODE="oui"
 # Acces a distance par VPN WireGuard (ia-vpn) : oui | non
@@ -183,6 +185,11 @@ fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_DOCLING=' /etc/ia/station.conf; then
   printf '%s\n' '# Open WebUI : lecture des documents (Docling), recherche web (SearXNG), execution du code (bac a sable)' \
     'IA_DOCLING="oui"' 'IA_RECHERCHE_WEB="oui"' 'IA_CODE="oui"' >> /etc/ia/station.conf
+fi
+if [ "$DRY" = 0 ] && ! grep -q '^IA_DOCLING_GPU=' /etc/ia/station.conf; then
+  # Installation anterieure : le reglage est ajoute, la bascule (moteur redemarre) se fait par ia-services docling-gpu oui
+  printf '%s\n' '# Docling sur la seconde carte quand les documents sont sur les cartes : sudo ia-services docling-gpu oui|non' \
+    'IA_DOCLING_GPU="non"' >> /etc/ia/station.conf
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_VPN=' /etc/ia/station.conf; then
   printf '%s\n' '# Acces a distance par VPN WireGuard (ia-vpn) : oui | non' 'IA_VPN="non"' 'IA_VPN_PORT="51820"' 'IA_VPN_ADRESSE=""' >> /etc/ia/station.conf

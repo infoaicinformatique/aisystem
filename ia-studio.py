@@ -52,7 +52,7 @@ SERVICE = "ia-studio"
 PORT = 8090
 URL = f"http://127.0.0.1:{PORT}"
 ID_CONNEXION = "ia-studio"          # prefixe « ia- » : connexion geree par IA-Station (comme ia-images)
-CONTENEURS_DOCUMENTS = ["ia-embeddings", "ia-reranker"]
+CONTENEURS_DOCUMENTS = ["ia-embeddings", "ia-reranker", "ia-docling"]   # Docling : sur une carte avec docling-gpu
 RESERVE_CARTE_MIO = 700             # contexte CUDA et memoire de travail de PyTorch
 
 CATALOGUE = {
@@ -183,17 +183,21 @@ def memoire_cartes_mio():
     return [int(l) for l in sortie.split() if l.strip().isdigit()] or [32607, 32607]
 
 
-def memoire_conteneur_mio(nom):
-    """Memoire de carte utilisee par un conteneur (processus du conteneur vus par nvidia-smi)."""
+def memoire_documents_mio(noms):
+    """Memoire de carte prise par les services des documents sur la carte la plus chargee (processus des
+    conteneurs vus par nvidia-smi, additionnes par carte : reranker et Docling partagent la seconde)."""
     if TEST:
         return int(os.environ.get("IA_TEST_DOCUMENTS_MIO", "1700"))
-    pids = set(executer("docker", "top", nom, "-eo", "pid", check=False).split()[1:])
-    total = 0
-    for l in executer("nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits", check=False).splitlines():
+    pids = set()
+    for nom in noms:
+        pids |= set(executer("docker", "top", nom, "-eo", "pid", check=False).split()[1:])
+    par_carte = {}
+    for l in executer("nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits",
+                      check=False).splitlines():
         p = [x.strip() for x in l.split(",")]
-        if len(p) == 2 and p[0] in pids and p[1].isdigit():
-            total += int(p[1])
-    return total
+        if len(p) == 3 and p[1] in pids and p[2].isdigit():
+            par_carte[p[0]] = par_carte.get(p[0], 0) + int(p[2])
+    return max(par_carte.values(), default=0)
 
 
 def etat_conteneur(nom):
@@ -695,12 +699,14 @@ def demarrer(args):
         if not TEST:
             executer("systemctl", "stop", "vllm", check=False)
         suspendre("ia-images", e)
-        documents = max((memoire_conteneur_mio(c) for c in CONTENEURS_DOCUMENTS if etat_conteneur(c) == "running"), default=0)
+        documents = memoire_documents_mio([c for c in CONTENEURS_DOCUMENTS if etat_conteneur(c) == "running"])
         if documents and besoin + documents > carte:
             dire(f"Place insuffisante a cote des services des documents ({documents} Mio par carte) : ils sont arretes "
                  "pendant la seance (envoi de documents indisponible jusqu'a la fin).")
             for c in CONTENEURS_DOCUMENTS:
-                suspendre(c, e)
+                # Docling sur le processeur ne prend rien aux cartes : il reste disponible
+                if c != "ia-docling" or memoire_documents_mio([c]):
+                    suspendre(c, e)
         dire("Demarrage de vLLM-Omni sur les deux cartes (premier chargement : plusieurs minutes)...")
         if not TEST:
             executer("systemctl", "start", SERVICE)

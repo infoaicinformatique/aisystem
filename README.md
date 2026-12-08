@@ -1038,6 +1038,18 @@ sudo ia-services rag-gpu non   # retour au processeur
 sudo ia-services etat          # où tourne chaque service
 ```
 
+**Docling sur une carte** (lecture des PDF, tableaux et scans bien plus rapide, surtout pour indexer beaucoup
+de documents) : il rejoint le reranker sur la seconde carte (`docling-serve-cu128`), un document à la fois.
+Il faut que les documents soient déjà sur les cartes. La part des documents passe de 3 à 5 Go par carte :
+le moteur est redémarré et vérifié, et Docling revient sur le processeur s'il ne démarre pas sur la carte.
+Pendant une séance du studio d'images, Docling est mis en pause s'il est sur une carte. Choix par défaut des
+nouvelles installations ; console : case « … sur une carte graphique » sous « Lecture fine des documents ».
+
+```bash
+sudo ia-services docling-gpu oui   # Docling sur la seconde carte
+sudo ia-services docling-gpu non   # retour au processeur (le moteur reprend 2 Go par carte)
+```
+
 ## Qualité des réponses
 
 La mesure des performances dit si le modèle est rapide, pas s'il répond bien. L'évaluation pose une trentaine de questions types en français et les corrige automatiquement :

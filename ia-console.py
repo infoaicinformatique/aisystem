@@ -157,7 +157,7 @@ def secret_2fa():
 
 # ---- journal des actions d'administration (qui a change quoi, et quand)
 CHAMPS_JOURNAL = ("nom", "action", "depot", "moteur", "critere", "type", "active", "limite", "expire", "quota_jour", "quota_mois",
-                  "rag", "rag_gpu", "voix", "docling", "recherche", "code", "heure", "modele", "contexte", "port", "http", "adresse",
+                  "rag", "rag_gpu", "voix", "docling", "docling_gpu", "recherche", "code", "heure", "modele", "contexte", "port", "http", "adresse",
                   "repartition", "speculatif", "kv", "mode", "reflexion", "perte", "conversations", "cles_seulement", "delai",
                   "donnees", "epoques", "rang", "chemin", "ecriture", "distant", "domaine", "dns")
 
@@ -1611,9 +1611,15 @@ class Console(http.server.BaseHTTPRequestHandler):
                                         "IA_CODE": choix(d.get("code", "oui"), OUI_NON, "Exécution du code")})
                 # Cartes graphiques : ia-services enregistre le choix lui-meme (moteur redemarre et verifie,
                 # retour a l'etat d'avant en cas d'echec)
+                docling_gpu = choix(d.get("docling_gpu", "non"), OUI_NON, "Docling sur une carte graphique")
                 if rag_gpu != (lire_conf(F_STATION).get("IA_RAG_GPU") or "non"):
+                    # rag-gpu tient compte de Docling (part des documents portee a 5 Go par carte)
+                    ecrire_conf(F_STATION, {"IA_DOCLING_GPU": docling_gpu})
                     return self.tache("services", "Services annexes (documents sur les cartes graphiques : " + rag_gpu + ")",
                                       commande("ia-services", "rag-gpu", rag_gpu, "--appliquer"))
+                if docling_gpu != (lire_conf(F_STATION).get("IA_DOCLING_GPU") or "non"):
+                    return self.tache("services", "Services annexes (Docling sur une carte graphique : " + docling_gpu + ")",
+                                      commande("ia-services", "docling-gpu", docling_gpu, "--appliquer"))
                 return self.tache("services", "Services annexes (documents, voix)", commande("ia-services", "appliquer"))
             if url.path == "/api/sauvegarde-auto/config":
                 modifs = valider_sauvegarde_auto(d)
@@ -2350,6 +2356,8 @@ PAGE = """<!doctype html>
           <small>Pour indexer beaucoup de documents (des milliers de fichiers) : embeddings sur la première carte, reranker sur la seconde. <strong>Le modèle de texte cède 3 Go par carte</strong> (un peu moins de contexte en mémoire graphique) : il est redémarré et vérifié, et tout revient comme avant s'il ne répond plus ou si les services ne démarrent pas sur les cartes. Mêmes modèles, mêmes adresses : les index existants restent valables, sans réindexation. Mettez l'indexation en pause pendant la bascule (quelques minutes).</small></label>
         <label class="case"><input type="checkbox" name="docling"> Lecture fine des documents (Docling)
           <small>Tableaux, colonnes, titres et PDF scannés (reconnaissance du texte en français) : les réponses sur vos documents s'appuient sur un texte fidèle. Environ 3 à 6 Go de mémoire vive pendant la lecture.</small></label>
+        <label class="case retrait"><input type="checkbox" name="docling_gpu"> … sur une carte graphique (lecture bien plus rapide)
+          <small>Avec les documents sur les cartes : Docling rejoint le reranker sur la seconde carte, un document à la fois. <strong>Le modèle de texte cède 5 Go par carte au lieu de 3</strong> : il est redémarré et vérifié, et Docling revient sur le processeur s'il ne démarre pas sur la carte. Pendant une séance du studio d'images, Docling est mis en pause.</small></label>
         <label class="case"><input type="checkbox" name="recherche"> Recherche web (SearXNG)
           <small>Moteur de recherche local, sans compte ni pistage : dans Open WebUI, le bouton « Recherche web » d'une conversation permet au modèle de citer des pages à jour. Seules les questions de recherche sortent de la machine, vers les moteurs publics.</small></label>
         <label class="case"><input type="checkbox" name="code"> Exécution du code (bac à sable)
@@ -3975,7 +3983,8 @@ function afficherServices(c) {
   const s = c.station, sv = c.services || {}, sante = c.sante || {}, f = $('#f-services');
   f.rag.checked = (s.IA_RAG || 'oui') === 'oui'; f.voix.checked = s.IA_VOIX === 'oui';
   f.rag_gpu.checked = s.IA_RAG_GPU === 'oui';
-  f.docling.checked = (s.IA_DOCLING || 'oui') === 'oui'; f.recherche.checked = (s.IA_RECHERCHE_WEB || 'oui') === 'oui';
+  f.docling.checked = (s.IA_DOCLING || 'oui') === 'oui'; f.docling_gpu.checked = s.IA_DOCLING_GPU === 'oui';
+  f.recherche.checked = (s.IA_RECHERCHE_WEB || 'oui') === 'oui';
   f.code.checked = (s.IA_CODE || 'oui') === 'oui';
   const texte = x => ({pret: 'prêt', running: 'démarrage (téléchargement du modèle ?)', absent: 'arrêté', exited: 'arrêté (erreur)',
     restarting: 'redémarre en boucle'})[x] || x || '?';
@@ -4076,7 +4085,7 @@ function afficherWebui(c) {
 }
 formulaire('#f-webui', '/api/webui/inscriptions', f => ({inscriptions: ouiNon(f.inscriptions.checked)}));
 formulaire('#f-services', '/api/config/services', f => ({rag: ouiNon(f.rag.checked), rag_gpu: ouiNon(f.rag_gpu.checked), voix: ouiNon(f.voix.checked),
-  docling: ouiNon(f.docling.checked), recherche: ouiNon(f.recherche.checked), code: ouiNon(f.code.checked)}));
+  docling: ouiNon(f.docling.checked), docling_gpu: ouiNon(f.docling_gpu.checked), recherche: ouiNon(f.recherche.checked), code: ouiNon(f.code.checked)}));
 
 // ---------------------------------------------------------------- materiel
 function afficherMateriel(m) {

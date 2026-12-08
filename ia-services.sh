@@ -18,6 +18,9 @@
 #   ia-services rag-gpu oui|non  embeddings et reranker sur les cartes graphiques (bien plus rapide pour
 #                                indexer) ou sur le processeur ; le moteur laisse 3 Go par carte, il est
 #                                redemarre et verifie, avec retour a l'etat d'avant en cas d'echec
+#   ia-services docling-gpu oui|non  Docling sur la seconde carte (lecture des PDF, tableaux et scans bien
+#                                plus rapide ; demande rag-gpu oui) : la part des documents passe a 5 Go par
+#                                carte, le moteur est redemarre et verifie, retour a l'etat d'avant en cas d'echec
 #   ia-services maj              met a jour les images, puis appliquer
 #
 # Tout passe par le routeur local (127.0.0.1:8100) : Open WebUI et l'API distante utilisent les memes
@@ -31,6 +34,7 @@ IA_RAG=${IA_RAG:-oui}
 IA_RAG_GPU=${IA_RAG_GPU:-non}
 IA_VOIX=${IA_VOIX:-non}
 IA_DOCLING=${IA_DOCLING:-oui}
+IA_DOCLING_GPU=${IA_DOCLING_GPU:-non}
 IA_RECHERCHE_WEB=${IA_RECHERCHE_WEB:-oui}
 IA_CODE=${IA_CODE:-oui}
 IA_WEBUI=${IA_WEBUI:-oui}
@@ -40,6 +44,11 @@ IMAGE_TEI=${IA_IMAGE_TEI:-ghcr.io/huggingface/text-embeddings-inference:cpu-1.9}
 VERSION_TEI_GPU=1.9
 IMAGE_VOIX=${IA_IMAGE_VOIX:-ghcr.io/speaches-ai/speaches:0.8.3-cpu}
 IMAGE_DOCLING=${IA_IMAGE_DOCLING:-ghcr.io/docling-project/docling-serve-cpu:v1.38.2}
+# CUDA 12.8 : necessaire aux cartes Blackwell (RTX 50xx), valable aussi pour les plus anciennes
+IMAGE_DOCLING_GPU=${IA_IMAGE_DOCLING_GPU:-ghcr.io/docling-project/docling-serve-cu128:v1.38.2}
+# Part des documents par carte quand Docling est sur une carte : embeddings ou reranker (~1,7 Go) + Docling
+# (modeles de mise en page, tableaux et OCR, un document a la fois : ~3 Go)
+GO_DOCLING_GPU=5
 IMAGE_RECHERCHE=${IA_IMAGE_RECHERCHE:-ghcr.io/searxng/searxng:latest}
 IMAGE_CODE=${IA_IMAGE_CODE:-quay.io/jupyter/scipy-notebook:latest}
 RESEAU_BAC=ia-bac-a-sable
@@ -59,6 +68,13 @@ export no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost'
 CPUS=$(( $(nproc) / 2 )); [ "$CPUS" -lt 2 ] && CPUS=2
 ENV_HF=(); [ -f "$ETC/vllm.env" ] && ENV_HF=(--env-file "$ETC/vllm.env")
 REPLI_RAG=$ETAT/rag-gpu.repli   # present : le demarrage sur les cartes a echoue, services sur le processeur
+REPLI_DOCLING=$ETAT/docling-gpu.repli
+go_documents() { local g=${IA_RAG_GPU_GO:-3}; case "$g" in ''|*[!0-9]*) g=3 ;; esac; echo "$g"; }
+# Docling peut aller sur une carte : option choisie, documents sur les cartes et place reservee par le moteur
+docling_sur_carte() {
+  [ "$IA_DOCLING_GPU" = oui ] && [ "$IA_RAG" = oui ] && [ "$IA_RAG_GPU" = oui ] && [ ! -f "$REPLI_RAG" ] \
+    && [ "$(go_documents)" -ge "$GO_DOCLING_GPU" ] && [ "$(nb_cartes)" -ge 1 ]
+}
 
 # Image TEI compilee pour l'architecture des cartes (RTX 5090 = Blackwell grand public, capacite 12.0 :
 # tag 120-) ; IA_IMAGE_TEI_GPU l'impose. Rien si aucune carte n'est reconnue.
@@ -339,6 +355,35 @@ lancer_tei() {
   attendre "$nom" "$port" 1200
 }
 
+# Docling : sur la seconde carte (celle du reranker) si docling_sur_carte, sinon sur le processeur.
+# Un seul document a la fois sur la carte : la memoire reste dans la part reservee aux documents.
+lancer_docling() {
+  if docling_sur_carte; then
+    local carte=0; [ "$(nb_cartes)" -ge 2 ] && carte=1
+    echo "Lecture des documents : Docling sur la carte graphique $carte (premier demarrage : image d'environ 12 Go)"
+    lancer ia-docling 5001 "$IMAGE_DOCLING_GPU" 5001 --gpus "device=$carte" --memory 12g -e DOCLING_SERVE_ENABLE_UI=false \
+      -e DOCLING_SERVE_MAX_SYNC_WAIT=900 -e DOCLING_DEVICE=cuda -e DOCLING_SERVE_ENG_LOC_NUM_WORKERS=1 --
+    if attendre ia-docling 5001 900 && [ "$(materiel ia-docling)" = graphique ]; then
+      rm -f "$REPLI_DOCLING"
+      return 0
+    fi
+    echo "  ia-docling : demarrage impossible sur la carte $carte, retour au processeur." >&2
+    mkdir -p "$ETAT"; date '+%F %T' > "$REPLI_DOCLING"
+    docker rm -f ia-docling >/dev/null 2>&1 || true
+  else
+    if [ "$IA_DOCLING_GPU" = oui ] && [ "$IA_RAG_GPU" != oui ]; then
+      echo "  Docling reste sur le processeur : les documents ne sont pas sur les cartes (ia-services rag-gpu oui)."
+    elif [ "$IA_DOCLING_GPU" = oui ] && [ "$(go_documents)" -lt "$GO_DOCLING_GPU" ]; then
+      echo "  Docling reste sur le processeur : le moteur ne lui a pas encore laisse de place (sudo ia-services docling-gpu oui)."
+    fi
+    echo "Lecture des documents : Docling sur le processeur (premier demarrage : image d'environ 8 Go)"
+  fi
+  # Un gros PDF scanne peut demander plusieurs minutes d'OCR sur le processeur
+  lancer ia-docling 5001 "$IMAGE_DOCLING" 5001 --memory 12g -e DOCLING_SERVE_ENABLE_UI=false \
+    -e DOCLING_SERVE_MAX_SYNC_WAIT=900 --
+  attendre ia-docling 5001 900
+}
+
 services_documents() {
   local ok=0 c1="" c2=""
   if [ "$IA_RAG_GPU" = oui ]; then
@@ -383,11 +428,7 @@ appliquer() {
     echo "Voix : service arrete (Open WebUI revient a la dictee et a la lecture du navigateur)."
   fi
   if [ "$IA_DOCLING" = oui ]; then
-    echo "Lecture des documents : Docling (premier demarrage : image d'environ 8 Go)"
-    # Un gros PDF scanne peut demander plusieurs minutes d'OCR sur le processeur
-    lancer ia-docling 5001 "$IMAGE_DOCLING" 5001 --memory 12g -e DOCLING_SERVE_ENABLE_UI=false \
-      -e DOCLING_SERVE_MAX_SYNC_WAIT=900 --
-    attendre ia-docling 5001 900 || ok=1
+    lancer_docling || ok=1
   else
     arreter ia-docling
     echo "Lecture des documents : Docling arrete (Open WebUI revient a son extraction simple)."
@@ -443,6 +484,9 @@ rag_gpu() {
   fi
   fixer IA_RAG_GPU "$voulu" "$ETC/station.conf"
   IA_RAG_GPU=$voulu
+  if [ "$voulu" = oui ] && [ "$IA_DOCLING_GPU" = oui ] && [ "$(go_documents)" -lt "$GO_DOCLING_GPU" ]; then
+    fixer IA_RAG_GPU_GO "$GO_DOCLING_GPU" "$ETC/station.conf"; IA_RAG_GPU_GO=$GO_DOCLING_GPU
+  fi
   if [ "$IA_RAG" != oui ]; then
     echo "Reglage enregistre (cartes graphiques : $voulu) ; il servira quand la recherche dans les documents sera activee."
     return 0
@@ -481,21 +525,87 @@ rag_gpu() {
   fi
 }
 
+# Docling sur la carte ou sur le processeur. Vers la carte : la part des documents passe a 5 Go par carte,
+# le moteur redemarre et doit repondre, puis Docling doit demarrer sur la carte ; sinon tout revient comme avant.
+docling_gpu() {
+  local voulu=${1:-} avant=$IA_DOCLING_GPU go_avant moteur=0
+  case "$voulu" in oui|non) ;; *) echo "usage : ia-services docling-gpu oui|non" >&2; return 1 ;; esac
+  # shellcheck source=ia-commun.sh
+  . "${IA_LIB:-/usr/local/lib/ia}/ia-commun.sh"
+  if [ "${IA_VERROU_TENU:-}" != 1 ] && ! verrou_moteur; then
+    echo "Une autre operation sur le moteur est en cours (entrainement, reglage, mise a jour) : reessayez apres." >&2
+    return 1
+  fi
+  go_avant=$(go_documents)
+  fixer IA_DOCLING_GPU "$voulu" "$ETC/station.conf"; IA_DOCLING_GPU=$voulu
+  if [ "$voulu" = oui ] && { [ "$IA_RAG" != oui ] || [ "$IA_RAG_GPU" != oui ]; }; then
+    echo "Reglage enregistre : Docling ira sur une carte quand les documents y seront (sudo ia-services rag-gpu oui)."
+    return 0
+  fi
+  if [ "$IA_DOCLING" != oui ]; then
+    echo "Reglage enregistre ; il servira quand la lecture des documents (Docling) sera activee."
+    return 0
+  fi
+  systemctl is-active --quiet vllm 2>/dev/null && moteur=1
+  if [ "$voulu" = oui ]; then
+    if [ "$go_avant" -lt "$GO_DOCLING_GPU" ]; then
+      fixer IA_RAG_GPU_GO "$GO_DOCLING_GPU" "$ETC/station.conf"; IA_RAG_GPU_GO=$GO_DOCLING_GPU
+      if [ "$moteur" = 1 ]; then
+        journal "Le moteur laisse $GO_DOCLING_GPU Go par carte aux documents (Docling compris) : redemarrage et verification..."
+        if ! redemarrer_et_verifier; then
+          journal "ECHEC : le moteur ne fonctionne pas avec moins de memoire. Retour a l'etat d'avant..."
+          fixer IA_RAG_GPU_GO "$go_avant" "$ETC/station.conf"; IA_RAG_GPU_GO=$go_avant
+          fixer IA_DOCLING_GPU "$avant" "$ETC/station.conf"; IA_DOCLING_GPU=$avant
+          redemarrer_et_verifier && journal "Etat d'avant retabli, le moteur fonctionne." \
+            || journal "Le moteur ne repond pas non plus : journalctl -u vllm"
+          return 1
+        fi
+      fi
+    fi
+    lancer_docling || true
+    if [ -f "$REPLI_DOCLING" ] || [ "$(materiel ia-docling)" != graphique ]; then
+      journal "Docling n'a pas demarre sur la carte (docker logs ia-docling) : retour au processeur."
+      fixer IA_DOCLING_GPU non "$ETC/station.conf"; IA_DOCLING_GPU=non
+      if [ "$go_avant" -lt "$GO_DOCLING_GPU" ]; then
+        fixer IA_RAG_GPU_GO "$go_avant" "$ETC/station.conf"; IA_RAG_GPU_GO=$go_avant
+        lancer_docling || true
+        [ "$moteur" = 1 ] && { redemarrer_et_verifier || journal "Le moteur ne repond pas : journalctl -u vllm"; }
+      else
+        lancer_docling || true
+      fi
+      return 1
+    fi
+    journal "OK : Docling sur la carte graphique, moteur verifie."
+  else
+    lancer_docling || true
+    rm -f "$REPLI_DOCLING"
+    if [ "$go_avant" = "$GO_DOCLING_GPU" ]; then
+      fixer IA_RAG_GPU_GO 3 "$ETC/station.conf"; IA_RAG_GPU_GO=3
+      if [ "$moteur" = 1 ]; then
+        journal "Le moteur reprend sa memoire : redemarrage et verification (quelques minutes)..."
+        redemarrer_et_verifier || { journal "Le moteur ne repond pas : journalctl -u vllm"; return 1; }
+      fi
+    fi
+    journal "OK : Docling sur le processeur."
+  fi
+}
+
 etat() {
-  local e r v d w c me mr
+  local e r v d w c me mr md
   e=$(etat_conteneur ia-embeddings); r=$(etat_conteneur ia-reranker); v=$(etat_conteneur ia-voix)
   d=$(etat_conteneur ia-docling); w=$(etat_conteneur ia-recherche); c=$(etat_conteneur ia-code)
   sain 8002 && e=pret; sain 8003 && r=pret; sain 8004 && v=pret
   sain 5001 && d=pret; sain 8888 /healthz && w=pret; sain 8890 /api/status && c=pret
-  me=$(materiel ia-embeddings); mr=$(materiel ia-reranker)
+  me=$(materiel ia-embeddings); mr=$(materiel ia-reranker); md=$(materiel ia-docling)
   if [ "${1:-}" = --json ]; then
-    printf '{"rag": "%s", "rag_gpu": "%s", "rag_repli": %s, "voix": "%s", "docling": "%s", "recherche_web": "%s", "code": "%s", "embeddings": "%s", "reranker": "%s", "embeddings_materiel": "%s", "reranker_materiel": "%s", "voix_service": "%s", "docling_service": "%s", "recherche_service": "%s", "code_service": "%s", "modeles": {"embeddings": "%s", "reranker": "%s", "dictee": "%s", "lecture": "%s"}}\n' \
-      "$IA_RAG" "$IA_RAG_GPU" "$([ -f "$REPLI_RAG" ] && echo true || echo false)" "$IA_VOIX" "$IA_DOCLING" "$IA_RECHERCHE_WEB" "$IA_CODE" \
+    printf '{"rag": "%s", "rag_gpu": "%s", "rag_repli": %s, "voix": "%s", "docling": "%s", "docling_gpu": "%s", "docling_materiel": "%s", "recherche_web": "%s", "code": "%s", "embeddings": "%s", "reranker": "%s", "embeddings_materiel": "%s", "reranker_materiel": "%s", "voix_service": "%s", "docling_service": "%s", "recherche_service": "%s", "code_service": "%s", "modeles": {"embeddings": "%s", "reranker": "%s", "dictee": "%s", "lecture": "%s"}}\n' \
+      "$IA_RAG" "$IA_RAG_GPU" "$([ -f "$REPLI_RAG" ] && echo true || echo false)" "$IA_VOIX" "$IA_DOCLING" "$IA_DOCLING_GPU" "$md" "$IA_RECHERCHE_WEB" "$IA_CODE" \
       "$e" "$r" "$me" "$mr" "$v" "$d" "$w" "$c" "$EMBEDDINGS" "$RERANKER" "$STT" "$TTS"
   else
-    printf 'Documents (%s, cartes graphiques : %s) : embeddings %s (%s), reranker %s (%s)\nLecture Docling (%s) : %s\nRecherche web (%s) : %s\nCode (%s) : %s\nVoix (%s) : %s\n' \
-      "$IA_RAG" "$IA_RAG_GPU" "$e" "$me" "$r" "$mr" "$IA_DOCLING" "$d" "$IA_RECHERCHE_WEB" "$w" "$IA_CODE" "$c" "$IA_VOIX" "$v"
+    printf 'Documents (%s, cartes graphiques : %s) : embeddings %s (%s), reranker %s (%s)\nLecture Docling (%s) : %s (%s)\nRecherche web (%s) : %s\nCode (%s) : %s\nVoix (%s) : %s\n' \
+      "$IA_RAG" "$IA_RAG_GPU" "$e" "$me" "$r" "$mr" "$IA_DOCLING" "$d" "$md" "$IA_RECHERCHE_WEB" "$w" "$IA_CODE" "$c" "$IA_VOIX" "$v"
     [ -f "$REPLI_RAG" ] && echo "  Attention : demarrage sur les cartes impossible ($(cat "$REPLI_RAG")), services sur le processeur."
+    [ -f "$REPLI_DOCLING" ] && echo "  Attention : Docling n'a pas demarre sur la carte ($(cat "$REPLI_DOCLING")), il est sur le processeur."
   fi
 }
 
@@ -508,10 +618,15 @@ case "${1:-}" in
     code=0; rag_gpu "${2:-}" || code=$?
     if [ "${3:-}" = --appliquer ]; then appliquer || code=1; fi
     exit "$code" ;;
+  docling-gpu)
+    code=0; docling_gpu "${2:-}" || code=$?
+    if [ "${3:-}" = --appliquer ]; then appliquer || code=1; fi
+    exit "$code" ;;
   pare-feu) [ "$IA_CODE" = oui ] && pare_feu_bac || true ;;
   maj)
     ig=$(image_tei_gpu 2>/dev/null) || ig=""
     [ "$IA_RAG_GPU" = oui ] && [ -n "$ig" ] && { docker pull -q "$ig" >/dev/null || echo "  mise a jour impossible : $ig"; }
+    docling_sur_carte && { docker pull -q "$IMAGE_DOCLING_GPU" >/dev/null || echo "  mise a jour impossible : $IMAGE_DOCLING_GPU"; }
     for i in "$IMAGE_TEI:$IA_RAG" "$IMAGE_VOIX:$IA_VOIX" "$IMAGE_DOCLING:$IA_DOCLING" "$IMAGE_RECHERCHE:$IA_RECHERCHE_WEB" "$IMAGE_CODE:$IA_CODE"; do
       [ "${i##*:}" = oui ] && { docker pull -q "${i%:*}" >/dev/null || echo "  mise a jour impossible : ${i%:*}"; }
     done

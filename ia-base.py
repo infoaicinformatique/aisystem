@@ -14,6 +14,9 @@ tables SQL, dans une seule base « ia ».
   ia-base restaurer FICHIER        remplace le contenu de la base par une copie (une copie de l'etat
                                    actuel est faite avant)
   ia-base sql                      console SQL (psql) en administrateur
+  ia-base agent [retirer]          installe dans Open WebUI l'outil « Base IA » (recherche dans les
+                                   documents, requetes SQL en lecture seule) et le modele « Assistant
+                                   documents » qui l'utilise ; un essai suit l'installation
 
 Comptes :
   ia_ecriture  n8n et l'ingestion de nuit : cree et remplit les tables des schemas finance, capex, docs, meta ;
@@ -539,9 +542,308 @@ def sql(args):
     racine()
     os.execvp("docker", ["docker", "exec", "-it", "-u", "postgres", CONTENEUR, "psql", "-d", BASE])
 
+# ------------------------------------------------------------------------- agent Open WebUI
+ID_OUTIL = "base_ia"
+ID_AGENT = "assistant-documents"
+CONSIGNE_AGENT = """Tu es l'assistant documentaire de l'entreprise. Tu reponds en francais, avec precision.
+- Question sur le contenu des documents internes (procedures, documentation technique, factures, plans, notes) :
+  appelle recherche_docs avec une question complete, puis reponds a partir des passages rendus et cite leurs
+  sources sous la forme [1], [2]. Si les passages ne repondent pas, dis-le simplement.
+- Question chiffree (montants, totaux, comparaisons, evolutions, CAPEX, budgets) : appelle d'abord decrire_base,
+  puis requete_sql avec une requete SELECT PostgreSQL ; en cas d'erreur, corrige la requete et reessaie.
+  Donne les chiffres tels que la base les rend, avec leur unite, et dis sur quelle table ils reposent.
+- Ne jamais inventer un chiffre, un nom ou une source : ce qui n'est ni dans les documents ni dans la base,
+  tu dis que tu ne l'as pas trouve."""
+
+CODE_OUTIL = r'''"""
+title: Base IA (documents et chiffres)
+author: IA-Station
+version: 1.0
+description: Recherche dans les documents indexes et requetes en lecture seule sur les tables chiffrees de la base de la station.
+"""
+import re
+
+import aiohttp
+import psycopg
+from pydantic import BaseModel, Field
+
+PREFIXE = "Instruct: Given a question in French, retrieve the passages of internal documents that answer it\nQuery: "
+SCHEMAS = ("finance", "capex", "docs", "meta")
+
+
+class Tools:
+    class Valves(BaseModel):
+        hote: str = Field("127.0.0.1", description="Adresse de la base")
+        port: int = Field(5432, description="Port de la base")
+        base: str = Field("ia", description="Nom de la base")
+        utilisateur: str = Field("ia_lecture", description="Compte en lecture seule")
+        mot_de_passe: str = Field("", description="Mot de passe du compte (pose par sudo ia-base agent)")
+        routeur: str = Field("http://127.0.0.1:8100/v1", description="API de la station (embeddings et reranker)")
+        modele_embeddings: str = "Qwen/Qwen3-Embedding-0.6B"
+        modele_reranker: str = "BAAI/bge-reranker-v2-m3"
+        passages: int = Field(6, description="Passages rendus par recherche_docs")
+        candidats: int = Field(40, description="Candidats par methode (vecteurs, mots) avant le reranker")
+        lignes_max: int = Field(100, description="Lignes rendues au plus par requete_sql")
+
+    def __init__(self):
+        self.valves = self.Valves()
+        self.citation = False   # sources envoyees par l'outil lui-meme (fichier, page)
+
+    async def _connexion(self):
+        v = self.valves
+        c = await psycopg.AsyncConnection.connect(host=v.hote, port=v.port, dbname=v.base, user=v.utilisateur,
+                                                  password=v.mot_de_passe, connect_timeout=5,
+                                                  application_name="open-webui-agent")
+        await c.set_read_only(True)
+        return c
+
+    async def _post(self, chemin, corps):
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
+            async with s.post(self.valves.routeur.rstrip("/") + chemin, json=corps,
+                              headers={"Authorization": "Bearer local"}) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"{chemin} : HTTP {r.status} {(await r.text())[:200]}")
+                return await r.json()
+
+    @staticmethod
+    async def _statut(emetteur, texte, fini=False):
+        if emetteur:
+            await emetteur({"type": "status", "data": {"description": texte, "done": fini}})
+
+    async def recherche_docs(self, question: str, __event_emitter__=None) -> str:
+        """
+        Cherche dans les documents internes indexes (documentation technique, factures, plans, notes...)
+        les passages qui repondent a une question, et rend ces passages numerotes avec leur source.
+        A utiliser pour toute question sur le contenu des documents. Citer les sources sous la forme [1], [2].
+        :param question: la question de l'utilisateur, reformulee de facon complete et autonome, en francais
+        """
+        v = self.valves
+        await self._statut(__event_emitter__, "Recherche dans les documents...")
+        try:
+            e = (await self._post("/embeddings", {"model": v.modele_embeddings, "input": [PREFIXE + question]}))
+            vecteur = "[" + ",".join(f"{x:.7g}" for x in e["data"][0]["embedding"]) + "]"
+            async with await self._connexion() as c:
+                cur = await c.execute("""
+WITH v AS (SELECT id, row_number() OVER (ORDER BY embedding <=> %(e)s::vector) AS r
+             FROM docs.morceaux ORDER BY embedding <=> %(e)s::vector LIMIT %(n)s),
+     q AS (SELECT websearch_to_tsquery('french', %(q)s) AS q),
+     t AS (SELECT m.id, row_number() OVER (ORDER BY ts_rank_cd(m.recherche, q.q) DESC) AS r
+             FROM docs.morceaux m, q WHERE m.recherche @@ q.q
+            ORDER BY ts_rank_cd(m.recherche, q.q) DESC LIMIT %(n)s)
+SELECT m.fichier, m.page, m.section, m.type, m.site, m.date_doc, m.contenu,
+       coalesce(1.0 / (60 + v.r), 0) + coalesce(1.0 / (60 + t.r), 0) AS score
+  FROM (SELECT id FROM v UNION SELECT id FROM t) u
+  JOIN docs.morceaux m USING (id) LEFT JOIN v USING (id) LEFT JOIN t USING (id)
+ ORDER BY score DESC LIMIT %(n)s""", {"e": vecteur, "q": question, "n": v.candidats})
+                lignes = await cur.fetchall()
+        except Exception as err:
+            await self._statut(__event_emitter__, "Recherche impossible", True)
+            return f"Recherche impossible : {err}"
+        if not lignes:
+            await self._statut(__event_emitter__, "Aucun document trouve", True)
+            return "Aucun passage trouve dans les documents indexes (la base de documents est peut-etre encore vide)."
+        try:
+            await self._statut(__event_emitter__, f"Classement de {len(lignes)} passages...")
+            r = await self._post("/rerank", {"model": v.modele_reranker, "query": question,
+                                             "documents": [l[6][:4000] for l in lignes], "top_n": v.passages})
+            choisis = [lignes[x["index"]] for x in r["results"]][:v.passages]
+        except Exception:
+            choisis = lignes[:v.passages]   # sans reranker : ordre de la recherche hybride
+        sortie = []
+        for i, (fichier, page, section, typ, site, date_doc, contenu, _) in enumerate(choisis, 1):
+            source = fichier + (f", page {page}" if page else "") + (f", {section}" if section else "")
+            infos = ", ".join(str(x) for x in (typ, site, date_doc) if x)
+            sortie.append(f"[{i}] {source}" + (f" ({infos})" if infos else "") + f"\n{contenu.strip()}")
+            if __event_emitter__:
+                await __event_emitter__({"type": "citation", "data": {
+                    "document": [contenu], "metadata": [{"source": source}], "source": {"name": f"[{i}] {source}"}}})
+        await self._statut(__event_emitter__, f"{len(choisis)} passages trouves", True)
+        return "\n\n".join(sortie)
+
+    async def decrire_base(self, __event_emitter__=None) -> str:
+        """
+        Decrit les tables chiffrees de la base (finance, CAPEX, journal des imports) : nom de chaque table,
+        a quoi elle sert, ses colonnes et leur sens. A appeler avant d'ecrire une requete pour requete_sql.
+        """
+        await self._statut(__event_emitter__, "Lecture de la structure de la base...")
+        try:
+            async with await self._connexion() as c:
+                fiches = await (await c.execute(
+                    "SELECT table_nom, description, colonnes::text, coalesce(exemples, '') FROM meta.fiches ORDER BY 1")).fetchall()
+                colonnes = await (await c.execute("""
+SELECT table_schema || '.' || table_name, string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position)
+  FROM information_schema.columns
+ WHERE table_schema = ANY(%s) AND column_name NOT IN ('embedding', 'recherche')
+ GROUP BY 1 ORDER BY 1""", (list(SCHEMAS),))).fetchall()
+        except Exception as err:
+            return f"Base injoignable : {err}"
+        finally:
+            await self._statut(__event_emitter__, "Structure de la base lue", True)
+        sortie = ["Tables (PostgreSQL ; colonnes et types) :"] + [f"- {t} : {c}" for t, c in colonnes]
+        if fiches:
+            sortie.append("\nFiches descriptives :")
+            for t, d, cols, ex in fiches:
+                sortie.append(f"- {t} : {d}\n  colonnes : {cols}" + (f"\n  exemples : {ex}" if ex else ""))
+        sortie.append("\nRappels : docs.morceaux contient le texte des documents (utiliser plutot recherche_docs) ; "
+                      "meta.journal trace les imports.")
+        return "\n".join(sortie)
+
+    async def requete_sql(self, requete: str, __event_emitter__=None) -> str:
+        """
+        Execute une requete SQL en lecture seule (PostgreSQL) sur les tables chiffrees et rend le resultat
+        sous forme de tableau. Une seule instruction SELECT (ou WITH ... SELECT), avec les noms de tables
+        complets (ex. capex.projets). Appeler decrire_base d'abord pour connaitre les tables et colonnes.
+        N'utiliser que les chiffres rendus : ne jamais en inventer.
+        :param requete: la requete SQL SELECT a executer
+        """
+        q = requete.strip().rstrip(";").strip()
+        if ";" in q:
+            return "Refuse : une seule instruction SQL a la fois."
+        if not re.match(r"(?is)^\s*(select|with)\b", q):
+            return "Refuse : seules les requetes de lecture (SELECT ou WITH ... SELECT) sont permises."
+        await self._statut(__event_emitter__, "Interrogation de la base...")
+        n = self.valves.lignes_max
+        try:
+            c = await self._connexion()
+        except Exception as err:
+            await self._statut(__event_emitter__, "Base injoignable", True)
+            return f"Base injoignable : {err}"
+        try:
+            async with c:
+                cur = await c.execute(q)
+                noms = [d.name for d in cur.description or []]
+                lignes = await cur.fetchmany(n + 1)
+        except Exception as err:
+            await self._statut(__event_emitter__, "Erreur SQL", True)
+            return f"Erreur SQL : {str(err).strip()[:800]}\nCorriger la requete (voir decrire_base) et reessayer."
+        await self._statut(__event_emitter__, f"{min(len(lignes), n)} ligne(s)", True)
+        if not noms:
+            return "La requete n'a rien rendu."
+        if not lignes:
+            return "Aucune ligne (resultat vide)."
+
+        def cellule(x):
+            return ("" if x is None else str(x)).replace("|", "/").replace("\n", " ")[:200]
+        tableau = ["| " + " | ".join(noms) + " |", "|" + "---|" * len(noms)]
+        tableau += ["| " + " | ".join(cellule(x) for x in l) + " |" for l in lignes[:n]]
+        if len(lignes) > n:
+            tableau.append(f"\n(Resultat tronque a {n} lignes : affiner la requete ou utiliser GROUP BY / SUM.)")
+        return "\n".join(tableau)
+'''
+
+SCRIPT_AGENT = r'''import asyncio, json, os, sys
+for f in (os.environ.get("WEBUI_SECRET_KEY_FILE") or ".webui_secret_key", "/app/backend/.webui_secret_key"):
+    if not os.environ.get("WEBUI_SECRET_KEY") and os.path.isfile(f):   # comme ia-studio (cle creee au 1er lancement)
+        os.environ["WEBUI_SECRET_KEY"] = open(f).read().strip()
+
+PUBLIC = [{"principal_type": "user", "principal_id": "*", "permission": "read"}]
+
+
+async def principal():
+    from open_webui.models.access_grants import AccessGrants
+    from open_webui.models.models import Models, ModelForm, ModelMeta, ModelParams
+    from open_webui.models.tools import Tools, ToolForm, ToolMeta
+    from open_webui.models.users import Users
+    from open_webui.utils.plugin import load_tool_module_by_id
+    from open_webui.utils.tools import get_tool_specs
+    p = json.loads(sys.stdin.read())
+    tid, mid = p["outil"], p["agent"]
+    if p["action"] == "retirer":
+        if await Tools.get_tool_by_id(tid):
+            await Tools.update_tool_by_id(tid, {"is_active": False})
+        if await Models.get_model_by_id(mid):
+            await Models.delete_model_by_id(mid)
+        print("IA-RESULTAT retire")
+        return
+    admin = await Users.get_super_admin_user()
+    if not admin:
+        raise SystemExit("aucun administrateur dans Open WebUI")
+    code = p["code"]
+    module, frontmatter, _ = await load_tool_module_by_id(tid, content=code)
+    specs = get_tool_specs(module)
+    meta = ToolMeta(description=p["description_outil"], manifest=frontmatter or {})
+    if await Tools.get_tool_by_id(tid):
+        await Tools.update_tool_by_id(tid, {"name": p["nom_outil"], "content": code, "meta": meta.model_dump(),
+                                            "specs": specs, "is_active": True}, user_id=admin.id, module=module)
+        await AccessGrants.set_access_grants("tool", tid, PUBLIC)
+    else:
+        await Tools.insert_new_tool(admin.id, ToolForm(id=tid, name=p["nom_outil"], content=code, meta=meta,
+                                                       access_grants=PUBLIC), specs, module=module)
+    await Tools.update_tool_valves_by_id(tid, p["valves"])
+
+    form = ModelForm(id=mid, base_model_id=p["modele_base"], name=p["nom_agent"], is_active=True,
+                     params=ModelParams(system=p["consigne"], function_calling="native", temperature=0.2),
+                     meta=ModelMeta(description=p["description_agent"], toolIds=[tid],
+                                    capabilities={"citations": True, "status_updates": True, "file_upload": True,
+                                                  "web_search": False, "image_generation": False,
+                                                  "code_interpreter": False, "builtin_tools": False}),
+                     access_grants=PUBLIC)
+    if await Models.get_model_by_id(mid):
+        await Models.update_model_by_id(mid, form)
+    else:
+        await Models.insert_new_model(form, admin.id)
+
+    # Essai : l'outil tel qu'Open WebUI va l'executer (memes reglages)
+    module.valves = module.Valves(**p["valves"])
+    base = await module.decrire_base()
+    docs = await module.recherche_docs("essai de recherche")
+    sql = await module.requete_sql("SELECT count(*) AS morceaux FROM docs.morceaux")
+    print("IA-ESSAI " + json.dumps({"base": base[:600], "docs": docs[:300], "sql": sql[:300]}, ensure_ascii=False))
+    print("IA-RESULTAT installe")
+
+asyncio.run(principal())
+'''
+
+
+def agent(args):
+    """Installe (ou retire) dans Open WebUI l'outil « Base IA » et le modele « Assistant documents »."""
+    racine()
+    retirer = bool(args) and args[0] == "retirer"
+    if args and not retirer:
+        raise Erreur("Usage : ia-base agent [retirer]")
+    if subprocess.run(["docker", "inspect", "-f", "{{.State.Status}}", "open-webui"], capture_output=True,
+                      text=True).stdout.strip() != "running" and not TEST:
+        raise Erreur("Open WebUI n'est pas demarre.")
+    p = {"action": "retirer" if retirer else "installer", "outil": ID_OUTIL, "agent": ID_AGENT}
+    if not retirer:
+        r = reglages()
+        if not r["actif"] or (etat_conteneur() != "running" and not TEST):
+            raise Erreur("La base n'est pas demarree (sudo ia-base activer).")
+        c = lire_conf(SECRET)
+        if not c.get("LECTURE"):
+            raise Erreur("Comptes de la base absents (sudo ia-base activer).")
+        p.update({"code": CODE_OUTIL, "nom_outil": "Base IA (documents et chiffres)",
+                  "description_outil": "Recherche dans les documents indexes et requetes en lecture seule sur les tables chiffrees.",
+                  "valves": {"port": r["port"], "mot_de_passe": c["LECTURE"]},
+                  "modele_base": lire_conf(os.path.join(ETC, "vllm.conf")).get("VLLM_NOM_SERVI") or "local",
+                  "nom_agent": "Assistant documents", "consigne": CONSIGNE_AGENT,
+                  "description_agent": "Repond a partir des documents de l'entreprise (avec sources) et des tables chiffrees de la base (lecture seule)."})
+    if TEST:
+        print("[test] docker exec open-webui", p["action"], ID_OUTIL, ID_AGENT)
+        return 0
+    s = subprocess.run(["docker", "exec", "-i", "-w", "/app/backend", "open-webui", "python3", "-c", SCRIPT_AGENT],
+                       input=json.dumps(p), capture_output=True, text=True, timeout=180)
+    if "IA-RESULTAT " not in s.stdout:
+        derniere = ([l for l in (s.stderr or s.stdout).strip().splitlines() if l.strip()][-1:] or ["?"])[0]
+        raise Erreur(f"Open WebUI : {derniere}")
+    if retirer:
+        print("Outil « Base IA » desactive et modele « Assistant documents » retire d'Open WebUI.")
+        return 0
+    print("Open WebUI : outil « Base IA (documents et chiffres) » et modele « Assistant documents » installes,")
+    print("visibles par tous les utilisateurs (base en lecture seule, compte ia_lecture).")
+    for l in s.stdout.splitlines():
+        if l.startswith("IA-ESSAI "):
+            e = json.loads(l[9:])
+            print("\nEssai de l'outil :")
+            print("  structure de la base : " + ("OK" if e["base"].startswith("Tables") else e["base"][:200]))
+            print("  recherche_docs       : " + e["docs"].splitlines()[0][:200])
+            print("  requete_sql          : " + " ".join(e["sql"].split())[:200])
+    return 0
+
 
 COMMANDES = {"etat": etat, "activer": activer, "desactiver": desactiver, "appliquer": appliquer, "clients": clients,
-             "identifiants": identifiants, "sauvegarder": sauvegarder, "restaurer": restaurer, "sql": sql}
+             "identifiants": identifiants, "sauvegarder": sauvegarder, "restaurer": restaurer, "sql": sql,
+             "agent": agent}
 
 
 def main():

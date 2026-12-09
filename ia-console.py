@@ -332,6 +332,8 @@ ACTIONS = {
     "stats_mdp": ("Nouveau mot de passe de Grafana", commande("ia-stats", "mot-de-passe")),
     "rapport_apercu": ("Rapport de la semaine (aperçu)", commande("ia-rapport", "apercu")),
     "rapport_envoyer": ("Envoi du rapport de la semaine", commande("ia-rapport", "envoyer")),
+    "rapport_rag_apercu": ("Rapport des documents (aperçu)", commande("ia-indexation", "rapport", "apercu")),
+    "rapport_rag_envoyer": ("Envoi du rapport des documents", commande("ia-indexation", "rapport", "envoyer")),
     "disques_test": ("Autotest court des disques (SMART)", commande("ia-disques", "test", "court")),
 }
 
@@ -1103,6 +1105,11 @@ def valider_alertes(d):
     dest = str(d.get("smtp_a") or "").strip()
     if dest:
         motif(dest, rf"{courriel}(\s*,\s*{courriel})*", "Destinataire(s)")
+    dest_rag = str(d.get("rapport_rag_a") or "").strip()
+    if dest_rag:
+        motif(dest_rag, rf"{courriel}(\s*,\s*{courriel})*", "Destinataire(s) du rapport des documents")
+    if d.get("rapport_rag") and not (smtp and (dest or dest_rag)):
+        raise Invalide("Rapport des documents : renseignez d'abord l'e-mail (serveur d'envoi et destinataire).")
     exp = str(d.get("smtp_de") or "").strip()
     if exp:
         motif(exp, courriel, "Expéditeur")
@@ -1115,6 +1122,7 @@ def valider_alertes(d):
         "IA_ALERTES_TEMP_MAX": str(entier(d.get("temp_max") or 85, 60, 100, "Température maximale")),
         "IA_ALERTES_DISQUE_MIN": str(entier(d.get("disque_min") or 10, 1, 50, "Disque libre minimal")),
         "IA_RAPPORT_HEBDO": "oui" if d.get("rapport") else "non",
+        "IA_RAPPORT_RAG": "oui" if d.get("rapport_rag") else "non", "IA_RAPPORT_RAG_A": dest_rag,
         "IA_RAPPORT_PRIX_KWH": motif(str(d.get("prix_kwh") or "").strip().replace(",", "."), r"|[0-9]{1,2}(\.[0-9]{1,4})?", "Prix du kWh"),
     }
     # Secrets : vide = inchange, case « effacer » = supprime
@@ -2843,6 +2851,17 @@ PAGE = """<!doctype html>
           <button type="button" data-action="rapport_apercu">Aperçu du rapport</button>
           <button type="button" data-action="rapport_envoyer">Envoyer le rapport maintenant</button>
         </div>
+        <h3>Rapport quotidien des documents (RAG)</h3>
+        <p class="discret">Chaque matin à 7 h 40, par e-mail : documents déjà dans la base (fichiers, pages, morceaux, par rubrique), ce qui reste à indexer, la passe de la nuit, les documents ajoutés ces dernières 24 heures et les fichiers en erreur. Le même serveur d'envoi que ci-dessus ; d'autres destinataires possibles.</p>
+        <div class="champs">
+          <label class="case"><input type="checkbox" name="rapport_rag"> Envoyer le rapport quotidien des documents</label>
+          <label>Destinataire(s) du rapport (facultatif, sinon ceux des alertes)<input name="rapport_rag_a" placeholder="technique@exemple.fr, direction@exemple.fr"></label>
+        </div>
+        <div class="boutons">
+          <button class="principal">Enregistrer</button>
+          <button type="button" data-action="rapport_rag_apercu">Aperçu du rapport des documents</button>
+          <button type="button" data-action="rapport_rag_envoyer">Envoyer le rapport des documents maintenant</button>
+        </div>
       </form>
       <div class="carte" id="carte-webhooks">
         <h2>Webhooks</h2>
@@ -3493,6 +3512,7 @@ function afficherSecurite(c) {
   fa.smtp_serveur.value = a.IA_ALERTES_SMTP_SERVEUR || ''; fa.smtp_port.value = a.IA_ALERTES_SMTP_PORT || 587;
   fa.smtp_utilisateur.value = a.IA_ALERTES_SMTP_UTILISATEUR || ''; fa.smtp_de.value = a.IA_ALERTES_SMTP_DE || '';
   fa.smtp_a.value = a.IA_ALERTES_SMTP_A || ''; fa.temp_max.value = a.IA_ALERTES_TEMP_MAX || 85; fa.disque_min.value = a.IA_ALERTES_DISQUE_MIN || 10;
+  fa.rapport_rag.checked = a.IA_RAPPORT_RAG === 'oui'; fa.rapport_rag_a.value = a.IA_RAPPORT_RAG_A || '';
   fa.rapport.checked = (a.IA_RAPPORT_HEBDO || 'oui') === 'oui'; fa.prix_kwh.value = (a.IA_RAPPORT_PRIX_KWH || '').replace('.', ',');
   for (const [champ, cle] of [['ntfy_jeton', 'IA_ALERTES_NTFY_JETON'], ['telegram_jeton', 'IA_ALERTES_TELEGRAM_JETON'], ['smtp_mdp', 'IA_ALERTES_SMTP_MDP']]) {
     fa[champ].value = ''; fa[champ].placeholder = a[cle] ? 'enregistré (laisser vide pour le garder)' : '';

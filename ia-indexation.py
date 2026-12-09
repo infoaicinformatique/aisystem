@@ -20,6 +20,9 @@ disparait de la base.
                                         ete mis en pause (automatique en fin de passe)
   ia-indexation retenter                les fichiers en erreur sont retentes a la prochaine passe (apres une
                                         correction), meme s'ils ont deja ete essayes 3 fois
+  ia-indexation rapport apercu | envoyer [--si-active]
+                                        rapport des documents (base, nuit passee, 24 dernieres heures, erreurs)
+                                        par e-mail, chaque matin si IA_RAPPORT_RAG="oui" (/etc/ia/alertes.conf)
   ia-indexation oublier                 retire de la base tous les documents de cette source (reindexation)
 
 Pris en compte : PDF (scans compris), Word, Excel, PowerPoint, texte, images (texte reconnu par OCR) et
@@ -586,19 +589,22 @@ def retablir(args=None):
 
 
 # ------------------------------------------------------------------------- commandes
-def lire_etat():
+ETAT_NUIT = os.path.join(ETAT_DIR, "nuit.json")   # derniere passe de nuit (les essais de jour ne l'ecrasent pas)
+
+
+def lire_etat(chemin=ETAT):
     try:
-        with open(ETAT) as f:
+        with open(chemin) as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
-def ecrire_etat(e):
+def ecrire_etat(e, chemin=ETAT):
     os.makedirs(ETAT_DIR, exist_ok=True)
-    with open(ETAT + ".tmp", "w") as f:
+    with open(chemin + ".tmp", "w") as f:
         json.dump(e, f, ensure_ascii=False, indent=1)
-    os.replace(ETAT + ".tmp", ETAT)
+    os.replace(chemin + ".tmp", chemin)
 
 
 def compter():
@@ -800,6 +806,8 @@ def lancer(args):
                        f"{e['retires']} retire(s), {e['morceaux']} morceaux ; reste {restants} fichier(s)"
                        + (" ; Docling sur carte" if e["carte"] else ""))
         ecrire_etat(e)
+        if nuit:
+            ecrire_etat(e, ETAT_NUIT)
         journal_base("erreur" if e["erreurs"] and not e["indexes"] else "importe", r["dossier"],
                      e["morceaux"], e["resume"])
         dire("Passe terminee : " + e["resume"] + ".")
@@ -813,6 +821,127 @@ def retenter(args):
     n = psql(SCHEMA + f"UPDATE docs.fichiers SET essais = 0 WHERE source = {litteral(source(reglages()))} "
              "AND statut = 'erreur' RETURNING 1;").split().count("1")
     print(f"{n} fichier(s) en erreur seront retentes a la prochaine passe.")
+    return 0
+
+
+# ------------------------------------------------------------------------- rapport quotidien
+RAPPORTS = os.path.join(ETAT_DIR, "rapports")
+
+
+def nombre(n):
+    return f"{n:,}".replace(",", " ") if isinstance(n, int) else str(n)
+
+
+def collecter_rapport():
+    """Chiffres de la base pour la source, en une requete (chaque ligne porte son etiquette)."""
+    src = litteral(source(reglages()))
+    lignes = psql(SCHEMA + f"""
+SELECT 'T', statut, count(*), coalesce(sum(morceaux), 0), coalesce(sum(pages), 0) FROM docs.fichiers WHERE source = {src} GROUP BY 2;
+SELECT 'J', statut, count(*), coalesce(sum(morceaux), 0), coalesce(sum(pages), 0) FROM docs.fichiers
+  WHERE source = {src} AND indexe_le > now() - interval '24 hours' GROUP BY 2;
+SELECT 'R', CASE WHEN position('/' in chemin) > 0 THEN split_part(chemin, '/', 1) ELSE '(racine)' END,
+  count(*) FILTER (WHERE statut = 'indexe'), coalesce(sum(morceaux), 0), 0 FROM docs.fichiers WHERE source = {src}
+  GROUP BY 2 ORDER BY 4 DESC LIMIT 15;
+SELECT 'N', chemin, morceaux, coalesce(pages, 0), 0 FROM docs.fichiers
+  WHERE source = {src} AND statut = 'indexe' AND indexe_le > now() - interval '24 hours' ORDER BY morceaux DESC LIMIT 15;
+SELECT 'E', chemin, essais, 0, regexp_replace(left(coalesce(message, ''), 160), '\\s+', ' ', 'g') FROM docs.fichiers
+  WHERE source = {src} AND statut = 'erreur' ORDER BY indexe_le DESC LIMIT 20;
+SELECT 'B', '', count(*), 0, pg_size_pretty(pg_total_relation_size('docs.morceaux')) FROM docs.morceaux;
+""", timeout=120)
+    d = {"T": {}, "J": {}, "R": [], "N": [], "E": [], "B": None}
+    for l in lignes.splitlines():
+        p = l.split("\t")
+        if len(p) != 5 or p[0] not in d:
+            continue
+        if p[0] in "TJ":
+            d[p[0]][p[1]] = (int(p[2]), int(p[3]), int(p[4]))
+        elif p[0] == "B":
+            d["B"] = (int(p[2]), p[4])
+        else:
+            d[p[0]].append(p[1:])
+    return d
+
+
+def texte_rapport():
+    r, d, e = reglages(), collecter_rapport(), lire_etat()
+    n = lire_etat(ETAT_NUIT) or (e if e.get("nuit") else {})
+    t, j = d["T"], d["J"]
+    val = lambda tab, s, i=0: tab.get(s, (0, 0, 0))[i]
+    traites = sum(val(t, s) for s in t)
+    restants = e.get("restants") if isinstance(e.get("restants"), int) else None
+    l = [f"Documents de « {r['dossier']} » ({r['url']}) : indexation de nuit "
+         f"{'activée' if r['actif'] else 'DÉSACTIVÉE'}, {r['debut'][0]:02d}:{r['debut'][1]:02d}-{r['fin'][0]:02d}:{r['fin'][1]:02d}.", ""]
+    l += ["DANS LA BASE",
+          f"  Fichiers indexés      : {nombre(val(t, 'indexe'))} ({nombre(val(t, 'indexe', 2))} pages, "
+          f"{nombre(val(t, 'indexe', 1))} morceaux)",
+          f"  Sans texte ou vides   : {nombre(val(t, 'vide'))}",
+          f"  En erreur             : {nombre(val(t, 'erreur'))}"]
+    if restants is not None:
+        avance = 100 * traites / (traites + restants) if traites + restants else 100
+        l.append(f"  Restant à indexer     : {nombre(restants)} ({avance:.0f} % fait)")
+        par_nuit = n.get("indexes", 0) + n.get("vides", 0) + n.get("erreurs", 0)
+        if restants and par_nuit:
+            l.append(f"  Encore environ {-(-restants // par_nuit)} nuit(s) au rythme de la dernière "
+                     "(les fichiers restants sont les plus gros : sans doute davantage)")
+    if d["B"]:
+        l.append(f"  Toute la base (toutes sources) : {nombre(d['B'][0])} morceaux, {d['B'][1]}")
+    l += ["", "DERNIÈRE NUIT"]
+    if n.get("debut"):
+        l.append(f"  {n['debut']} -> {n.get('fin', 'en cours')} (Docling "
+                 f"{'sur carte graphique' if n.get('carte') else 'sur le processeur, modèle de texte non mis en pause'})")
+        l.append(f"  {n.get('resume', '')}")
+    else:
+        l.append("  aucune passe de nuit pour le moment")
+    if e.get("debut") and not e.get("nuit") and e.get("debut", "") > n.get("debut", ""):
+        l.append(f"  Puis essai de jour le {e['debut']} : {e.get('resume', '')}")
+    l += ["", "CES DERNIÈRES 24 HEURES",
+          f"  Indexés : {nombre(val(j, 'indexe'))} fichiers, {nombre(val(j, 'indexe', 2))} pages, {nombre(val(j, 'indexe', 1))} morceaux ; "
+          f"sans texte : {nombre(val(j, 'vide'))} ; en erreur : {nombre(val(j, 'erreur'))}"]
+    if d["N"]:
+        l.append("  Les plus gros documents ajoutés :")
+        l += [f"    - {c} ({m} morceaux{', ' + p + ' pages' if p != '0' else ''})" for c, m, p, _ in d["N"]]
+    if d["R"]:
+        l += ["", "PAR RUBRIQUE (fichiers indexés, morceaux)"]
+        l += [f"  {nom[:60]:60} {int(n):6} {int(m):8}" for nom, n, m, _ in d["R"]]
+    if d["E"]:
+        l += ["", f"FICHIERS EN ERREUR ({nombre(val(t, 'erreur'))})"]
+        l += [f"  - {c} ({e_} essai(s)) : {msg}" for c, e_, _, msg in d["E"]]
+        l.append("  Après une correction : sudo ia-indexation retenter")
+    l += ["", "Détail : sudo ia-indexation etat ; journal : journalctl -u ia-indexation"]
+    return "\n".join(l), ("alerte" if val(t, "erreur") > 20 or (n.get("erreurs")
+                                                                   and not n.get("indexes")) else "info")
+
+
+def rapport(args):
+    racine()
+    action = args[0] if args else "apercu"
+    corps, gravite = texte_rapport()
+    if action == "apercu":
+        print(corps)
+        return 0
+    if action != "envoyer":
+        raise Erreur("rapport apercu | envoyer [--si-active]")
+    conf = lire_conf(os.path.join(ETC, "alertes.conf"))
+    if "--si-active" in args and conf.get("IA_RAPPORT_RAG") != "oui":
+        print("Rapport des documents desactive (IA_RAPPORT_RAG dans /etc/ia/alertes.conf).")
+        return 0
+    os.makedirs(RAPPORTS, exist_ok=True)
+    with open(os.path.join(RAPPORTS, f"documents-{datetime.date.today():%Y-%m-%d}.txt"), "w") as f:
+        f.write(corps + "\n")
+    for ancien in sorted(os.listdir(RAPPORTS))[:-31]:
+        os.remove(os.path.join(RAPPORTS, ancien))
+    dest = conf.get("IA_RAPPORT_RAG_A") or conf.get("IA_ALERTES_SMTP_A")
+    if not conf.get("IA_ALERTES_SMTP_SERVEUR") or not dest:
+        raise Erreur("E-mail non configure : console, onglet « Securite & alertes », section E-mail "
+                     f"(rapport garde dans {RAPPORTS}).")
+    from importlib.machinery import SourceFileLoader
+    alertes = SourceFileLoader("ia_alertes", os.path.join(BIN, "ia-alertes")).load_module()
+    titre = f"IA-Station : documents, rapport du {datetime.date.today():%d/%m/%Y}"
+    try:
+        alertes.envoyer_email({**conf, "IA_ALERTES_SMTP_A": dest}, titre, corps, gravite)
+    except Exception as err:      # serveur, identifiants, reseau : message clair pour la console
+        raise Erreur(f"Envoi refuse ({type(err).__name__} : {err})")
+    print(f"Rapport envoye a {dest}.")
     return 0
 
 
@@ -880,7 +1009,7 @@ def desactiver(args):
 
 
 COMMANDES = {"etat": etat, "configurer": configurer, "mot-de-passe": mot_de_passe, "inventaire": inventaire,
-             "activer": activer, "desactiver": desactiver, "lancer": lancer, "retablir": retablir, "retenter": retenter, "oublier": oublier}
+             "activer": activer, "desactiver": desactiver, "lancer": lancer, "retablir": retablir, "retenter": retenter, "rapport": rapport, "oublier": oublier}
 
 
 def main():

@@ -317,6 +317,29 @@ Type=oneshot
 ExecStart=/usr/local/bin/ia-rapport envoyer --si-active
 TimeoutStartSec=10min
 EOF
+# Rapport quotidien des documents (RAG) : envoye seulement si IA_RAPPORT_RAG="oui" (console, alertes)
+ecrire /etc/systemd/system/ia-indexation-rapport.service <<'EOF'
+[Unit]
+Description=IA-Station : rapport quotidien des documents (RAG)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-indexation rapport envoyer --si-active
+TimeoutStartSec=10min
+EOF
+ecrire /etc/systemd/system/ia-indexation-rapport.timer <<'EOF'
+[Unit]
+Description=IA-Station : rapport quotidien des documents, chaque matin a 7 h 40
+
+[Timer]
+OnCalendar=*-*-* 07:40:00
+Persistent=true
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target
+EOF
 ecrire /etc/systemd/system/ia-rapport.timer <<'EOF'
 [Unit]
 Description=IA-Station : rapport de la semaine, le lundi a 8 h
@@ -387,6 +410,7 @@ run systemctl daemon-reload
 run systemctl enable ia-console
 run systemctl enable ia-studio-nettoyage.service
 run systemctl enable --now ia-rapport.timer
+run systemctl enable --now ia-indexation-rapport.timer
 run systemctl enable --now ia-certificat.timer
 # Redemarree seulement si elle a change (sinon les personnes connectees seraient deconnectees)
 if [ "${IA_CONSOLE_RELANCE:-oui}" = oui ] && { [ "$CONSOLE_CHANGEE" = 1 ] || ! systemctl is-active -q ia-console; }; then

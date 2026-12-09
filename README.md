@@ -1072,6 +1072,12 @@ sur la station : chaque fichier est téléchargé dans un dossier temporaire, lu
   vide (0 octet) est noté « vide » sans être lu. Ignorés : plans DWG, vidéos.
 - **Suivi** : `sudo ia-indexation etat`, table `docs.fichiers` (statut de chaque fichier), `meta.journal`,
   webhook `indexation.terminee`.
+- **Rapport quotidien par e-mail** (7 h 40) : documents dans la base (fichiers, pages, morceaux, par
+  rubrique), reste à indexer, passe de la nuit, documents ajoutés en 24 heures, fichiers en erreur. Console,
+  onglet « Sécurité & alertes », case « Envoyer le rapport quotidien des documents », avec un aperçu et un
+  envoi immédiat ; mêmes réglages d'e-mail que les alertes, destinataires propres possibles
+  (`IA_RAPPORT_RAG`, `IA_RAPPORT_RAG_A` dans `/etc/ia/alertes.conf`). Les 31 derniers sont gardés dans
+  `/var/lib/ia/indexation/rapports`. Les alertes ignorent l'arrêt voulu du modèle pendant la nuit.
 
 ```bash
 sudo ia-indexation configurer --url https://nextcloud.exemple.fr --compte svc-lecture --dossier "Documents"
@@ -1079,6 +1085,7 @@ sudo ia-indexation mot-de-passe < fichier-du-mot-de-passe   # mot de passe d'app
 sudo ia-indexation inventaire        # ce qui sera indexé, sans rien changer
 sudo ia-indexation lancer --fichiers 20   # essai de jour, sur le processeur, modèle en service
 sudo ia-indexation retenter          # fichiers en erreur retentés à la prochaine passe
+sudo ia-indexation rapport apercu    # rapport des documents (envoyer : par e-mail)
 sudo ia-indexation activer           # chaque nuit (télécharge une fois l'image Docling pour carte)
 ```
 

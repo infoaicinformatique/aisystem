@@ -253,6 +253,9 @@ def constats(conf, etat):
     _, studio = executer(["systemctl", "is-active", "ia-studio"], 10)
     if studio.strip() in ("active", "activating"):
         sante = True
+    # Indexation de nuit des documents : le modele de texte est arrete expres (ia-indexation)
+    if os.path.exists("/run/ia-indexation.pause"):
+        sante = True
     if not sante:
         trouves.append(("vllm", "vllm", "critique", "Le moteur d'inférence ne répond plus",
                         f"Le moteur d'inférence (vLLM ou SGLang) ne répond plus (service : {actif}). Les questions passent par le cloud "

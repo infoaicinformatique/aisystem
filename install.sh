@@ -59,6 +59,7 @@ avancement() { # avancement <statut> : en_cours | redemarrage | termine | echec
     "$1" "$nom" "$ETAPE_NUM" "$ETAPES_TOTAL" "$(date +%s)" > /var/lib/ia/installation.json.tmp \
     && mv /var/lib/ia/installation.json.tmp /var/lib/ia/installation.json
 }
+PAQUETS_BUREAUTIQUE="libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui"
 PAQUETS_BASE="curl ca-certificates gnupg git jq rsync gdisk pciutils htop btop nvtop python3 python3-venv ubuntu-drivers-common
   mokutil nginx nftables nut-server nut-client rclone wireguard-tools qrencode avahi-daemon libnss-mdns python3-yaml poppler-utils"
 etape() {
@@ -406,6 +407,10 @@ if [ "$OUTILS" = 1 ]; then
   # smartmontools : sante des disques (ia-disques, alertes) ; sans les paquets recommandes (serveur de courrier)
   run apt-get install -y -q --no-upgrade --no-install-recommends smartmontools >/dev/null 2>&1 \
     || note "smartmontools indisponible : pas d'alerte sur la sante des disques"
+  # LibreOffice sans interface : conversion des anciens .doc/.xls/.ppt avant lecture (ia-indexation)
+  # shellcheck disable=SC2086
+  run apt-get install -y -q --no-upgrade --no-install-recommends $PAQUETS_BUREAUTIQUE >/dev/null 2>&1 \
+    || note "LibreOffice indisponible : les anciens fichiers .doc/.xls/.ppt ne seront pas indexes"
   systemctl is-enabled -q avahi-daemon 2>/dev/null || run systemctl enable --now avahi-daemon 2>/dev/null || true
   if [ -d /opt/ia/venv ]; then run install -m 755 /opt/ia-station/ia.py /opt/ia/ia.py; fi
   run systemctl daemon-reload
@@ -471,6 +476,10 @@ run systemctl enable --now avahi-daemon || note "avahi-daemon : nom .local indis
 run apt-get install -y -q tuned || note "tuned indisponible : optimisations manuelles seulement"
 # smartmontools : sante des disques (ia-disques, alertes) ; sans les paquets recommandes (serveur de courrier)
 run apt-get install -y -q --no-install-recommends smartmontools || note "smartmontools indisponible : pas d'alerte sur la sante des disques"
+# LibreOffice sans interface : conversion des anciens .doc/.xls/.ppt avant lecture (ia-indexation)
+# shellcheck disable=SC2086
+run apt-get install -y -q --no-install-recommends $PAQUETS_BUREAUTIQUE \
+  || note "LibreOffice indisponible : les anciens fichiers .doc/.xls/.ppt ne seront pas indexes"
 
 # ------------------------------------------------------------------ materiel
 etape "Detection des cartes graphiques"

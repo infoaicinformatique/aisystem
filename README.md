@@ -1067,7 +1067,9 @@ sur la station : chaque fichier est téléchargé dans un dossier temporaire, lu
   supprimé sur Nextcloud disparaît de la base, un fichier en erreur est retenté trois fois. Les plus petits
   d'abord, pour avancer le plus possible chaque nuit.
 - **Pris en compte** : PDF (scans compris), Word, Excel, PowerPoint, texte, images contenant du texte, archives
-  zip (ouvertes dans un dossier temporaire, 4 Go et 3000 fichiers au plus). Ignorés : plans DWG, vidéos.
+  zip (ouvertes dans un dossier temporaire, 4 Go et 3000 fichiers au plus). Les anciens formats Office
+  (`.doc`, `.xls`, `.ppt`) et OpenDocument sont d'abord convertis par LibreOffice (sans interface). Un fichier
+  vide (0 octet) est noté « vide » sans être lu. Ignorés : plans DWG, vidéos.
 - **Suivi** : `sudo ia-indexation etat`, table `docs.fichiers` (statut de chaque fichier), `meta.journal`,
   webhook `indexation.terminee`.
 
@@ -1076,6 +1078,7 @@ sudo ia-indexation configurer --url https://nextcloud.exemple.fr --compte svc-le
 sudo ia-indexation mot-de-passe < fichier-du-mot-de-passe   # mot de passe d'application Nextcloud
 sudo ia-indexation inventaire        # ce qui sera indexé, sans rien changer
 sudo ia-indexation lancer --fichiers 20   # essai de jour, sur le processeur, modèle en service
+sudo ia-indexation retenter          # fichiers en erreur retentés à la prochaine passe
 sudo ia-indexation activer           # chaque nuit (télécharge une fois l'image Docling pour carte)
 ```
 

@@ -18,10 +18,14 @@ disparait de la base.
                                         le processeur, le modele de texte reste en service (essais de jour).
   ia-indexation retablir                remet Docling sur le processeur et redemarre le modele s'il avait
                                         ete mis en pause (automatique en fin de passe)
+  ia-indexation retenter                les fichiers en erreur sont retentes a la prochaine passe (apres une
+                                        correction), meme s'ils ont deja ete essayes 3 fois
   ia-indexation oublier                 retire de la base tous les documents de cette source (reindexation)
 
 Pris en compte : PDF (scans compris), Word, Excel, PowerPoint, texte, images (texte reconnu par OCR) et
-archives zip (ouvertes dans un dossier temporaire, efface aussitot). Ignores : plans (dwg), videos...
+archives zip (ouvertes dans un dossier temporaire, efface aussitot). Anciens formats Office (.doc, .xls,
+.ppt) et OpenDocument : convertis d'abord par LibreOffice (sans interface), que Docling ne lit pas seul.
+Fichiers vides (0 octet) sur Nextcloud : notes « vide », sans etre telecharges. Ignores : plans (dwg), videos...
 Passe de nuit sautee pendant une seance du studio d'images ou en mode deux modeles / images (ComfyUI) :
 Docling reste alors sur le processeur et le modele de texte n'est pas arrete.
 """
@@ -74,6 +78,8 @@ ARCHIVES = {"zip"}
 ZIP_MAX_OCTETS = 4 * 1024 ** 3   # contenu decompresse au plus (archive piegee : refusee au-dela)
 ZIP_MAX_FICHIERS = 3000
 SEPARATEUR_ZIP = " › "
+# Formats que Docling n'ouvre pas : convertis par LibreOffice avant lecture
+CONVERTIS = {"doc": "docx", "rtf": "docx", "odt": "docx", "xls": "xlsx", "ods": "xlsx", "ppt": "pptx", "odp": "pptx"}
 TEXTE_IMAGE_MIN = 80             # une image n'est gardee que si l'OCR y lit un vrai texte           # « archive.zip › dossier/fichier.pdf »
 
 
@@ -400,10 +406,33 @@ def extraire_zip(chemin, dossier):
     return sortie
 
 
+def convertir(chemin, nom, tmp):
+    """Ancien format Office ou OpenDocument -> format recent, par LibreOffice. Rend (chemin, nom) a lire."""
+    ext = nom.rsplit(".", 1)[-1].lower() if "." in nom else ""
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if ext not in CONVERTIS or not soffice:
+        return chemin, nom
+    sortie = tempfile.mkdtemp(dir=tmp)
+    try:
+        subprocess.run([soffice, "--headless", "--norestore", "--nolockcheck", "--nodefault",
+                        f"-env:UserInstallation=file://{sortie}/profil", "--convert-to", CONVERTIS[ext],
+                        "--outdir", sortie, chemin], capture_output=True, timeout=300, check=False,
+                       env={**os.environ, "HOME": sortie})
+    except subprocess.TimeoutExpired:
+        raise Erreur(f"conversion de .{ext} trop longue (LibreOffice)")
+    converti = os.path.join(sortie, os.path.splitext(os.path.basename(chemin))[0] + "." + CONVERTIS[ext])
+    if not os.path.isfile(converti) or not os.path.getsize(converti):
+        raise Erreur(f"LibreOffice n'a pas pu convertir ce fichier .{ext}")
+    return converti, nom[:-len(ext)] + CONVERTIS[ext]
+
+
 def traiter(nc, docling, r, rel, info, limite):
     """Indexe un fichier. Rend (statut, nombre de morceaux, message)."""
     ext = rel.rsplit(".", 1)[-1].lower() if "." in rel.rsplit("/", 1)[-1] else ""
     t0 = time.time()
+    if not info["taille"]:
+        enregistrer(r, rel, info, [], "vide", "fichier vide (0 octet) sur Nextcloud")
+        return "vide", 0, "fichier vide (0 octet) sur Nextcloud"
     with tempfile.TemporaryDirectory(dir=os.path.join(ETAT_DIR, "tmp")) as tmp:
         local = os.path.join(tmp, "source." + (ext or "bin"))
         nc.telecharger(rel, local)
@@ -422,11 +451,13 @@ def traiter(nc, docling, r, rel, info, limite):
             try:
                 # Docling de jour : il abandonne une requete apres 900 s (DOCLING_SERVE_MAX_SYNC_WAIT)
                 plafond = 840 if docling == DOCLING_JOUR else 1800
+                type_origine = nom.rsplit(".", 1)[-1].lower()
+                chemin, nom = convertir(chemin, nom, tmp)
                 trouves = decouper(docling, chemin, nom, min(plafond, reste - 30))
                 if nom.rsplit(".", 1)[-1].lower() in IMAGES and sum(len(m["texte"]) for m in trouves) < TEXTE_IMAGE_MIN:
                     trouves = []          # photo, logo : quelques lettres reconnues ne font pas un document
                 for m in trouves:
-                    m.update(fichier=fichier, type=nom.rsplit(".", 1)[-1].lower(), archive=fichier != rel)
+                    m.update(fichier=fichier, type=type_origine, archive=fichier != rel)
                     morceaux.append(m)
             except Erreur as e:
                 if fichier == rel:
@@ -454,7 +485,7 @@ def a_faire(distant, base):
         if not pris_en_compte(rel):
             continue
         connu = base.get(rel)
-        if connu is None or connu[0] != info["etag"] or (connu[1] == "erreur" and connu[2] < ESSAIS_MAX):
+        if connu is None or connu[0] != info["etag"] or (connu[1] == "erreur" and (connu[2] < ESSAIS_MAX or not info["taille"])):
             liste.append(rel)
     return sorted(liste, key=lambda x: distant[x]["taille"])
 
@@ -777,6 +808,14 @@ def lancer(args):
     return 0
 
 
+def retenter(args):
+    racine()
+    n = psql(SCHEMA + f"UPDATE docs.fichiers SET essais = 0 WHERE source = {litteral(source(reglages()))} "
+             "AND statut = 'erreur' RETURNING 1;").split().count("1")
+    print(f"{n} fichier(s) en erreur seront retentes a la prochaine passe.")
+    return 0
+
+
 def oublier(args):
     racine()
     r = reglages()
@@ -841,7 +880,7 @@ def desactiver(args):
 
 
 COMMANDES = {"etat": etat, "configurer": configurer, "mot-de-passe": mot_de_passe, "inventaire": inventaire,
-             "activer": activer, "desactiver": desactiver, "lancer": lancer, "retablir": retablir, "oublier": oublier}
+             "activer": activer, "desactiver": desactiver, "lancer": lancer, "retablir": retablir, "retenter": retenter, "oublier": oublier}
 
 
 def main():

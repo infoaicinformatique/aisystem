@@ -11,6 +11,11 @@ de la machine, et les ramener quand on en a besoin (sans les retelecharger).
   ia-archive ramener DEPOT                    recopie le modele sur la machine (la copie d'archives reste :
                                               le ranger de nouveau est alors immediat)
   ia-archive supprimer DEPOT                  supprime la copie d'archives d'un modele
+  ia-archive ranger-images                    modeles d'images ComfyUI (ia-images) inutilises : copies sur le
+                                              disque d'archives, verifies, puis supprimes de la machine ; a
+                                              la prochaine activation des images, ia-images les reprend sur
+                                              le disque d'archives au lieu de les retelecharger
+  ia-archive ramener-images                   recopie tous les modeles d'images sur la machine
   ia-archive ejecter                          demonte le disque : on peut alors le debrancher
 
 Le disque d'archives est reconnu a son etiquette (IA-ARCHIVE) : il peut etre debranche, rebranche sur un
@@ -37,6 +42,8 @@ VERROU = os.environ.get("IA_ARCHIVE_VERROU", "/run/ia-archive.lock")
 TEST = os.environ.get("IA_TEST") == "1"
 DEPOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
 MARGE = 5 * 10 ** 9   # place laissee libre sur la machine en ramenant un modele
+IMAGES = os.path.join(os.environ.get("IA_IMAGES_DIR", "/opt/ia/comfyui"), "models")   # modeles de ComfyUI
+STATION = os.path.join(os.environ.get("IA_ETC", "/etc/ia"), "station.conf")
 
 
 class Erreur(Exception):
@@ -87,6 +94,18 @@ def partition_archive(d):
     return next((c for c in d.get("children") or [] if c.get("label") == ETIQUETTE and c.get("fstype") == "ext4"), None)
 
 
+def vitesse_usb(nom):
+    """Debit du lien USB en Mb/s (480 = USB 2, 5000 et plus = USB 3), lu dans /sys ; None si inconnu."""
+    chemin = os.path.realpath(f"/sys/block/{nom}/device")
+    while chemin.startswith("/sys/devices") and chemin != "/sys/devices":
+        try:
+            with open(os.path.join(chemin, "speed")) as f:
+                return int(float(f.read().strip()))
+        except (OSError, ValueError):
+            chemin = os.path.dirname(chemin)
+    return None
+
+
 def disques_usb():
     sortie = []
     for d in disques():
@@ -97,6 +116,7 @@ def disques_usb():
             "nom": d["name"], "chemin": d.get("path") or f"/dev/{d['name']}", "taille": int(d.get("size") or 0),
             "modele": " ".join(x for x in ((d.get("vendor") or "").strip(), (d.get("model") or "").strip()) if x) or "Disque USB",
             "serie": d.get("serial") or "", "code": code_confirmation(d), "archive": bool(p),
+            "vitesse_usb": vitesse_usb(d["name"]),
             "partition": (p or {}).get("path") or "", "montages": montages(d),
             "partitions": [{"nom": c["name"], "taille": int(c.get("size") or 0), "type": c.get("fstype") or "",
                             "etiquette": c.get("label") or ""} for c in d.get("children") or []],
@@ -128,6 +148,18 @@ def monter():
 
 def dossier_archive():
     return os.path.join(MONTAGE, "hub")
+
+
+def images_archive():
+    return os.path.join(MONTAGE, "comfyui", "models")
+
+
+def fichiers_images(chemin):
+    """{chemin relatif : octets} des modeles d'images (les telechargements interrompus ne comptent pas)."""
+    if not os.path.isdir(chemin):
+        return {}
+    return {k: v for k, v in inventaire(chemin).items() if v != "absent" and not k.endswith(".partiel")
+            and k != ".ia-copie-en-cours"}
 
 
 def nom_dossier(depot):
@@ -203,6 +235,8 @@ def etat():
     machine, disque_machine = modeles_machine()
     ranges = {a["depot"] for a in archives if a["complet"]}
     place = shutil.disk_usage(MONTAGE) if est_monte else None
+    images_m = fichiers_images(IMAGES)
+    images_a = fichiers_images(images_archive()) if est_monte else {}
     return {
         "disques_usb": usb,
         "archive": {"present": present, "monte": est_monte, "chemin": MONTAGE, "erreur": erreur,
@@ -212,6 +246,9 @@ def etat():
                      "telechargement": bool(m.get("telechargement")), "complet": m.get("complet", True),
                      "archive": m["depot"] in ranges} for m in machine],
         "disque_machine": disque_machine,
+        "images": {"machine": sum(images_m.values()), "archive": sum(images_a.values()),
+                   "fichiers_machine": len(images_m), "fichiers_archive": len(images_a),
+                   "en_service": images_en_service()},
     }
 
 
@@ -225,6 +262,10 @@ def afficher():
                           for p in d["partitions"]) or "aucune partition"
         print(f"{d['nom']:6} {d['modele']} ({fr(d['taille'])}) : {parts}" + (" — disque d'archives" if d["archive"] else
               f" — pour le preparer (TOUT sera efface) : sudo ia-archive preparer {d['nom']} --confirmer {d['code']}"))
+        if d.get("vitesse_usb") and d["vitesse_usb"] <= 480:
+            print(f"       ATTENTION : branche en USB 2 ({d['vitesse_usb']} Mb/s, environ 35 Mo/s) : sur un port USB 3 "
+                  "(souvent bleu, ou USB-C), les copies sont 10 a 20 fois plus rapides. « sudo ia-archive ejecter », "
+                  "puis changez de port.")
     if a["erreur"]:
         print(f"ATTENTION : {a['erreur']}")
     if a["monte"]:
@@ -240,6 +281,12 @@ def afficher():
     for m in e["machine"]:
         print(f"  {m['depot']:60} {fr(m['octets']):>9}" + ("  en service" if m["en_service"] else "")
               + ("  (aussi sur le disque d'archives)" if m["archive"] else ""))
+    i = e["images"]
+    if i["fichiers_machine"] or i["fichiers_archive"]:
+        print(f"\nModeles d'images (ComfyUI) : {fr(i['machine'])} sur la machine ({i['fichiers_machine']} fichiers), "
+              f"{fr(i['archive'])} sur le disque d'archives ({i['fichiers_archive']} fichiers)"
+              + ("  - en service" if i["en_service"] else
+                 "  - inutilises : sudo ia-archive ranger-images" if i["fichiers_machine"] and a["monte"] else ""))
 
 
 # ------------------------------------------------------------------------- actions
@@ -434,6 +481,82 @@ def supprimer(depot):
     v.close()
 
 
+def images_en_service():
+    """Images ComfyUI activees ou conteneur en marche : leurs modeles ne sont pas ranges."""
+    try:
+        with open(STATION) as f:
+            if any(l.strip().replace('"', "") == "IA_IMAGES=oui" for l in f):
+                return True
+    except OSError:
+        pass
+    if TEST:
+        return False
+    r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", "ia-images"], capture_output=True, text=True)
+    return r.stdout.strip() == "true"
+
+
+def ranger_images():
+    racine()
+    v = verrou()
+    exiger_archive()
+    if images_en_service():
+        raise Erreur("Les images (ComfyUI) sont en service : desactivez-les d'abord (sudo ia-images desactiver).")
+    src, dst = IMAGES, images_archive()
+    attendu = fichiers_images(src)
+    if not attendu:
+        raise Erreur("Aucun modele d'images sur la machine.")
+    deja = fichiers_images(dst)
+    besoin = sum(x for k, x in attendu.items() if deja.get(k) != x)
+    if besoin > shutil.disk_usage(MONTAGE).free:
+        raise Erreur(f"Pas assez de place sur le disque d'archives : {fr(besoin)} necessaires.")
+    dire(f"Rangement des modeles d'images ({fr(sum(attendu.values()))}, {len(attendu)} fichiers) sur le disque d'archives...")
+    os.makedirs(dst, exist_ok=True)
+    marque = os.path.join(dst, ".ia-copie-en-cours")
+    open(marque, "w").close()
+    # Sans --delete : des modeles deja ranges avant (et absents de la machine) restent sur le disque d'archives
+    p = subprocess.run(["rsync", "-a", "--copy-links", "--partial", "--inplace", "--exclude=*.partiel",
+                        src.rstrip("/") + "/", dst.rstrip("/") + "/"], capture_output=True, text=True)
+    if p.returncode:
+        raise Erreur(f"Copie interrompue : {p.stderr.strip()[-400:]} (relancez : la copie reprendra)")
+    os.sync()
+    obtenu = fichiers_images(dst)
+    manquants = [k for k, x in attendu.items() if obtenu.get(k) != x]
+    if manquants:
+        raise Erreur(f"Copie incomplete ({len(manquants)} fichier(s), ex. {manquants[0]}) : rien n'est supprime de la machine.")
+    os.remove(marque)
+    os.sync()
+    for k in attendu:
+        os.remove(os.path.join(src, k))
+    dire(f"OK : {fr(sum(attendu.values()))} liberes sur la machine. A la prochaine activation des images, ia-images "
+         "reprend ces modeles sur le disque d'archives (branche) au lieu de les retelecharger.")
+    v.close()
+
+
+def ramener_images():
+    racine()
+    v = verrou()
+    exiger_archive()
+    src, dst = images_archive(), IMAGES
+    if os.path.exists(os.path.join(src, ".ia-copie-en-cours")):
+        raise Erreur("Le rangement des modeles d'images a ete interrompu : relancez « ia-archive ranger-images ».")
+    attendu = fichiers_images(src)
+    if not attendu:
+        raise Erreur("Aucun modele d'images sur le disque d'archives.")
+    os.makedirs(dst, exist_ok=True)
+    deja = fichiers_images(dst)
+    besoin = sum(x for k, x in attendu.items() if deja.get(k) != x)
+    libre = shutil.disk_usage(dst).free
+    if besoin + MARGE > libre:
+        raise Erreur(f"Pas assez de place sur la machine : {fr(besoin)} necessaires (+5 Go de marge), {fr(libre)} libres.")
+    dire(f"Retour des modeles d'images ({fr(besoin)}) sur la machine...")
+    p = subprocess.run(["rsync", "-a", "--partial", "--inplace", "--exclude=.ia-copie-en-cours",
+                        src.rstrip("/") + "/", dst.rstrip("/") + "/"], capture_output=True, text=True)
+    if p.returncode or any(fichiers_images(dst).get(k) != x for k, x in attendu.items()):
+        raise Erreur(f"Copie incomplete : {p.stderr.strip()[-300:]} (relancez : la copie reprendra)")
+    dire("OK : modeles d'images de nouveau sur la machine (la copie d'archives est gardee).")
+    v.close()
+
+
 def ejecter():
     racine()
     v = verrou()
@@ -462,6 +585,10 @@ def main():
             ramener(a[1])
         elif a[0] == "supprimer" and len(a) == 2:
             supprimer(a[1])
+        elif a == ["ranger-images"]:
+            ranger_images()
+        elif a == ["ramener-images"]:
+            ramener_images()
         elif a == ["ejecter"]:
             ejecter()
         else:

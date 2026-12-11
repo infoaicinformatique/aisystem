@@ -678,7 +678,13 @@ Pour libérer de la place sans tout retélécharger plus tard : rangez sur un di
 3. **Ramener** un modèle : il est recopié sur la machine (la copie d'archives est gardée : le ranger de nouveau est alors immédiat), puis on le choisit comme d'habitude.
 4. **Éjecter** avant de débrancher le disque. Le disque est reconnu à son étiquette : il peut être rebranché sur un autre port, ou sur une autre station IA-Station.
 
-Une copie interrompue (disque débranché, coupure) reprend là où elle s'était arrêtée.
+Une copie interrompue (disque débranché, coupure) reprend là où elle s'était arrêtée. `ia-archive etat`
+signale un disque branché sur un port USB 2 (environ 35 Mo/s au lieu de 400 et plus en USB 3).
+
+**Modèles d'images ComfyUI** (souvent plus de 100 Go) : quand les images ComfyUI ne servent pas,
+`ranger-images` les copie sur le disque d'archives, vérifie la copie puis les supprime de la machine. À la
+prochaine activation des images (`ia-images activer`), chaque modèle est repris sur le disque d'archives
+s'il est branché, au lieu d'être retéléchargé.
 
 ```bash
 sudo ia-archive etat
@@ -688,6 +694,9 @@ sudo ia-archive ranger Qwen/Qwen3.8-27B-FP8
 ```
 ```bash
 sudo ia-archive ramener Qwen/Qwen3.8-27B-FP8
+```
+```bash
+sudo ia-archive ranger-images      # ramener-images pour tout recopier sur la machine
 ```
 ```bash
 sudo ia-archive ejecter

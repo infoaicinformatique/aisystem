@@ -458,12 +458,34 @@ def principal_tient_sur_une_carte():
 
 
 # ------------------------------------------------------------------------- telechargements
+def depuis_archive(nom_fichier, sous, dest):
+    """Fichier range sur le disque d'archives (ia-archive ranger-images) : recopie au lieu de retelecharger."""
+    outil = os.path.join(BIN, "ia-archive")
+    if os.access(outil, os.X_OK):    # monte le disque d'archives s'il est branche
+        subprocess.run([outil, "etat", "--json"], capture_output=True, timeout=120)
+    src = os.path.join(os.environ.get("IA_ARCHIVE_MONTAGE", "/mnt/ia-archive"), "comfyui", "models", sous, nom_fichier)
+    if not os.path.isfile(src):
+        return False
+    if shutil.disk_usage(os.path.dirname(dest)).free < os.path.getsize(src) + 5e9:
+        raise Erreur(f"Pas assez de place pour reprendre {nom_fichier} du disque d'archives.")
+    dire(f"Reprise de {nom_fichier} sur le disque d'archives ({os.path.getsize(src) / 1e9:.1f} Go)...")
+    partiel = dest + ".partiel"
+    shutil.copyfile(src, partiel)
+    if os.path.getsize(partiel) != os.path.getsize(src):
+        os.remove(partiel)
+        raise Erreur(f"Copie de {nom_fichier} depuis le disque d'archives incomplete.")
+    os.replace(partiel, dest)
+    return True
+
+
 def telecharger(nom_fichier):
     depot, chemin, sous, taille = FICHIERS[nom_fichier]
     dest = os.path.join(DOSSIER, "models", sous, nom_fichier)
     if os.path.exists(dest):
         return False
     os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if depuis_archive(nom_fichier, sous, dest):
+        return True
     libre = shutil.disk_usage(os.path.dirname(dest)).free / 1e9
     if libre < taille + 5:
         raise Erreur(f"Pas assez de place pour {nom_fichier} ({taille:.0f} Go, {libre:.0f} Go libres).")

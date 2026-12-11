@@ -1069,7 +1069,9 @@ sur la station : chaque fichier est téléchargé dans un dossier temporaire, lu
 - **Fenêtre de nuit** (00:30 à 02:00 par défaut) : le modèle de texte est mis en pause, Docling prend la
   seconde carte entière (OCR des scans, tableaux), les embeddings restent sur la première. À 01:48 au plus tard
   la passe s'arrête proprement, Docling est supprimé, le modèle redémarre et sa réponse est vérifiée (alerte
-  sinon). Ce qui reste est repris la nuit suivante.
+  sinon). Ce qui reste est repris la nuit suivante. **Quatre fichiers sont traités en même temps**
+  (quatre travailleurs Docling sur la carte) : pendant qu'un fichier se télécharge ou s'écrit dans la base,
+  les autres occupent la carte. Réglable par `IA_INDEXATION_PARALLELE` (1 à 8) dans `station.conf`.
 - **Pas de pause** pendant une séance du studio d'images, en mode deux modèles ou avec ComfyUI : Docling
   travaille alors sur le processeur, sans toucher au modèle.
 - **Seulement ce qui change** : un fichier nouveau ou modifié (empreinte Nextcloud) est réindexé, un fichier

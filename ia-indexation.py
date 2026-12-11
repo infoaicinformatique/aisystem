@@ -29,11 +29,13 @@ Pris en compte : PDF (scans compris), Word, Excel, PowerPoint, texte, images (te
 archives zip (ouvertes dans un dossier temporaire, efface aussitot). Anciens formats Office (.doc, .xls,
 .ppt) et OpenDocument : convertis d'abord par LibreOffice (sans interface), que Docling ne lit pas seul.
 Fichiers vides (0 octet) sur Nextcloud : notes « vide », sans etre telecharges. Ignores : plans (dwg), videos...
+En passe de nuit, plusieurs fichiers sont traites en meme temps (IA_INDEXATION_PARALLELE, 4 par defaut).
 Passe de nuit sautee pendant une seance du studio d'images ou en mode deux modeles / images (ComfyUI) :
 Docling reste alors sur le processeur et le modele de texte n'est pas arrete.
 """
 import base64
 import concurrent.futures
+import threading
 import datetime
 import json
 import os
@@ -70,7 +72,16 @@ DOCLING_NUIT = "http://127.0.0.1:5002"
 CONTENEUR_NUIT = "ia-docling-nuit"
 IMAGE_NUIT = os.environ.get("IA_IMAGE_DOCLING_GPU", "ghcr.io/docling-project/docling-serve-cu128:v1.38.2")
 MAX_TOKENS = 512                 # taille d'un morceau (tokens du modele d'embeddings)
-LOT_EMBEDDINGS = 32
+LOT_EMBEDDINGS = 64
+# Fichiers traites en meme temps quand Docling a une carte entiere (autant de travailleurs Docling) : pendant
+# qu'un fichier se telecharge ou s'ecrit dans la base, les autres occupent la carte. Docling de jour (processeur,
+# un travailleur) : un fichier a la fois.
+
+
+def parallele_carte():
+    """IA_INDEXATION_PARALLELE (station.conf), 4 par defaut, entre 1 et 8."""
+    v = os.environ.get("IA_INDEXATION_PARALLELE") or lire_conf(STATION).get("IA_INDEXATION_PARALLELE") or "4"
+    return max(1, min(8, int(v))) if v.isdigit() else 4
 ESSAIS_MAX = 3                   # un fichier en erreur est retente aux passes suivantes, 3 fois au plus
 MARGE_FIN_S = 12 * 60            # temps garde avant la fin de la fenetre pour redemarrer le modele
 
@@ -283,7 +294,9 @@ def copie_texte(v):
     """Valeur pour COPY ... FROM STDIN (format texte)."""
     if v is None:
         return r"\N"
-    return str(v).replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+    # Caractere nul (certains PDF) : psql couperait la ligne a cet endroit (« missing data for column »)
+    return (str(v).replace("\x00", "").replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+            .replace("\r", "\\r"))
 
 
 def enregistrer(r, rel, info, morceaux, statut, message="", duree=0.0, pages=None):
@@ -369,8 +382,11 @@ def decouper(docling, chemin, nom, delai):
     docs = rep.get("documents") or []
     if docs and (docs[0].get("status") or "success") not in ("success", "partial_success"):
         raise Erreur(f"Docling : {docs[0].get('status')} {str(docs[0].get('errors'))[:300]}")
-    return [{"texte": c["text"].strip(), "titres": c.get("headings") or [], "pages": sorted(set(c.get("page_numbers") or []))}
-            for c in rep.get("chunks") or [] if (c.get("text") or "").strip()]
+    # Sans caractere nul : PostgreSQL le refuse dans le texte comme dans le JSON (\u0000)
+    propre = lambda t: (t or "").replace("\x00", "").strip()
+    return [{"texte": propre(c.get("text")), "titres": [propre(h) for h in c.get("headings") or [] if propre(h)],
+             "pages": sorted(set(c.get("page_numbers") or []))}
+            for c in rep.get("chunks") or [] if propre(c.get("text"))]
 
 
 def vecteurs(textes):
@@ -531,9 +547,9 @@ def demarrer_docling_nuit():
     if not TEST and subprocess.run(["docker", "image", "inspect", IMAGE_NUIT], capture_output=True).returncode:
         dire(f"Telechargement de l'image Docling pour carte graphique ({IMAGE_NUIT})...")
         executer("docker", "pull", "-q", IMAGE_NUIT, timeout=3600)
-    executer("docker", "run", "-d", "--name", CONTENEUR_NUIT, "--gpus", "device=1", "--memory", "24g",
+    executer("docker", "run", "-d", "--name", CONTENEUR_NUIT, "--gpus", "device=1", "--memory", "48g",
              "-p", "127.0.0.1:5002:5001", "-e", "DOCLING_SERVE_ENABLE_UI=false", "-e", "DOCLING_DEVICE=cuda",
-             "-e", "DOCLING_SERVE_MAX_SYNC_WAIT=1900", "-e", "DOCLING_SERVE_ENG_LOC_NUM_WORKERS=1",
+             "-e", "DOCLING_SERVE_MAX_SYNC_WAIT=1900", "-e", f"DOCLING_SERVE_ENG_LOC_NUM_WORKERS={parallele_carte()}",
              "-e", "DOCLING_PERF_PAGE_BATCH_SIZE=16", IMAGE_NUIT)
     fin = time.time() + 900
     while time.time() < fin and not TEST:
@@ -773,10 +789,12 @@ def lancer(args):
                         retablir()
         if not TEST and not sain(docling):
             raise Erreur("Docling ne repond pas (ia-services etat).")
-        for n, rel in enumerate(faire, 1):
-            if time.time() > limite - 60:
-                dire("Fin de la fenetre : la suite sera traitee la prochaine fois.")
-                break
+        paralleles = parallele_carte() if e["carte"] else 1
+        if paralleles > 1:
+            dire(f"{paralleles} fichiers traites en meme temps.")
+        compte, garde = [0], threading.Lock()
+
+        def un_fichier(rel):
             info = distant[rel]
             try:
                 statut, nb, msg = traiter(nc, docling, r, rel, info, limite)
@@ -786,11 +804,28 @@ def lancer(args):
                     enregistrer(r, rel, info, [], "erreur", msg)
                 except Erreur:
                     pass
-            e["indexes" if statut == "indexe" else "vides" if statut == "vide" else "erreurs"] += 1
-            e["morceaux"] += nb
-            dire(f"[{n}/{len(faire)}] {statut:7} {rel} : {msg}")
-            if n % 10 == 0:
-                ecrire_etat(e)
+            with garde:
+                compte[0] += 1
+                e["indexes" if statut == "indexe" else "vides" if statut == "vide" else "erreurs"] += 1
+                e["morceaux"] += nb
+                dire(f"[{compte[0]}/{len(faire)}] {statut:7} {rel} : {msg}")
+                if compte[0] % 10 == 0:
+                    ecrire_etat(e)
+
+        # Un nouveau fichier n'est commence que s'il reste du temps ; ceux en cours se terminent
+        with concurrent.futures.ThreadPoolExecutor(paralleles) as groupe:
+            en_cours, suivants = set(), iter(faire)
+            while True:
+                while len(en_cours) < paralleles and time.time() <= limite - 60:
+                    rel = next(suivants, None)
+                    if rel is None:
+                        break
+                    en_cours.add(groupe.submit(un_fichier, rel))
+                if not en_cours:
+                    break
+                _, en_cours = concurrent.futures.wait(en_cours, return_when=concurrent.futures.FIRST_COMPLETED)
+            if compte[0] < len(faire):
+                dire("Fin de la fenetre : la suite sera traitee la prochaine fois.")
     finally:
         if e["carte"] or os.path.exists(PAUSE):
             retablir()
@@ -968,7 +1003,10 @@ After=docker.service vllm.service
 Type=oneshot
 ExecStart={BIN}/ia-indexation lancer --nuit
 ExecStopPost={BIN}/ia-indexation retablir
-TimeoutStartSec=4h
+# La passe s'arrete d'elle-meme a l'heure de fin ; le delai couvre aussi une passe lancee a la main en journee
+TimeoutStartSec=14h
+# Fin de passe : le modele de texte redemarre et doit repondre (plusieurs minutes)
+TimeoutStopSec=35min
 Nice=5
 """
     minuteur = f"""[Unit]

@@ -1087,6 +1087,24 @@ sudo ia-services docling-gpu oui   # Docling sur la seconde carte
 sudo ia-services docling-gpu non   # retour au processeur (le moteur reprend 2 Go par carte)
 ```
 
+### Nuit d'indexation (Atlas) : les cartes réservées aux documents
+
+`ia-nuit` donne chaque nuit les deux cartes à l'indexation des documents d'Atlas (base de connaissances du Palm Beach). Pendant ce créneau, il n'y a **pas de service de discussion** : Open WebUI et l'API restent joignables, mais le modèle est réglé pour le débit de l'indexation.
+
+```bash
+sudo ia-nuit activer                       # chaque nuit, 00:30 → 06:30
+sudo ia-nuit configurer --fin 03:00        # plus tard, quand le gros chargement est passé
+sudo ia-nuit etat                          # nuit en cours, dernière nuit, modèle de nuit prêt ou non
+sudo ia-nuit retablir                      # remettre le modèle de jour tout de suite
+```
+
+- **Modèle de nuit** : par défaut le modèle de jour (Qwen 4, avec son image), réglé pour le débit : 64 requêtes en même temps (`--sequences`), sans décodage spéculatif ni cache en mémoire vive. Toujours servi sur le port 8000 sous le nom « local » : Atlas passe par l'API distante comme le jour. `--modele <dépôt>` sert un autre modèle la nuit, et `--repartition dp` une copie par carte, si le modèle tient dans 32 Go.
+- **Toute la nuit, un seul processus** (service `ia-nuit`) tient le verrou du moteur. Le réglage automatique, la comparaison, le studio, les images et LoRA attendent. La mise à jour de vLLM de 04:00 est reportée, puis lancée juste après le retour du modèle de jour.
+- **Au matin** : le modèle de jour est remis et doit répondre à une vraie question. Sinon, une alerte critique part. Un filet de sécurité arrête la nuit 15 minutes après l'heure de fin, si elle tourne encore.
+- **Sûreté** : la bascule passe par des fichiers de `/run`. Si la machine redémarre en pleine nuit, le modèle de jour revient de lui-même.
+- **Avec `ia-indexation`** : pendant la nuit d'indexation, elle n'arrête plus le modèle et lit ses documents sur le processeur. Ne lui confiez pas le dossier du Palm Beach : Atlas l'indexe.
+- Côté Atlas, le créneau de nuit doit être le même : `PBKB_NIGHT_START=00:30` et `PBKB_NIGHT_END=06:30`.
+
 ### Indexation de nuit d'un dossier Nextcloud
 
 `ia-indexation` lit chaque nuit un dossier Nextcloud (WebDAV, compte en lecture seule) et range ses documents

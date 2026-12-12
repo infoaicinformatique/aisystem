@@ -86,7 +86,10 @@ def reglages():
 
 
 # Execute dans le conteneur Open WebUI (memes modeles de donnees que l'application)
-SCRIPT = r'''import asyncio, json, sys
+SCRIPT = r'''import asyncio, json, os, sys
+for f in (os.environ.get("WEBUI_SECRET_KEY_FILE") or ".webui_secret_key", "/app/backend/.webui_secret_key"):
+    if not os.environ.get("WEBUI_SECRET_KEY") and os.path.isfile(f):   # comme ia-base agent (cle creee au 1er lancement)
+        os.environ["WEBUI_SECRET_KEY"] = open(f).read().strip()
 
 
 async def principal():

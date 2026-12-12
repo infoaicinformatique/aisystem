@@ -72,7 +72,7 @@ DOCLING_NUIT = "http://127.0.0.1:5002"
 CONTENEUR_NUIT = "ia-docling-nuit"
 IMAGE_NUIT = os.environ.get("IA_IMAGE_DOCLING_GPU", "ghcr.io/docling-project/docling-serve-cu128:v1.38.2")
 MAX_TOKENS = 512                 # taille d'un morceau (tokens du modele d'embeddings)
-LOT_EMBEDDINGS = 64
+LOT_EMBEDDINGS = 32              # textes par requete d'embeddings : le service en refuse davantage (max-client-batch-size)
 # Fichiers traites en meme temps quand Docling a une carte entiere (autant de travailleurs Docling) : pendant
 # qu'un fichier se telecharge ou s'ecrit dans la base, les autres occupent la carte. Docling de jour (processeur,
 # un travailleur) : un fichier a la fois.
@@ -83,6 +83,7 @@ def parallele_carte():
     v = os.environ.get("IA_INDEXATION_PARALLELE") or lire_conf(STATION).get("IA_INDEXATION_PARALLELE") or "4"
     return max(1, min(8, int(v))) if v.isdigit() else 4
 ESSAIS_MAX = 3                   # un fichier en erreur est retente aux passes suivantes, 3 fois au plus
+RELANCES_DOCLING = 5             # Docling de nuit arrete en cours de passe (memoire) : relance au plus 5 fois
 MARGE_FIN_S = 12 * 60            # temps garde avant la fin de la fenetre pour redemarrer le modele
 
 DOCUMENTS = {"pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "odt", "ods", "odp", "rtf", "html", "htm", "md", "csv",
@@ -99,6 +100,11 @@ TEXTE_IMAGE_MIN = 80             # une image n'est gardee que si l'OCR y lit un 
 
 class Erreur(Exception):
     pass
+
+
+class DoclingArrete(Erreur):
+    """Docling ne repond plus du tout (conteneur arrete, en general faute de memoire) : le fichier n'y est pour rien
+    ou n'est que suspect ; il n'est pas compte en erreur."""
 
 
 def dire(texte):
@@ -378,6 +384,8 @@ def decouper(docling, chemin, nom, delai):
     except urllib.error.HTTPError as e:
         raise Erreur(f"Docling : HTTP {e.code} {e.read()[:300].decode(errors='replace')}")
     except (urllib.error.URLError, TimeoutError, OSError) as e:
+        if not sain(docling):
+            raise DoclingArrete(f"Docling ne repond plus ({e})")
         raise Erreur(f"Docling : {e}")
     docs = rep.get("documents") or []
     if docs and (docs[0].get("status") or "success") not in ("success", "partial_success"):
@@ -479,7 +487,7 @@ def traiter(nc, docling, r, rel, info, limite):
                     m.update(fichier=fichier, type=type_origine, archive=fichier != rel)
                     morceaux.append(m)
             except Erreur as e:
-                if fichier == rel:
+                if fichier == rel or isinstance(e, DoclingArrete):
                     raise
                 erreurs.append(f"{nom} : {e}")   # un fichier illisible n'empeche pas le reste de l'archive
     if not morceaux:
@@ -793,11 +801,28 @@ def lancer(args):
         if paralleles > 1:
             dire(f"{paralleles} fichiers traites en meme temps.")
         compte, garde = [0], threading.Lock()
+        arrets = {}            # fichier -> nombre de fois ou Docling s'est arrete pendant sa lecture
+        repris = []            # fichiers a reprendre apres la relance de Docling
+        panne = [False]        # Docling s'est arrete : plus rien n'est engage avant sa relance
 
-        def un_fichier(rel):
+        def un_fichier(rel, seul=False):
             info = distant[rel]
             try:
                 statut, nb, msg = traiter(nc, docling, r, rel, info, limite)
+            except DoclingArrete as err:
+                with garde:
+                    panne[0] = True
+                    arrets[rel] = arrets.get(rel, 0) + 1
+                    if seul or arrets[rel] >= 2:
+                        # Lu seul et Docling s'arrete encore : c'est ce fichier qui le fait tomber
+                        statut, nb, msg = "erreur", 0, f"Docling s'arrete sur ce fichier (memoire) : {err}"[:400]
+                    else:
+                        repris.append(rel)
+                        return
+                try:
+                    enregistrer(r, rel, info, [], "erreur", msg)
+                except Erreur:
+                    pass
             except (Erreur, zipfile.BadZipFile, OSError, ValueError) as err:
                 statut, nb, msg = "erreur", 0, str(err)[:400]
                 try:
@@ -812,18 +837,42 @@ def lancer(args):
                 if compte[0] % 10 == 0:
                     ecrire_etat(e)
 
-        # Un nouveau fichier n'est commence que s'il reste du temps ; ceux en cours se terminent
+        # Un nouveau fichier n'est commence que s'il reste du temps ; ceux en cours se terminent.
+        # Si Docling s'arrete (memoire), plus rien n'est engage : les fichiers en cours finissent, Docling est
+        # relance, puis ceux qui etaient en cours passent un par un (l'un d'eux l'a sans doute fait tomber).
         with concurrent.futures.ThreadPoolExecutor(paralleles) as groupe:
-            en_cours, suivants = set(), iter(faire)
+            en_cours, suivants, seuls, relances = set(), iter(faire), [], 0
             while True:
-                while len(en_cours) < paralleles and time.time() <= limite - 60:
+                while not panne[0] and time.time() <= limite - 60:
+                    if seuls:
+                        if en_cours:
+                            break
+                        en_cours.add(groupe.submit(un_fichier, seuls.pop(0), True))
+                        break
+                    if len(en_cours) >= paralleles:
+                        break
                     rel = next(suivants, None)
                     if rel is None:
                         break
                     en_cours.add(groupe.submit(un_fichier, rel))
                 if not en_cours:
-                    break
+                    if not panne[0]:
+                        break
+                    if not e["carte"] or relances >= RELANCES_DOCLING or time.time() > limite - 300:
+                        dire(f"Docling s'est arrete ; {len(repris) + len(seuls)} fichier(s) seront repris la prochaine fois.")
+                        break
+                    relances += 1
+                    dire(f"Docling s'est arrete (memoire probablement) : relance {relances}/{RELANCES_DOCLING}"
+                         + (f", puis {len(repris)} fichier(s) repris un par un." if repris else "."))
+                    if not demarrer_docling_nuit():
+                        dire("Docling ne redemarre pas : la suite sera traitee la prochaine fois.")
+                        break
+                    seuls += repris
+                    repris.clear()
+                    panne[0] = False
+                    continue
                 _, en_cours = concurrent.futures.wait(en_cours, return_when=concurrent.futures.FIRST_COMPLETED)
+            e["relances_docling"] = relances
             if compte[0] < len(faire):
                 dire("Fin de la fenetre : la suite sera traitee la prochaine fois.")
     finally:

@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py ia-studio.py ia-base.py ia-n8n.py ia-indexation.py comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py ia-studio.py ia-base.py ia-n8n.py ia-indexation.py ia-memoire.py comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -159,6 +159,9 @@ IA_INDEXATION_COMPTE=""
 IA_INDEXATION_DOSSIER=""
 IA_INDEXATION_DEBUT="00:30"
 IA_INDEXATION_FIN="02:00"
+# Memoire de chaque utilisateur dans Open WebUI (ia-memoire) : oui | non
+IA_MEMOIRE="oui"
+IA_MEMOIRE_MODELES="local assistant-documents"
 # Acces a distance par VPN WireGuard (ia-vpn) : oui | non
 IA_VPN="non"
 IA_VPN_PORT="51820"
@@ -203,6 +206,10 @@ if [ "$DRY" = 0 ] && ! grep -q '^IA_INDEXATION=' /etc/ia/station.conf; then
   printf '%s\n' "# Indexation de nuit d'un dossier Nextcloud dans la base (ia-indexation) : oui | non" \
     'IA_INDEXATION="non"' 'IA_INDEXATION_URL=""' 'IA_INDEXATION_COMPTE=""' 'IA_INDEXATION_DOSSIER=""' \
     'IA_INDEXATION_DEBUT="00:30"' 'IA_INDEXATION_FIN="02:00"' >> /etc/ia/station.conf
+fi
+if [ "$DRY" = 0 ] && ! grep -q '^IA_MEMOIRE=' /etc/ia/station.conf; then
+  printf '%s\n' "# Memoire de chaque utilisateur dans Open WebUI (ia-memoire) : oui | non" \
+    'IA_MEMOIRE="oui"' 'IA_MEMOIRE_MODELES="local assistant-documents"' >> /etc/ia/station.conf
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_VPN=' /etc/ia/station.conf; then
   printf '%s\n' '# Acces a distance par VPN WireGuard (ia-vpn) : oui | non' 'IA_VPN="non"' 'IA_VPN_PORT="51820"' 'IA_VPN_ADRESSE=""' >> /etc/ia/station.conf
@@ -261,6 +268,7 @@ run install -m 755 /opt/ia-station/ia-studio.py /usr/local/bin/ia-studio
 run install -m 755 /opt/ia-station/ia-base.py /usr/local/bin/ia-base
 run install -m 755 /opt/ia-station/ia-n8n.py /usr/local/bin/ia-n8n
 run install -m 755 /opt/ia-station/ia-indexation.py /usr/local/bin/ia-indexation
+run install -m 755 /opt/ia-station/ia-memoire.py /usr/local/bin/ia-memoire
 run install -D -m 644 /opt/ia-station/comfyui.Dockerfile /usr/local/lib/ia/comfyui.Dockerfile
 run install -m 755 /opt/ia-station/ia-disques.py /usr/local/bin/ia-disques
 run install -m 755 /opt/ia-station/ia-mcp.py /usr/local/bin/ia-mcp
@@ -443,6 +451,9 @@ if [ "$OUTILS" = 1 ]; then
   done
   if [ -f /etc/ia/mcp.json ] && command -v docker >/dev/null; then
     run /usr/local/bin/ia-mcp appliquer >/dev/null || note "Outils MCP : a verifier (sudo ia-mcp appliquer)"
+  fi
+  if command -v docker >/dev/null && [ "$(docker inspect -f '{{.State.Status}}' open-webui 2>/dev/null)" = running ]; then
+    run /usr/local/bin/ia-memoire appliquer >/dev/null || note "Memoire des utilisateurs : a verifier (sudo ia-memoire etat)"
   fi
   # Gabarits des nouveaux outils : passerelle nginx et unites de demarrage (ia-optimiser les reecrit
   # seulement s'ils ont change)
@@ -977,6 +988,7 @@ if [ "$DRY" = 1 ]; then
   note "[simulation] ia-mcp appliquer"
 else
   /usr/local/bin/ia-mcp appliquer || note "Outils MCP incomplets : console, onglet Modele, ou sudo ia-mcp appliquer"
+  /usr/local/bin/ia-memoire appliquer || note "Memoire des utilisateurs : a verifier (sudo ia-memoire etat)"
 fi
 
 # ------------------------------------------------------------------ materiel

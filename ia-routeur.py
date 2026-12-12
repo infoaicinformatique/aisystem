@@ -43,6 +43,20 @@ for _k in PORTS:
     PORTS[_k] = int(os.environ.get(f"IA_PORT_{_k.upper()}", PORTS[_k]))
 
 EMBEDDINGS = "Qwen/Qwen3-Embedding-0.6B"
+# Memoire des utilisateurs d'Open WebUI (ia-memoire) : la relecture qui decide quoi retenir passe par ici ;
+# on y ajoute les regles de la station (que du professionnel, rien de sensible) et on coupe la reflexion.
+MARQUE_MEMOIRE = "You are Open WebUI's private memory reviewer"
+REGLES_MEMOIRE = """
+Regles de la station (prioritaires sur les precedentes) :
+- Ne retenir que le cadre professionnel de l'utilisateur : poste, service, sites ou batiments dont il
+  s'occupe, projets et dossiers en cours, outils utilises, preferences de reponse (format, longueur, langue).
+- Ne jamais retenir : mots de passe, codes, identifiants, cles ou numeros d'acces ; sante ; vie privee ou
+  familiale ; opinions politiques, religieuses ou syndicales ; coordonnees bancaires ou numeros de carte ;
+  informations sur d'autres personnes nommees (collegues, clients, fournisseurs).
+- Ne pas retenir le contenu des documents consultes (il est deja dans la base de documents).
+- En cas de doute, ne rien retenir. Rediger chaque souvenir en francais, en une phrase courte.
+- Si l'utilisateur demande d'oublier quelque chose, supprimer le souvenir correspondant (action remove).
+"""
 RERANKER = "BAAI/bge-reranker-v2-m3"
 STT = "deepdml/faster-whisper-large-v3-turbo-ct2"
 TTS = "speaches-ai/Kokoro-82M-v1.0-ONNX"
@@ -442,6 +456,8 @@ class Routeur(BaseHTTPRequestHandler):
         d = charger(corps)
         if d is None:
             return "principal", corps, "local", False
+        if chemin == "/v1/chat/completions":
+            regles_memoire(d)
         modele = str(d.get("model") or "")
         cible, servi = "principal", "local"
         if sv["second"] and modele and modele in (sv["second"], sv["second_depot"], court(sv["second_depot"])):
@@ -583,6 +599,19 @@ class Routeur(BaseHTTPRequestHandler):
                       **({"document": {"text": textes[x["index"]]}} if d.get("return_documents") else {})} for x in scores]
         CONSO.noter(cle, RERANKER, 0, 0, False)
         self.envoyer(200, json.dumps({"model": RERANKER, "results": resultats, "usage": {"total_tokens": 0}}))
+
+
+def regles_memoire(d):
+    """Relecture de memoire d'Open WebUI : regles de la station ajoutees a la consigne, sans reflexion."""
+    messages = d.get("messages")
+    if not (isinstance(messages, list) and len(messages) >= 2 and isinstance(messages[0], dict)
+            and str(messages[0].get("content") or "").startswith(MARQUE_MEMOIRE)
+            and isinstance(messages[-1], dict) and isinstance(messages[-1].get("content"), str)):
+        return False
+    messages[-1]["content"] += "\n" + REGLES_MEMOIRE
+    opts = d.get("chat_template_kwargs") if isinstance(d.get("chat_template_kwargs"), dict) else {}
+    d["chat_template_kwargs"] = {**opts, "enable_thinking": False}
+    return True
 
 
 def charger(octets):

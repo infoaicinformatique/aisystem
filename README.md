@@ -1012,6 +1012,33 @@ sudo ia-n8n maj          # nouvelle version de n8n
   `https://127.0.0.1:5678/...` donné par n8n). Le service de Claude reconnaît le certificat de la station
   (`sudo ia-claude-distance activer`, puis redémarrage du service).
 
+## Mémoire de chaque utilisateur (Open WebUI)
+
+Chaque personne a sa propre mémoire : au fil des conversations, le modèle retient ce qui est utile pour la
+suite (poste, service, sites ou bâtiments suivis, projets en cours, préférences de réponse) et s'en sert
+dans les conversations suivantes. C'est la mémoire d'Open WebUI (v0.14 et suivantes), réglée par
+`ia-memoire` :
+
+- **Personnelle** : chacun ne voit que ses souvenirs, dans Réglages > Personnalisation > Mémoire, où il
+  peut les corriger, les supprimer ou couper la mémoire pour lui. On peut aussi dire au modèle « oublie
+  que… ».
+- **Que du professionnel** : la relecture qui décide quoi retenir passe par le routeur de la station, qui
+  y ajoute ses règles : jamais de mot de passe ni de code, de santé, de vie privée, d'opinion, de
+  coordonnées bancaires, ni d'information sur d'autres personnes nommées ; pas non plus le contenu des
+  documents (déjà dans la base). En cas de doute, rien n'est retenu.
+- **Modèles concernés** : « local » et « Assistant documents » (`IA_MEMOIRE_MODELES`) ; coupée pour les
+  autres (studio d'images...). Relecture après chaque question (`IA_MEMOIRE_INTERVALLE`), en tâche de fond.
+- **En service par défaut** (`IA_MEMOIRE="oui"`). Informer les utilisateurs (RGPD) : note d'usage interne.
+
+```
+sudo ia-memoire etat                       # réglages, modèles, nombre de souvenirs par personne
+sudo ia-memoire desactiver | activer       # arrêt : plus de rappel ni de nouveaux souvenirs (gardés)
+sudo ia-memoire oublier jdupont@exemple.fr        # montre ce qui serait effacé
+sudo ia-memoire oublier jdupont@exemple.fr --oui  # efface tous ses souvenirs (départ d'une personne)
+```
+
+L'administrateur ne lit pas les souvenirs des autres : il peut seulement les compter et les effacer.
+
 ## Documents (recherche dans vos fichiers)
 
 Activé par défaut. Deux services tournent sur le processeur, sans prendre de mémoire graphique au modèle, pour environ 5 Go de mémoire vive :

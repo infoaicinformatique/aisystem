@@ -1072,6 +1072,10 @@ sur la station : chaque fichier est téléchargé dans un dossier temporaire, lu
   sinon). Ce qui reste est repris la nuit suivante. **Quatre fichiers sont traités en même temps**
   (quatre travailleurs Docling sur la carte) : pendant qu'un fichier se télécharge ou s'écrit dans la base,
   les autres occupent la carte. Réglable par `IA_INDEXATION_PARALLELE` (1 à 8) dans `station.conf`.
+- **Si Docling s'arrête** en pleine passe (gros plans en mémoire) : plus aucun fichier n'est engagé, ceux en
+  cours se terminent, Docling est relancé (cinq fois au plus par nuit), puis les fichiers qui étaient en
+  cours sont relus un par un. Seul celui qui fait encore tomber Docling est noté en erreur ; les autres ne
+  perdent pas d'essai.
 - **Pas de pause** pendant une séance du studio d'images, en mode deux modèles ou avec ComfyUI : Docling
   travaille alors sur le processeur, sans toucher au modèle.
 - **Seulement ce qui change** : un fichier nouveau ou modifié (empreinte Nextcloud) est réindexé, un fichier

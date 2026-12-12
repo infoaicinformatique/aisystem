@@ -256,6 +256,14 @@ def constats(conf, etat):
     # Indexation de nuit des documents : le modele de texte est arrete expres (ia-indexation)
     if os.path.exists("/run/ia-indexation.pause"):
         sante = True
+    # Nuit d'indexation (ia-nuit) : pendant la bascule, le moteur est arrete expres. Une fois le modele
+    # de nuit annonce pret, il est surveille comme le modele de jour.
+    try:
+        with open("/run/ia-nuit.json") as f:
+            if not json.load(f).get("pret"):
+                sante = True
+    except (OSError, ValueError):
+        pass
     if not sante:
         trouves.append(("vllm", "vllm", "critique", "Le moteur d'inférence ne répond plus",
                         f"Le moteur d'inférence (vLLM ou SGLang) ne répond plus (service : {actif}). Les questions passent par le cloud "

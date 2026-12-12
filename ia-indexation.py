@@ -538,6 +538,8 @@ def sain(url, chemin="/health", delai=5):
 
 def mode_ordinaire():
     """La pause du modele n'est faite que dans la configuration ordinaire (un modele sur les cartes)."""
+    if os.path.exists(os.environ.get("IA_NUIT_ACTIF", "/run/ia-nuit.json")):
+        return "nuit d'indexation (ia-nuit) : les cartes sont reservees a Atlas"
     if service_actif("ia-studio"):
         return "seance du studio d'images en cours"
     if service_actif("vllm2"):

@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py ia-studio.py ia-base.py ia-n8n.py ia-indexation.py ia-memoire.py comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py ia-studio.py ia-base.py ia-n8n.py ia-indexation.py ia-nuit.py ia-memoire.py comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -159,6 +159,13 @@ IA_INDEXATION_COMPTE=""
 IA_INDEXATION_DOSSIER=""
 IA_INDEXATION_DEBUT="00:30"
 IA_INDEXATION_FIN="02:00"
+# Nuit d'indexation (ia-nuit) : cartes reservees a l'indexation d'Atlas, sans service de discussion : oui | non
+IA_NUIT="non"
+IA_NUIT_DEBUT="00:30"
+IA_NUIT_FIN="06:30"
+IA_NUIT_MODELE=""
+IA_NUIT_REPARTITION=""
+IA_NUIT_SEQUENCES="64"
 # Memoire de chaque utilisateur dans Open WebUI (ia-memoire) : oui | non
 IA_MEMOIRE="oui"
 IA_MEMOIRE_MODELES="local assistant-documents"
@@ -206,6 +213,11 @@ if [ "$DRY" = 0 ] && ! grep -q '^IA_INDEXATION=' /etc/ia/station.conf; then
   printf '%s\n' "# Indexation de nuit d'un dossier Nextcloud dans la base (ia-indexation) : oui | non" \
     'IA_INDEXATION="non"' 'IA_INDEXATION_URL=""' 'IA_INDEXATION_COMPTE=""' 'IA_INDEXATION_DOSSIER=""' \
     'IA_INDEXATION_DEBUT="00:30"' 'IA_INDEXATION_FIN="02:00"' >> /etc/ia/station.conf
+fi
+if [ "$DRY" = 0 ] && ! grep -q '^IA_NUIT=' /etc/ia/station.conf; then
+  printf '%s\n' "# Nuit d'indexation (ia-nuit) : cartes reservees a l'indexation d'Atlas, sans service de discussion : oui | non" \
+    'IA_NUIT="non"' 'IA_NUIT_DEBUT="00:30"' 'IA_NUIT_FIN="06:30"' 'IA_NUIT_MODELE=""' 'IA_NUIT_REPARTITION=""' \
+    'IA_NUIT_SEQUENCES="64"' >> /etc/ia/station.conf
 fi
 if [ "$DRY" = 0 ] && ! grep -q '^IA_MEMOIRE=' /etc/ia/station.conf; then
   printf '%s\n' "# Memoire de chaque utilisateur dans Open WebUI (ia-memoire) : oui | non" \
@@ -268,6 +280,11 @@ run install -m 755 /opt/ia-station/ia-studio.py /usr/local/bin/ia-studio
 run install -m 755 /opt/ia-station/ia-base.py /usr/local/bin/ia-base
 run install -m 755 /opt/ia-station/ia-n8n.py /usr/local/bin/ia-n8n
 run install -m 755 /opt/ia-station/ia-indexation.py /usr/local/bin/ia-indexation
+run install -m 755 /opt/ia-station/ia-nuit.py /usr/local/bin/ia-nuit
+# Nuit d'indexation deja active : unites reecrites (nouvelle version de l'outil)
+if [ "$DRY" = 0 ] && grep -q '^IA_NUIT="oui"' /etc/ia/station.conf; then
+  run /usr/local/bin/ia-nuit configurer >/dev/null || note "Nuit d'indexation : a verifier (sudo ia-nuit etat)"
+fi
 run install -m 755 /opt/ia-station/ia-memoire.py /usr/local/bin/ia-memoire
 run install -D -m 644 /opt/ia-station/comfyui.Dockerfile /usr/local/lib/ia/comfyui.Dockerfile
 run install -m 755 /opt/ia-station/ia-disques.py /usr/local/bin/ia-disques

@@ -86,12 +86,12 @@ def decoupe(largeur, hauteur, tuiles):
 class Detecteur:
     def __init__(self, r):
         import torch
-        from rfdetr import RFDETRMedium
+        from rfdetr import RFDETRLarge, RFDETRMedium
         self.torch, self.tuiles = torch, r["tuiles"]
         if r["materiel"] != "cpu" and not torch.cuda.is_available():
             raise RuntimeError("carte graphique demandee mais inaccessible")
         torch.set_num_threads(max(1, int(os.environ.get("IA_COMPTAGE_COEURS", "4"))))
-        self.modele = RFDETRMedium(device="cpu" if r["materiel"] == "cpu" else "cuda")
+        self.modele = (RFDETRLarge if r.get("detecteur") == "large" else RFDETRMedium)(device="cpu" if r["materiel"] == "cpu" else "cuda")
 
     def personnes(self, image):
         """Cadres (x1, y1, x2, y2, score) des personnes de l'image, sans doublon entre les tuiles."""
@@ -199,6 +199,7 @@ def tourner(r):
             ecrire(f"{DONNEES}/etat.json", json.dumps({
                 "ok": True, "date": debut, "personnes": round(statistics.median(c for _, c in recents)), "brut": compte,
                 "ms_par_image": round(1000 * statistics.median(durees)), "materiel": r["materiel"],
+                "detecteur": r.get("detecteur", "medium"),
                 "image": f"{image.shape[1]}x{image.shape[0]}"}))
             m = time.strftime("%Y-%m-%d %H:%M", time.localtime(debut))
             if m != minute:

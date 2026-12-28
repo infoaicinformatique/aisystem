@@ -912,6 +912,30 @@ sudo ia-comptage etat
 
 **Données** : les comptes par minute sont dans `/var/lib/ia/comptage/mesures.csv`. Aucune image n'est gardée en dehors de la mesure, aucune personne n'est reconnue ni suivie. Informez les personnes filmées et vérifiez vos obligations (RGPD, analyse d'impact). Ne fondez pas une jauge de sécurité réglementaire sur ce comptage.
 
+### Bascule des cartes vers le comptage
+
+Aux heures d'affluence, `ia-bascule` donne les cartes graphiques au comptage, puis remet le modèle de discussion. Le comptage utilise alors un détecteur plus grand (RF-DETR Large, Apache 2.0) sur l'image découpée en 3 × 3, pour mieux voir les personnes éloignées. Hors bascule, il continue sur le processeur. Dans la console : onglet « Comptage », carte « Cartes graphiques pour le comptage ».
+
+```bash
+sudo ia-bascule prendre --jusqua 23:30                                   # maintenant, jusqu'à 23:30
+```
+```bash
+sudo ia-bascule rendre                                                   # remettre le modèle tout de suite
+```
+```bash
+sudo ia-bascule configurer --debut 19:00 --fin 23:30 --jours ven,sam
+```
+```bash
+sudo ia-bascule activer                                                  # chaque semaine, à ces heures
+```
+
+- **Le modèle de discussion s'arrête** pendant la bascule. Si une clé cloud est configurée, le routeur envoie les questions dans le cloud pendant ce temps. Pour garder une discussion locale : `--modele <dépôt>`, un modèle déjà téléchargé qui tient dans une carte de 32 Go. Il tourne sur la première carte, le comptage sur la dernière.
+- **Avant** : la caméra est vérifiée ; si elle ne répond pas, le modèle n'est pas arrêté. **Après** : le modèle revient et doit répondre à une vraie question, sinon une alerte critique part. Son chargement prend plusieurs minutes.
+- **Nuit d'indexation** : les deux créneaux ne peuvent pas se chevaucher, l'outil le refuse. Le verrou du moteur est tenu pendant la bascule : studio, réglages et mises à jour attendent ou refusent de démarrer.
+- **Panne** : si la bascule échoue ou si son service est tué, tout est remis comme avant. Après un redémarrage de la machine, le modèle revient et le comptage reprend sur le processeur ; la bascule attend le créneau suivant.
+- **Détecteur installé avant cette version** : réinstallez-le (`sudo ia-comptage construire`), la bascule le demande.
+- **Précision** : refaites une mesure pendant une bascule. Le meilleur seuil peut différer entre les deux détecteurs (`sudo ia-bascule configurer --seuil`).
+
 Après une coupure de la caméra, les essais de reconnexion s'espacent jusqu'à 5 minutes : Hikvision verrouille un compte après plusieurs refus.
 
 ## Réglage automatique

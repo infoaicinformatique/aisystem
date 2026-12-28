@@ -1341,7 +1341,8 @@ class Console(http.server.BaseHTTPRequestHandler):
                 shutil.copyfileobj(f, self.wfile, 1024 * 1024)
             return
         if url.path == "/api/comptage":
-            return self.json(json_outil("ia-comptage", "etat", "--json", timeout=20) or {"absent": True})
+            e = json_outil("ia-comptage", "etat", "--json", timeout=20)
+            return self.json({**e, "bascule": json_outil("ia-bascule", "etat", "--json", timeout=20)} if e else {"absent": True})
         if url.path == "/api/comptage/mesures":
             try:
                 with open(f"{ETAT}/comptage/mesures.csv", "rb") as f:
@@ -2138,10 +2139,43 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.json({"erreur": erreurs or "échec"} if code else {"message": sortie}, 400 if code else 200)
         return self.json({"erreur": "action inconnue"}, 400)
 
+    def bascule(self, action, d):
+        """Cartes graphiques donnees au comptage, a la demande ou a heures fixes (ia-bascule)."""
+        hhmm = r"([01]\d|2[0-3]):[0-5]\d"
+        if action == "bascule_prendre":
+            return self.tache("comptage", "Bascule des cartes", commande("ia-bascule", "prendre", "--jusqua",
+                                                                         motif(d.get("jusqua"), hhmm, "Heure de fin")))
+        if action == "bascule_rendre":
+            etapes, message = [["rendre"]], "Le modèle de discussion revient : comptez plusieurs minutes de chargement."
+        else:
+            jours = d.get("jours") if isinstance(d.get("jours"), list) else []
+            noms = ("lun", "mar", "mer", "jeu", "ven", "sam", "dim")
+            jours = [choix(j, noms, "Jour") for j in jours]
+            if not jours:
+                raise Invalide("Choisissez au moins un jour.")
+            modele = str(d.get("modele") or "").strip() or "aucun"
+            if modele != "aucun":
+                motif(modele, r"[A-Za-z0-9][\w.-]*/[\w.-]+", "Modèle léger")
+            regler = ["configurer", "--debut", motif(d.get("debut"), hhmm, "Heure de début"), "--fin", motif(d.get("fin"), hhmm, "Heure de fin"),
+                      "--jours", "tous" if len(set(jours)) == 7 else ",".join(jours), "--modele", modele,
+                      "--tuiles", choix(d.get("tuiles"), ("1", "2", "3"), "Découpage"),
+                      "--intervalle", motif(d.get("intervalle"), r"\d{1,2}(\.\d)?", "Intervalle")]
+            actif = d.get("actif") is True
+            etapes = [regler, ["activer"]] if actif else [["desactiver"], regler]
+            message = "Bascule automatique activée." if actif else "Réglages enregistrés ; bascule automatique désactivée."
+        for args in etapes:
+            code, sortie, erreurs = lancer_outil("ia-bascule", *args, timeout=60)
+            if code:
+                return self.json({"erreur": (erreurs or sortie or "échec").removeprefix("Erreur : ")}, 400)
+        return self.json({"message": message})
+
     def comptage(self, d):
         """Comptage de personnes (ia-comptage)."""
         action = choix(d.get("action"), ("construire", "camera", "image", "zone", "regler", "demarrer", "arreter",
-                                         "echantillonner", "releve", "bilan", "effacer"), "Action")
+                                         "echantillonner", "releve", "bilan", "effacer",
+                                         "bascule_prendre", "bascule_rendre", "bascule_regler"), "Action")
+        if action.startswith("bascule_"):
+            return self.bascule(action, d)
         if action == "construire":
             return self.tache("comptage", "Préparation du comptage", commande("ia-comptage", "construire"))
         if action == "demarrer":
@@ -2751,6 +2785,28 @@ PAGE = """<!doctype html>
           <div><button class="principal">Enregistrer</button></div>
         </form>
       </div>
+      <div class="carte" id="carte-bascule">
+        <h2>Cartes graphiques pour le comptage</h2>
+        <p class="discret">Pendant les heures d'affluence, les cartes passent au comptage : détecteur plus précis et image découpée pour voir les personnes éloignées. <b>Le modèle de discussion est alors arrêté</b> (ou remplacé par un modèle léger), puis il revient tout seul ; son chargement prend plusieurs minutes. Si une clé cloud est configurée, les questions partent dans le cloud pendant ce temps.</p>
+        <dl id="etat-bascule"></dl>
+        <form id="f-bascule-prendre" class="barre">
+          <label>Jusqu'à <input name="jusqua" type="time" value="23:30" required></label>
+          <button class="principal">Donner les cartes au comptage</button>
+          <button type="button" data-comptage="bascule_rendre" data-question="Rendre les cartes au modèle de discussion maintenant ?">Rendre les cartes</button>
+        </form>
+        <h3>Automatique</h3>
+        <form id="f-bascule-regler">
+          <div class="champs">
+            <label>Début<input name="debut" type="time" required></label>
+            <label>Fin<input name="fin" type="time" required><small>Une fin plus tôt que le début : le lendemain.</small></label>
+            <label>Modèle léger (facultatif)<input name="modele" maxlength="200" placeholder="organisation/modele"><small>Vide : aucune discussion pendant la bascule. Sinon, un modèle déjà téléchargé qui tient dans une carte de 32 Go.</small></label>
+            <label>Personnes éloignées<select name="tuiles"><option value="1">Image entière</option><option value="2">Découpage 2 × 2</option><option value="3">Découpage 3 × 3</option></select></label>
+            <label>Une mesure toutes les (secondes)<input name="intervalle" type="number" min="0.2" max="60" step="0.1" required></label>
+          </div>
+          <div class="barre" id="bascule-jours"></div>
+          <div class="barre"><label class="case en-ligne"><input type="checkbox" name="actif"> Bascule automatique activée</label><button class="principal">Enregistrer</button></div>
+        </form>
+      </div>
       <div class="carte">
         <h2>Mesurer la précision</h2>
         <p class="discret">Enregistre des images pendant que le comptage tourne ; vous les comptez ensuite à la main, sans voir le résultat du détecteur. Ces images montrent des personnes : effacez-les après le bilan (sinon, elles le sont après 30 jours).</p>
@@ -3219,7 +3275,7 @@ label.en-ligne{display:flex;align-items:center;gap:8px;margin:0;font-weight:400;
 input.court{max-width:5em}
 input.moyen{max-width:11em}
 .note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
-#comptage-cadre{width:100%;height:78vh;border:1px solid var(--bord);border-radius:8px}#comptage-bilan{overflow-x:auto}
+#carte-bascule .case{display:flex;gap:6px;align-items:center}#carte-bascule .case input{flex:none;width:auto;margin:0}#comptage-cadre{width:100%;height:78vh;border:1px solid var(--bord);border-radius:8px}#comptage-bilan{overflow-x:auto}
 .liste{margin:0 0 16px;padding-left:20px;color:var(--discret)}
 a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}
 fieldset.champs{border:0;padding:0;margin:0;min-width:0}fieldset.champs legend{font-weight:600;margin-bottom:4px}a.bouton:hover{border-color:var(--accent)}a.bouton.principal{background:var(--accent);border-color:var(--accent);color:var(--accent-texte)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
@@ -4496,7 +4552,29 @@ $('#f-2fa-off').addEventListener('submit', async e => { e.preventDefault();
   catch (err) { message(err.message, true); } });
 
 // ---------------------------------------------------------------- comptage de personnes
-let saisieComptage = [], modeComptage = '', reglagesComptage = '';
+let saisieComptage = [], modeComptage = '', reglagesComptage = '', reglagesBascule = '';
+const JOURS_BASCULE = ['lun', 'mar', 'mer', 'jeu', 'ven', 'sam', 'dim'];
+for (const j of JOURS_BASCULE) {
+  const l = document.createElement('label'), c = document.createElement('input');
+  l.className = 'case en-ligne'; c.type = 'checkbox'; c.name = 'jour'; c.value = j; l.append(c, ' ' + j); $('#bascule-jours').append(l); }
+function afficherBascule(b, manque) {
+  $('#carte-bascule').hidden = !b; if (!b) return;
+  const r = b.reglages, d = b.derniere, libre = b.phase === 'repos', hm = t => (t || '').slice(11, 16);
+  dl($('#etat-bascule'), [
+    ['Cartes', {repos: 'modèle de discussion', attente: 'en attente : une autre opération occupe le moteur', depart: 'bascule en préparation…',
+      comptage: `comptage jusqu'à ${hm((b.en_cours || {}).fin)}`, retour: 'retour du modèle de discussion…'}[b.phase],
+      b.phase === 'comptage' ? 'etat-ok' : libre ? '' : 'etat-att'],
+    ['Automatique', r.actif ? `${r.debut} → ${r.fin}, ${r.jours === 'tous' ? 'tous les jours' : r.jours.replaceAll(',', ', ')}` : 'désactivée'],
+    ...(d ? [['Dernière bascule', d.modele_revenu === false ? "le modèle de discussion n'est pas revenu (journalctl -u vllm)"
+      : d.erreur ? `interrompue : ${d.erreur}` : `${d.debut.slice(0, 16)} → ${hm(d.termine)}`, d.modele_revenu === false || d.erreur ? 'etat-ko' : '']] : [])]);
+  $('#f-bascule-prendre button.principal').disabled = !libre || !!manque; $('[data-comptage=bascule_rendre]').disabled = libre || b.phase === 'retour';
+  if (JSON.stringify(r) === reglagesBascule) return;
+  reglagesBascule = JSON.stringify(r);
+  const f = $('#f-bascule-regler');
+  for (const k of ['debut', 'fin', 'tuiles', 'intervalle']) f.elements[k].value = r[k];
+  f.elements.modele.value = r.modele === 'aucun' ? '' : r.modele; f.elements.actif.checked = r.actif;
+  f.querySelectorAll('[name=jour]').forEach(c => c.checked = r.jours === 'tous' || r.jours.split(',').includes(c.value));
+}
 async function chargerComptage() {
   let c; try { c = await api('/api/comptage'); } catch { return; }
   if (c.absent) return dl($('#etat-comptage'), [['État', 'indisponible (Docker arrêté ou outil absent)', 'etat-ko']]);
@@ -4506,11 +4584,13 @@ async function chargerComptage() {
     ['Personnes dans la zone', c.ok ? c.personnes : '–', c.ok ? 'etat-ok' : ''],
     ['État', c.ok ? 'en marche' : manque || (c.marche ? c.erreur : 'arrêté'), c.ok ? 'etat-ok' : c.marche && !manque ? 'etat-ko' : 'etat-att'],
     ['Caméra', r.adresse ? `${r.adresse} · canal ${r.canal}${c.ok ? ' · ' + c.image : ''}` : 'aucune'],
-    ['Calcul', (r.materiel === 'cpu' ? 'processeur' : 'carte graphique ' + r.materiel) + (c.ok ? ` · ${c.ms_par_image} ms par image` : '')],
+    ['Calcul', ((c.ok ? c.materiel : r.materiel) === 'cpu' ? 'processeur' : 'carte graphique ' + (c.ok ? c.materiel : r.materiel)) + (c.ok ? ` · ${c.ms_par_image} ms par image` : '')],
     ['Images de mesure', `${c.echantillons} enregistrée(s), ${c.echantillons_restants} à venir`]]);
   $('#comptage-csv').hidden = !c.mesures;
+  afficherBascule(c.bascule, manque);
   $('[data-comptage=construire]').textContent = c.construit ? 'Réinstaller le détecteur' : 'Installer le détecteur';
-  $('[data-comptage=demarrer]').disabled = !!manque; $('[data-comptage=arreter]').disabled = !c.marche;
+  const prises = !!c.bascule && c.bascule.phase !== 'repos';
+  $('[data-comptage=demarrer]').disabled = !!manque || prises; $('[data-comptage=arreter]').disabled = !c.marche || prises;
   $('[data-comptage=image]').disabled = !c.construit || !r.adresse; $('[data-comptage=releve]').disabled = !c.echantillons;
   // Formulaires remplis seulement quand les reglages changent : une saisie en cours n'est jamais ecrasee
   if (JSON.stringify(r) === reglagesComptage) return;
@@ -4556,6 +4636,13 @@ for (const [id, action] of [['#f-comptage-camera', 'camera'], ['#f-comptage-regl
     const f = e.target;
     if (action === 'echantillonner' && !confirm('Lancer une nouvelle mesure ? Les images de la mesure précédente sont effacées.')) return;
     if (await actionComptage({action, ...Object.fromEntries(new FormData(f))}, f.querySelector('button')) && action === 'camera') f.mdp.value = ''; });
+$('#f-bascule-prendre').addEventListener('submit', e => { e.preventDefault();
+  if (confirm("Donner les cartes au comptage ? Le modèle de discussion s'arrête jusqu'à l'heure choisie."))
+    actionComptage({action: 'bascule_prendre', jusqua: e.target.jusqua.value}, e.target.querySelector('button')); });
+$('#f-bascule-regler').addEventListener('submit', e => { e.preventDefault();
+  const f = e.target, v = Object.fromEntries(new FormData(f)); delete v.jour;
+  actionComptage({action: 'bascule_regler', ...v, actif: f.elements.actif.checked,
+    jours: [...f.querySelectorAll('[name=jour]:checked')].map(c => c.value)}, f.querySelector('button')); });
 setInterval(() => { if (!document.hidden && !$('#app').hidden && !$('#comptage').hidden) chargerComptage(); }, 3000);
 $('[data-onglet=comptage]').addEventListener('click', chargerComptage);
 

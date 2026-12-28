@@ -12,6 +12,7 @@
                                          materiel : processeur (defaut, ne touche pas au LLM) ou numero de carte
   ia-comptage demarrer | arreter
   ia-comptage etat [--json]              nombre de personnes dans la zone, maintenant
+  ia-comptage vue [FICHIER.jpg]          image de comptage : tetes encadrees et nombre de personnes
   ia-comptage echantillonner N [--toutes S]   enregistre N images (une toutes les S secondes, 300 par defaut)
   ia-comptage verifier                   essaie la camera, sans garder l'image
   ia-comptage releve                     prepare la page ou compter ces images a la main
@@ -21,6 +22,7 @@
 Pages a ouvrir une fois connecte a la console : https://<machine>:8443/api/comptage/page?nom=zone (ou nom=releve).
 Seuls des nombres sont gardes (/var/lib/ia/comptage/mesures.csv, une ligne par minute). Les images
 n'existent que pour dessiner la zone et mesurer la precision : effacez-les ensuite (sinon : 30 jours).
+L'image de comptage est effacee des que personne ne la regarde ; un fichier telecharge reste a votre charge.
 """
 import argparse
 import base64
@@ -43,6 +45,7 @@ CARTES = os.path.join(RUN, "bascule-comptage.json")   # present pendant une basc
 IMAGE, CONTENEUR = "ia-station/comptage", "ia-comptage"
 DEFAUTS = {"seuil": 0.4, "tuiles": 1, "intervalle": 1.0, "materiel": "cpu"}
 GARDE_IMAGES_J = 30
+VUE, VUE_DEMANDEE = os.path.join(DONNEES, "vue.jpg"), os.path.join(DONNEES, "vue-demandee")
 
 
 class Erreur(Exception):
@@ -97,14 +100,20 @@ def options_conteneur(r, fichier=REGLAGES):
                  "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility,video"] if r["materiel"] != "cpu" else [])
 
 
+def version_image():
+    """None : detecteur absent ; sinon son numero (LABEL ia.comptage ; 0 : tres ancien)."""
+    p = docker("image", "inspect", "-f", '{{index .Config.Labels "ia.comptage"}}', IMAGE)
+    return None if p.returncode else int(p.stdout) if p.stdout.strip().isdigit() else 0
+
+
 def exiger_image():
-    if docker("image", "inspect", IMAGE).returncode:
+    if version_image() is None:
         raise Erreur("Conteneur absent : sudo ia-comptage construire")
 
 
 def exiger_image_cartes():
     exiger_image()
-    if docker("image", "inspect", "-f", '{{index .Config.Labels "ia.comptage"}}', IMAGE).stdout.strip() != "3":
+    if version_image() < 3:
         raise Erreur("Le detecteur installe est trop ancien pour les cartes : reinstallez-le (sudo ia-comptage construire).")
 
 
@@ -271,9 +280,44 @@ def demarrer(_):
     raise Erreur("Pas encore de resultat : " + (e.get("erreur") or "le detecteur ne demarre pas") + f" (docker logs {CONTENEUR})")
 
 
+def vue(a):
+    """Image de comptage : le moteur ne la dessine que si elle est demandee."""
+    if not en_marche():
+        raise Erreur("Le comptage est arrete : sudo ia-comptage demarrer")
+    if version_image() < 4:
+        raise Erreur("Le detecteur installe ne sait pas encadrer les tetes : reinstallez-le (sudo ia-comptage construire), "
+                     "puis relancez le comptage.")
+    debut = time.time()
+    ecrire(VUE_DEMANDEE, "")
+    while time.time() < debut + 60:
+        try:
+            if os.path.getmtime(VUE) > debut:
+                with open(VUE, "rb") as f:
+                    contenu = f.read()
+                fd = os.open(a.fichier, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(contenu)
+                if os.environ.get("SUDO_UID", "").isdigit() and os.environ.get("SUDO_GID", "").isdigit():
+                    os.chown(a.fichier, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
+                print(f"Image enregistree : {a.fichier}. Elle montre des personnes : effacez-la apres usage.")
+                return
+        except FileNotFoundError:
+            pass
+        os.utime(VUE_DEMANDEE)
+        time.sleep(0.5)
+    raise Erreur(f"Pas d'image : la camera repond-elle ? (sudo ia-comptage etat ; docker logs {CONTENEUR})")
+
+
+def oublier_vue():
+    for f in (VUE, VUE_DEMANDEE):
+        if os.path.exists(f):
+            os.remove(f)
+
+
 def arreter(_):
     refuser_bascule()
     docker("rm", "-f", CONTENEUR)
+    oublier_vue()
     print("Comptage arrete.")
 
 
@@ -286,7 +330,8 @@ def etat(a):
     e["echantillons_restants"] = lire_json(f"{DONNEES}/echantillonnage.json").get("restants", 0)
     if a.json:   # pour la console ; jamais le mot de passe de la camera
         r = {**DEFAUTS, **lire_json(REGLAGES)}
-        e.update(marche=marche, construit=docker("image", "inspect", IMAGE).returncode == 0, zone=bool(r.get("zone")),
+        version = version_image()
+        e.update(marche=marche, construit=version is not None, vue=(version or 0) >= 4, zone=bool(r.get("zone")),
                  reglages={c: r.get(c) for c in (*DEFAUTS, "adresse", "utilisateur", "canal", "port")},
                  mesures=os.path.exists(f"{DONNEES}/mesures.csv"))
         print(json.dumps(e))
@@ -363,6 +408,9 @@ def purger():
     for f in glob.glob(f"{ECHANTILLONS}/*") + glob.glob(f"{DONNEES}/page-*.html"):
         if time.time() - os.path.getmtime(f) > GARDE_IMAGES_J * 86400:
             os.remove(f)
+    # Image de comptage : effacee par le moteur ; ici s'il a ete coupe entre-temps
+    if os.path.exists(VUE) and time.time() - os.path.getmtime(VUE) > 120:
+        os.remove(VUE)
 
 
 def main():
@@ -378,6 +426,7 @@ def main():
     c.add_argument("--seuil", type=float); c.add_argument("--tuiles", type=int, choices=(1, 2, 3))
     c.add_argument("--intervalle", type=float); c.add_argument("--materiel", choices=("cpu", "0", "1"))
     c = s.add_parser("etat"); c.set_defaults(f=etat); c.add_argument("--json", action="store_true")
+    c = s.add_parser("vue"); c.set_defaults(f=vue); c.add_argument("fichier", nargs="?", default="comptage.jpg")
     c = s.add_parser("echantillonner"); c.set_defaults(f=echantillonner)
     c.add_argument("nombre", type=int); c.add_argument("--toutes", type=int, default=300)
     c = s.add_parser("bilan"); c.set_defaults(f=bilan); c.add_argument("comptes")

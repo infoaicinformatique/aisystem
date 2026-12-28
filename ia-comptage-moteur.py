@@ -7,6 +7,7 @@
 Une personne est dans la zone si le bas de son cadre (ses pieds) est dans le polygone. Aucune
 reconnaissance ni suivi des personnes : seuls des nombres sont gardes, sauf pendant une mesure de
 precision (« ia-comptage echantillonner »), ou des images sont enregistrees pour un comptage a la main.
+L'image de comptage (tetes encadrees) n'est dessinee que si quelqu'un la regarde, puis elle est effacee.
 """
 import collections
 import csv
@@ -28,11 +29,18 @@ DONNEES = os.environ.get("IA_COMPTAGE_DONNEES", "/donnees")
 PERSONNE = 1              # classe « person » de RF-DETR (numerotation COCO d'origine)
 SEUIL_BAS = 0.2           # detections gardees dans les echantillons, pour comparer d'autres seuils
 IMAGE_PERIMEE_S = 10      # image plus ancienne : la camera ne repond plus, on ne compte pas
+VUE, VUE_DEMANDEE = f"{DONNEES}/vue.jpg", f"{DONNEES}/vue-demandee"   # image de comptage, et date de la derniere demande
+VUE_S, VUE_OUBLIEE_S = 3, 15   # une image toutes les 3 s au plus ; effacee 15 s apres la derniere demande
 
 
 def lire_reglages():
     with open(REGLAGES, encoding="utf-8") as f:
-        return {"seuil": 0.4, "tuiles": 1, "intervalle": 1.0, "materiel": "cpu", **json.load(f)}
+        r = {"seuil": 0.4, "tuiles": 1, "intervalle": 1.0, "materiel": "cpu", **json.load(f)}
+    # Point clique tout pres d'un bord : ramene au bord, sinon une personne coupee par le bas de l'image
+    # (pieds invisibles, donc cadre arrete au bord) serait hors de la zone
+    if r.get("zone"):
+        r["zone"] = [[0.0 if v < 0.03 else 1.0 if v > 0.97 else v for v in p] for p in r["zone"]]
+    return r
 
 
 def ecrire(chemin, texte):
@@ -166,10 +174,126 @@ class Detecteur:
 
 
 def dans_zone(cadres, zone, largeur, hauteur):
-    """Scores des personnes dont les pieds sont dans la zone (polygone en fractions de l'image)."""
+    """Cadres des personnes dont les pieds sont dans la zone (polygone en fractions de l'image)."""
     polygone = np.array([[x * largeur, y * hauteur] for x, y in zone], dtype=np.float32)
-    return sorted((round(s, 3) for x1, _, x2, y2, s in cadres
-                   if cv2.pointPolygonTest(polygone, ((x1 + x2) / 2, min(y2, hauteur - 1)), False) >= 0), reverse=True)
+    return [c for c in cadres
+            if cv2.pointPolygonTest(polygone, ((c[0] + c[2]) / 2, min(c[3], hauteur - 1)), False) >= 0]
+
+
+def tete(cadre, points, scores):
+    """Cadre de la tete, d'apres les points du corps (numerotation COCO : 0-4 nez, yeux, oreilles ;
+    5-6 epaules ; 11-12 hanches). Tete non reperee : estimee en haut du corps."""
+    x1, y1, x2, y2 = cadre[:4]
+    l, h = x2 - x1, y2 - y1
+    vus = [i for i in range(5) if points is not None and scores[i] > 2]
+    if len(vus) < 2:
+        c = min(l, max(h / 7, min(l * 0.45, h / 3)))
+        return (x1 + x2 - c) / 2, y1, (x1 + x2 + c) / 2, min(y2, y1 + 1.2 * c)
+    cx, cy = points[vus].mean(0)
+    tailles = [1.7 * np.ptp(points[vus][:, 0])]
+    if min(scores[5:7]) > 2:
+        tailles.append(0.62 * np.hypot(*(points[5] - points[6])))
+        if min(scores[11:13]) > 2:   # de profil, les epaules se confondent : longueur du buste
+            tailles.append(0.42 * np.hypot(*((points[5] + points[6] - points[11] - points[12]) / 2)))
+    if len(tailles) == 1:
+        tailles.append(h / 8)
+    c = max(6, min(max(tailles), l, 0.9 * h))
+    return max(x1, cx - c / 2), max(y1 - 0.05 * c, cy - 0.72 * c), min(x2, cx + c / 2), min(y2, cy + 0.62 * c)
+
+
+class Tetes:
+    """Repere la tete de chaque personne deja detectee (Keypoint R-CNN de torchvision, licence BSD).
+    Charge a la premiere image demandee : le comptage seul n'en a pas besoin."""
+
+    def __init__(self, r):
+        import torch
+        from torchvision.models.detection import KeypointRCNN_ResNet50_FPN_Weights, keypointrcnn_resnet50_fpn
+        self.torch, self.materiel = torch, "cpu" if r["materiel"] == "cpu" else "cuda"
+        self.modele = keypointrcnn_resnet50_fpn(weights=KeypointRCNN_ResNet50_FPN_Weights.DEFAULT, progress=False)
+        self.modele.eval().to(self.materiel)
+
+    def cadres(self, image, personnes):
+        from torchvision.models.detection.roi_heads import keypointrcnn_inference
+        if not personnes:
+            return []
+        m, torch = self.modele, self.torch
+        with torch.inference_mode():
+            x = torch.from_numpy(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)).to(self.materiel).permute(2, 0, 1).float() / 255
+            reduite, _ = m.transform([x])
+            (h, l), tetes = reduite.image_sizes[0], m.roi_heads
+            echelle = torch.tensor([l / x.shape[2], h / x.shape[1]] * 2, device=self.materiel)
+            cadres = [torch.tensor([p[:4] for p in personnes], device=self.materiel) * echelle]
+            zones = tetes.keypoint_roi_pool(m.backbone(reduite.tensors), cadres, reduite.image_sizes)
+            points, scores = keypointrcnn_inference(tetes.keypoint_predictor(tetes.keypoint_head(zones)), cadres)
+            points, scores = (points[0][:, :, :2] / echelle[:2]).cpu().numpy(), scores[0].cpu().numpy()
+        return [tete(p, points[i], scores[i]) for i, p in enumerate(personnes)]
+
+
+def dessiner(image, comptes, tetes, zone, date):
+    """Image de comptage : zone, tetes encadrees (vert : comptee ; gris : hors de la zone), compteur en haut a gauche."""
+    hauteur, largeur = image.shape[:2]
+    e = min(1.0, 1920 / largeur)
+    copie = cv2.resize(image, None, fx=e, fy=e, interpolation=cv2.INTER_AREA) if e < 1 else image.copy()
+    hauteur, largeur = copie.shape[:2]
+    u = max(largeur, hauteur) / 1000
+    trait = max(2, round(2.5 * u))
+    points = np.array([[int(x * largeur), int(y * hauteur)] for x, y in zone], dtype=np.int32)
+    cv2.polylines(copie, [points], True, (0, 220, 255), max(1, trait // 2), cv2.LINE_AA)
+    for compte, t in sorted(zip(comptes, tetes), key=lambda c: c[0]):   # les comptees par-dessus
+        a, b, c, d = (round(v * e) for v in t)
+        epais = trait if compte else max(1, trait // 2)
+        cv2.rectangle(copie, (a, b), (c, d), (0, 60, 0) if compte else (40, 40, 40), epais + 2)
+        cv2.rectangle(copie, (a, b), (c, d), (60, 230, 60) if compte else (200, 200, 200), epais)
+    n = sum(comptes)
+    nombre, legende, heure = str(n), "personnes" if n > 1 else "personne", time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(date))
+    police, blanc = cv2.FONT_HERSHEY_DUPLEX, (255, 255, 255)
+    (ln, hn), _ = cv2.getTextSize(nombre, police, 2.2 * u, max(1, round(3 * u)))
+    droite = max(cv2.getTextSize(t, police, k * u, 1)[0][0] for t, k in ((legende, 0.9), (heure, 0.5)))
+    m = round(14 * u)
+    x2, y2 = m * 4 + ln + droite, m * 3 + hn
+    copie[m:y2, m:x2] = (copie[m:y2, m:x2] * 0.25).astype(np.uint8)
+    cv2.putText(copie, nombre, (2 * m, 2 * m + hn), police, 2.2 * u, (60, 230, 60), max(1, round(3 * u)), cv2.LINE_AA)
+    cv2.putText(copie, legende, (3 * m + ln, 2 * m + round(22 * u)), police, 0.9 * u, blanc, max(1, round(1.3 * u)), cv2.LINE_AA)
+    cv2.putText(copie, heure, (3 * m + ln, 2 * m + hn), police, 0.5 * u, blanc, max(1, round(0.8 * u)), cv2.LINE_AA)
+    return copie
+
+
+class Vue:
+    """Image de comptage, seulement tant que quelqu'un la demande."""
+
+    def __init__(self, r):
+        self.r, self.tetes, self.derniere = r, None, 0
+
+    def demandee(self):
+        try:
+            return time.time() - os.path.getmtime(VUE_DEMANDEE) < VUE_OUBLIEE_S
+        except OSError:
+            return False
+
+    def suivre(self, image, cadres, comptees, date):
+        if not self.demandee():
+            if os.path.exists(VUE):
+                os.remove(VUE)
+            return
+        if image is None or time.time() - self.derniere < VUE_S:
+            return
+        self.derniere = time.time()
+        try:
+            cadres = [c for c in cadres if round(c[4], 3) >= self.r["seuil"]]
+            try:
+                self.tetes = self.tetes or Tetes(self.r)
+                tetes = self.tetes.cadres(image, cadres)
+            except Exception as e:   # memoire de la carte pleine... : position estimee
+                print(f"Reperage des tetes : {type(e).__name__}", file=sys.stderr, flush=True)
+                tetes = [tete(c, None, None) for c in cadres]
+            comptes = [c in comptees for c in cadres]
+            ok, jpg = cv2.imencode(".jpg", dessiner(image, comptes, tetes, self.r["zone"], date), [cv2.IMWRITE_JPEG_QUALITY, 88])
+            with open(VUE + ".tmp", "wb") as f:
+                f.write(jpg.tobytes())
+            os.utime(VUE + ".tmp", (date, date))   # date de l'image, reprise dans le nom du fichier telecharge
+            os.replace(VUE + ".tmp", VUE)
+        except Exception as e:   # l'image ne doit jamais arreter le comptage
+            print(f"Image de comptage : {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
 
 def echantillonner(image, scores, seuil, zone, etat_ech):
@@ -228,7 +352,7 @@ def noter_minute(minute, valeurs):
 def tourner(r):
     camera = Camera(r)
     camera.start()
-    detecteur = Detecteur(r)
+    detecteur, vue_image = Detecteur(r), Vue(r)
     recents = collections.deque()      # (date, compte) des 10 dernieres secondes
     minute, valeurs, durees, vue = None, [], collections.deque(maxlen=30), 0
     while True:
@@ -236,11 +360,14 @@ def tourner(r):
         image, date = camera.derniere()
         if image is None:
             recents.clear()
+            vue_image.suivre(None, [], [], 0)
             ecrire(f"{DONNEES}/etat.json", json.dumps({"ok": False, "date": debut, "erreur": "la camera n'envoie plus d'image",
                                                       "derniere_image": date or None}))
         elif date > vue:
             vue = date
-            scores = dans_zone(detecteur.personnes(image), r["zone"], image.shape[1], image.shape[0])
+            cadres = detecteur.personnes(image)
+            comptees = dans_zone(cadres, r["zone"], image.shape[1], image.shape[0])
+            scores = sorted((round(c[4], 3) for c in comptees), reverse=True)
             compte = sum(s >= r["seuil"] for s in scores)
             durees.append(time.time() - debut)
             recents.append((debut, compte))
@@ -262,6 +389,7 @@ def tourner(r):
             if ech.get("restants", 0) > 0 and debut >= ech.get("prochain", 0):
                 ech["prochain"] = debut + ech["intervalle"]
                 echantillonner(image, scores, r["seuil"], r["zone"], ech)
+            vue_image.suivre(image, cadres, comptees, date)
         time.sleep(max(0.05, r["intervalle"] - (time.time() - debut)))
 
 

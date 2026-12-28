@@ -1340,6 +1340,23 @@ class Console(http.server.BaseHTTPRequestHandler):
             with open(chemin, "rb") as f:
                 shutil.copyfileobj(f, self.wfile, 1024 * 1024)
             return
+        if url.path == "/api/comptage/page":
+            # Pages preparees par « ia-comptage image » et « ia-comptage releve » (images de la camera)
+            try:
+                with open(f"{ETAT}/comptage/page-{choix((q.get('nom') or [''])[0], ('zone', 'releve'), 'Page')}.html", "rb") as f:
+                    contenu = f.read()
+            except (OSError, Invalide):
+                return self.json({"erreur": "page absente : lancez d'abord « sudo ia-comptage image » ou « sudo ia-comptage releve »"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(contenu)))
+            self.send_header("Cache-Control", "no-store")
+            # Page isolee (sandbox) : ses scripts n'ont acces ni a la session ni aux autres adresses de la console
+            self.send_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; img-src data:; "
+                             "script-src 'unsafe-inline'; style-src 'unsafe-inline'")
+            self.end_headers()
+            self.wfile.write(contenu)
+            return
         if url.path == "/api/vpn/conf":
             nom = (q.get("nom") or [""])[0]
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", nom):

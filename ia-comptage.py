@@ -13,6 +13,7 @@
   ia-comptage demarrer | arreter
   ia-comptage etat [--json]              nombre de personnes dans la zone, maintenant
   ia-comptage echantillonner N [--toutes S]   enregistre N images (une toutes les S secondes, 300 par defaut)
+  ia-comptage verifier                   essaie la camera, sans garder l'image
   ia-comptage releve                     prepare la page ou compter ces images a la main
   ia-comptage bilan 3,5,-,4...           compare vos comptes a ceux du detecteur (commande donnee par la page)
   ia-comptage effacer                    efface les images enregistrees
@@ -37,6 +38,8 @@ DONNEES = os.path.join(os.environ.get("IA_ETAT_DIR", "/var/lib/ia"), "comptage")
 LIB = os.environ.get("IA_LIB_DIR", "/usr/local/lib/ia")
 REGLAGES = os.path.join(ETC, "comptage.json")
 ECHANTILLONS = os.path.join(DONNEES, "echantillons")
+RUN = os.environ.get("IA_RUN_DIR", "/run/ia")
+CARTES = os.path.join(RUN, "bascule-comptage.json")   # present pendant une bascule des cartes (ia-bascule)
 IMAGE, CONTENEUR = "ia-station/comptage", "ia-comptage"
 DEFAUTS = {"seuil": 0.4, "tuiles": 1, "intervalle": 1.0, "materiel": "cpu"}
 GARDE_IMAGES_J = 30
@@ -78,11 +81,16 @@ def en_marche():
     return docker("inspect", "-f", "{{.State.Running}}", CONTENEUR).stdout.strip() == "true"
 
 
-def options_conteneur(r):
+def refuser_bascule():
+    if os.path.exists(CARTES):
+        raise Erreur("Les cartes sont donnees au comptage : rendez-les d'abord (sudo ia-bascule rendre).")
+
+
+def options_conteneur(r, fichier=REGLAGES):
     # Root sans aucun privilege dans le conteneur : lit les reglages (600) sans les ouvrir aux autres comptes.
     # Le mot de passe de la camera n'est ni en argument ni en variable (visibles par « docker inspect »).
     o = ["--network", "host", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp",
-         "--cpus", "4", "--memory", "6g", "-v", f"{REGLAGES}:/reglages.json:ro", "-v", f"{DONNEES}:/donnees",
+         "--cpus", "4", "--memory", "6g" if r["materiel"] == "cpu" else "12g", "-v", f"{fichier}:/reglages.json:ro", "-v", f"{DONNEES}:/donnees",
          "-v", "/etc/localtime:/etc/localtime:ro"]
     return o + (["--gpus", f"device={r['materiel']}"] if r["materiel"] != "cpu" else [])
 
@@ -90,6 +98,12 @@ def options_conteneur(r):
 def exiger_image():
     if docker("image", "inspect", IMAGE).returncode:
         raise Erreur("Conteneur absent : sudo ia-comptage construire")
+
+
+def exiger_grand_detecteur():
+    exiger_image()
+    if docker("image", "inspect", "-f", '{{index .Config.Labels "ia.comptage"}}', IMAGE).stdout.strip() != "2":
+        raise Erreur("Detecteur installe avant la bascule des cartes : reinstallez-le (sudo ia-comptage construire).")
 
 
 def construire(_):
@@ -102,6 +116,7 @@ def construire(_):
 
 
 def camera(a):
+    refuser_bascule()
     if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", a.adresse):
         raise Erreur("Adresse invalide : adresse IP ou nom, sans http://")
     if not 1 <= a.port <= 65535 or not 101 <= a.canal <= 99999:
@@ -158,18 +173,33 @@ def b64(chemin):
         return base64.b64encode(f.read()).decode()
 
 
-def image(_):
+def capturer():
+    """Prend une image (image.jpg) ; renvoie sa taille."""
     r = reglages()
-    exiger_image()
     p = docker("run", "--rm", *options_conteneur({**r, "materiel": "cpu"}), IMAGE, "image", timeout=120)
     if p.returncode:
         if "401" in p.stderr:
             raise Erreur("La camera refuse l'utilisateur ou le mot de passe. Corrigez-les avant de reessayer : "
                          "Hikvision verrouille le compte apres plusieurs refus.")
         raise Erreur((p.stderr.strip().splitlines() or ["Echec."])[-1])
+    return p.stdout.strip()
+
+
+def verifier(_):
+    """Avant une bascule : le comptage est pret et la camera repond."""
+    reglages(zone=True)
+    exiger_grand_detecteur()
+    taille = capturer()
+    os.remove(f"{DONNEES}/image.jpg")
+    print(f"Camera prete ({taille}).")
+
+
+def image(_):
+    exiger_image()
+    taille = capturer()
     ecrire(f"{DONNEES}/page-zone.html", PAGE_ZONE.replace("@@IMAGE@@", b64(f"{DONNEES}/image.jpg")))
     os.remove(f"{DONNEES}/image.jpg")
-    print(f"Image recue ({p.stdout.strip()}). Connectez-vous a la console puis ouvrez :\n"
+    print(f"Image recue ({taille}). Connectez-vous a la console puis ouvrez :\n"
           f"  https://{os.uname().nodename}:8443/api/comptage/page?nom=zone")
 
 
@@ -206,13 +236,19 @@ def appliquer(texte):
 
 
 def demarrer(_):
-    r = reglages(zone=True)
+    r, fichier, relance = reglages(zone=True), REGLAGES, "unless-stopped"
     exiger_image()
+    if os.path.exists(CARTES):
+        # Bascule : reglages propres aux cartes, dans /run. Pas de relance par Docker, qui remettrait ce conteneur
+        # en route avec la machine, en concurrence avec le modele de texte ; ia-bascule le surveille
+        r.update(lire_json(CARTES))
+        fichier, relance = os.path.join(RUN, "comptage-cartes.json"), "no"
+        ecrire(fichier, json.dumps(r))
     docker("rm", "-f", CONTENEUR)
     if os.path.exists(f"{DONNEES}/etat.json"):
         os.remove(f"{DONNEES}/etat.json")
-    p = docker("run", "-d", "--name", CONTENEUR, "--restart", "unless-stopped", "--log-opt", "max-size=10m",
-               *options_conteneur(r), IMAGE)
+    p = docker("run", "-d", "--name", CONTENEUR, "--restart", relance, "--log-opt", "max-size=10m",
+               *options_conteneur(r, fichier), IMAGE)
     if p.returncode:
         raise Erreur(p.stderr.strip())
     fin = time.time() + 90
@@ -226,6 +262,7 @@ def demarrer(_):
 
 
 def arreter(_):
+    refuser_bascule()
     docker("rm", "-f", CONTENEUR)
     print("Comptage arrete.")
 
@@ -321,7 +358,7 @@ def purger():
 def main():
     p = argparse.ArgumentParser(prog="ia-comptage", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="commande", required=True)
-    for f in (construire, image, demarrer, arreter, releve, effacer):
+    for f in (construire, image, verifier, demarrer, arreter, releve, effacer):
         s.add_parser(f.__name__).set_defaults(f=f)
     c = s.add_parser("camera"); c.set_defaults(f=camera)
     c.add_argument("adresse"); c.add_argument("utilisateur")

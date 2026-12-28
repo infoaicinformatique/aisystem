@@ -300,6 +300,14 @@ def constats(conf, etat):
                 sante = True
     except (OSError, ValueError):
         pass
+    # Bascule comptage (ia-bascule) : modele arrete ou en changement. Un modele leger annonce pret reste surveille.
+    try:
+        with open("/run/ia-bascule.json") as f:
+            bascule = json.load(f)
+    except (OSError, ValueError):
+        bascule = None
+    if bascule and (not bascule.get("pret") or bascule.get("modele") == "aucun"):
+        sante = True
     if not sante:
         trouves.append(("vllm", "vllm", "critique", "Le moteur d'inférence ne répond plus",
                         f"Le moteur d'inférence (vLLM ou SGLang) ne répond plus (service : {actif}). Les questions passent par le cloud "
@@ -319,7 +327,7 @@ def constats(conf, etat):
         noms = {"second": ("vllm2", "Le second modèle"), "embeddings": ("ia-embeddings", "Le service d'embeddings (documents)"),
                 "reranker": ("ia-reranker", "Le reranker (documents)"), "voix": ("ia-voix", "Le service de voix")}
         for cle, (unite, libelle) in noms.items():
-            if services.get(cle) not in ("injoignable", "erreur"):
+            if services.get(cle) not in ("injoignable", "erreur") or (cle == "second" and bascule):
                 continue
             # Demarrage recent (modele en cours de telechargement ou de chargement) : pas d'alerte
             if cle == "second":

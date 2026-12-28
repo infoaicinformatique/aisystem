@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py ia-studio.py ia-base.py ia-n8n.py ia-indexation.py ia-nuit.py ia-memoire.py ia-comptage.py ia-comptage-moteur.py comptage.Dockerfile comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py ia-studio.py ia-base.py ia-n8n.py ia-indexation.py ia-nuit.py ia-memoire.py ia-comptage.py ia-bascule.py ia-comptage-moteur.py comptage.Dockerfile comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -288,6 +288,38 @@ fi
 run install -m 755 /opt/ia-station/ia-memoire.py /usr/local/bin/ia-memoire
 run install -D -m 644 /opt/ia-station/comfyui.Dockerfile /usr/local/lib/ia/comfyui.Dockerfile
 run install -m 755 /opt/ia-station/ia-comptage.py /usr/local/bin/ia-comptage
+run install -m 755 /opt/ia-station/ia-bascule.py /usr/local/bin/ia-bascule
+# Bascule des cartes vers le comptage : jamais active au demarrage. ExecStopPost remet le modele de discussion
+# dans tous les cas ; la reprise remet le comptage ordinaire si la machine a redemarre pendant une bascule.
+ecrire /etc/systemd/system/ia-bascule.service <<'EOF'
+[Unit]
+Description=IA-Station : cartes graphiques donnees au comptage de personnes
+# Pas de After=vllm.service : ExecStopPost relance vllm, qui attendrait alors la fin de cet arret (blocage)
+After=docker.service
+
+[Service]
+ExecStart=/usr/local/bin/ia-bascule veiller
+ExecStopPost=/usr/local/bin/ia-bascule retablir
+KillMode=mixed
+RuntimeMaxSec=25h
+TimeoutStopSec=95min
+EOF
+ecrire /etc/systemd/system/ia-bascule-reprise.service <<'EOF'
+[Unit]
+Description=IA-Station : fin d'une bascule comptage interrompue par un redemarrage
+After=docker.service vllm.service
+ConditionPathExists=/var/lib/ia/bascule-avant.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ia-bascule retablir --demarrage
+TimeoutStartSec=95min
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl daemon-reload
+run systemctl enable ia-bascule-reprise.service
 run install -D -m 644 /opt/ia-station/ia-comptage-moteur.py /usr/local/lib/ia/ia-comptage-moteur.py
 run install -D -m 644 /opt/ia-station/comptage.Dockerfile /usr/local/lib/ia/comptage.Dockerfile
 # Images de mesure du comptage oubliees : effacees apres 30 jours, meme si l'outil n'est plus utilise

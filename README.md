@@ -883,7 +883,7 @@ sudo ia-combinaisons appliquer qwen3.6-35b-a3b-nvfp4-images
 
 Compte les personnes présentes dans une zone avec **une caméra Hikvision** (ou une voie d'enregistreur), pour mesurer la précision avant d'aller plus loin. Un détecteur (RF-DETR, licence Apache 2.0) compte ; le modèle de texte n'intervient pas. Par défaut, tout tourne **sur le processeur** (4 cœurs au plus) : les cartes graphiques et le modèle ne sont pas touchés.
 
-**Dans la console**, onglet « Comptage » : installez le détecteur, enregistrez la caméra, prenez une image et dessinez la zone au sol, puis démarrez. Le nombre de personnes s'actualise toutes les 3 secondes. Le même onglet sert à mesurer la précision, à régler le détecteur et à télécharger les mesures (CSV).
+**Dans la console**, onglet « Comptage » : installez le détecteur, enregistrez la caméra, prenez une image et dessinez la zone au sol, puis démarrez. Le nombre de personnes s'actualise toutes les 3 secondes. « Voir l'image » affiche la caméra, actualisée toutes les 3 secondes, avec la tête de chaque personne encadrée (vert : comptée ; gris : hors de la zone) et le nombre de personnes en haut à gauche ; « Télécharger l'image » enregistre l'image affichée. Le même onglet sert à mesurer la précision, à régler le détecteur et à télécharger les mesures (CSV).
 
 **En terminal**, les mêmes étapes :
 
@@ -905,12 +905,17 @@ sudo ia-comptage demarrer
 ```bash
 sudo ia-comptage etat
 ```
+```bash
+sudo ia-comptage vue comptage.jpg
+```
+
+La dernière commande enregistre l'image de comptage. Un détecteur installé avant cette fonction est à réinstaller une fois (`sudo ia-comptage construire`, puis `demarrer`).
 
 **Mesurer la précision** : `sudo ia-comptage echantillonner 100 --toutes 300` enregistre 100 images en un peu plus de 8 heures. `sudo ia-comptage releve` prépare une page pour compter à la main, sans voir le résultat du détecteur. La commande qu'elle affiche (`ia-comptage bilan …`) donne l'erreur moyenne, le biais par affluence et le meilleur seuil. Effacez ensuite les images : `sudo ia-comptage effacer` (sinon, elles le sont après 30 jours).
 
 **Réglages** (`sudo ia-comptage regler`) : `--tuiles 2` découpe l'image pour mieux voir les personnes éloignées (5 fois plus de calcul) ; `--materiel 0` ou `1` utilise une carte graphique, s'il y reste de la mémoire (le moteur de texte en réserve presque toute la place : baissez d'abord sa part).
 
-**Données** : les comptes par minute sont dans `/var/lib/ia/comptage/mesures.csv`. Aucune image n'est gardée en dehors de la mesure, aucune personne n'est reconnue ni suivie. Informez les personnes filmées et vérifiez vos obligations (RGPD, analyse d'impact). Ne fondez pas une jauge de sécurité réglementaire sur ce comptage.
+**Données** : les comptes par minute sont dans `/var/lib/ia/comptage/mesures.csv`. Aucune image n'est gardée en dehors de la mesure : l'image de comptage n'est dessinée que pendant que quelqu'un la regarde, puis effacée (une image téléchargée reste à votre charge). Aucune personne n'est reconnue ni suivie. Informez les personnes filmées et vérifiez vos obligations (RGPD, analyse d'impact). Ne fondez pas une jauge de sécurité réglementaire sur ce comptage.
 
 ### Bascule des cartes vers le comptage
 

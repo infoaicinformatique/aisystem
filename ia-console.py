@@ -1351,6 +1351,20 @@ class Console(http.server.BaseHTTPRequestHandler):
                 return self.json({"erreur": "aucune mesure"}, 404)
             return self.envoyer(200, contenu.decode("utf-8", "replace"), "text/csv; charset=utf-8",
                                 [("Content-Disposition", 'attachment; filename="comptage.csv"')])
+        if url.path == "/api/comptage/vue":
+            # Image de comptage : le moteur ne la dessine que tant qu'elle est demandee (fichier « vue-demandee »)
+            dossier, date, contenu = f"{ETAT}/comptage", 0, b""
+            try:
+                with open(f"{dossier}/vue-demandee", "w"):
+                    os.utime(f"{dossier}/vue-demandee")
+                with open(f"{dossier}/vue.jpg", "rb") as f:
+                    date, contenu = os.fstat(f.fileno()).st_mtime, f.read()
+            except OSError:
+                pass
+            if time.time() - date > 30:   # pas encore dessinee, ou camera muette
+                return self.envoyer(204, b"")
+            return self.envoyer(200, contenu, "image/jpeg",
+                                [("X-Date", time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(date)))])
         if url.path == "/api/comptage/page":
             # Pages preparees par « ia-comptage image » et « ia-comptage releve » (images de la camera)
             try:
@@ -2749,14 +2763,22 @@ PAGE = """<!doctype html>
     <section id="comptage" class="onglet" hidden>
       <div class="carte">
         <h2>Comptage de personnes <small>(prototype : une caméra, une zone)</small></h2>
-        <p class="discret">Compte les personnes présentes dans une zone filmée par une caméra Hikvision. Calcul sur le processeur par défaut : le modèle de texte n'est pas touché. Seuls des nombres sont gardés. Informez les personnes filmées (RGPD), et ne fondez pas une jauge de sécurité sur ce comptage.</p>
+        <p class="discret">Compte les personnes présentes dans une zone filmée par une caméra Hikvision. Calcul sur le processeur par défaut : le modèle de texte n'est pas touché. Seuls des nombres sont gardés ; l'image de comptage n'existe que pendant que vous la regardez. Informez les personnes filmées (RGPD), et ne fondez pas une jauge de sécurité sur ce comptage.</p>
         <dl id="etat-comptage"></dl>
         <div class="boutons">
           <button type="button" data-comptage="construire">Installer le détecteur</button>
           <button type="button" data-comptage="demarrer" class="principal">Démarrer</button>
           <button type="button" data-comptage="arreter">Arrêter</button>
+          <button type="button" id="comptage-voir" disabled>Voir l'image</button>
           <a class="bouton" id="comptage-csv" href="/api/comptage/mesures" hidden>Télécharger les mesures (CSV)</a>
         </div>
+      </div>
+      <div class="carte" id="comptage-vue" hidden>
+        <h2>Image du comptage</h2>
+        <p id="comptage-vue-info"></p>
+        <img id="comptage-image" alt="Image de la caméra, têtes encadrées et nombre de personnes" hidden>
+        <p class="discret">Cadre vert : personne comptée. Cadre gris : personne hors de la zone jaune. Le nombre est celui de cette image ; celui du tableau est lissé sur 10 secondes.</p>
+        <div class="boutons"><button type="button" id="comptage-telecharger" class="principal" disabled>Télécharger l'image</button><button type="button" id="comptage-vue-fermer">Fermer</button></div>
       </div>
       <div class="carte">
         <h2>Caméra et zone</h2>
@@ -3275,7 +3297,7 @@ label.en-ligne{display:flex;align-items:center;gap:8px;margin:0;font-weight:400;
 input.court{max-width:5em}
 input.moyen{max-width:11em}
 .note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
-#carte-bascule .case{display:flex;gap:6px;align-items:center}#carte-bascule .case input{flex:none;width:auto;margin:0}#comptage-cadre{width:100%;height:78vh;border:1px solid var(--bord);border-radius:8px}#comptage-bilan{overflow-x:auto}
+#carte-bascule .case{display:flex;gap:6px;align-items:center}#carte-bascule .case input{flex:none;width:auto;margin:0}#comptage-cadre{width:100%;height:78vh;border:1px solid var(--bord);border-radius:8px}#comptage-bilan{overflow-x:auto}#comptage-image{width:100%;height:auto;border-radius:8px}
 .liste{margin:0 0 16px;padding-left:20px;color:var(--discret)}
 a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}
 fieldset.champs{border:0;padding:0;margin:0;min-width:0}fieldset.champs legend{font-weight:600;margin-bottom:4px}a.bouton:hover{border-color:var(--accent)}a.bouton.principal{background:var(--accent);border-color:var(--accent);color:var(--accent-texte)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
@@ -4588,6 +4610,10 @@ async function chargerComptage() {
       + (c.ok ? c.decodage === 'carte' ? ' (vidéo et détection)' : ' (détection ; vidéo décodée par le processeur)' : '')) + (c.ok ? ` · ${c.ms_par_image} ms par image` : '')],
     ['Images de mesure', `${c.echantillons} enregistrée(s), ${c.echantillons_restants} à venir`]]);
   $('#comptage-csv').hidden = !c.mesures;
+  const ancien = c.construit && !c.vue;
+  $('#comptage-voir').disabled = !c.ok || ancien;
+  $('#comptage-voir').title = ancien ? "Réinstallez le détecteur, puis relancez le comptage, pour voir l'image" : '';
+  etatVue = c.ok ? '' : 'Comptage indisponible : ' + (c.erreur || 'arrêté') + '.';
   afficherBascule(c.bascule, manque);
   $('[data-comptage=construire]').textContent = c.construit ? 'Réinstaller le détecteur' : 'Installer le détecteur';
   const prises = !!c.bascule && c.bascule.phase !== 'repos';
@@ -4608,6 +4634,38 @@ async function actionComptage(corps, bouton) {
   } catch (err) { message(err.message, true); }
   finally { if (bouton) bouton.disabled = false; chargerComptage(); }
 }
+// Image de comptage : redemandee toutes les 3 s tant qu'elle est affichee ; on telecharge exactement l'image vue
+let etatVue = '', imageVue = null, minuteurVue = 0;
+async function chargerVue() {
+  clearTimeout(minuteurVue);
+  const carte = $('#comptage-vue');
+  if (carte.hidden) return;
+  if (!document.hidden && !$('#app').hidden && !$('#comptage').hidden) try {
+    const r = await fetch('/api/comptage/vue', {credentials: 'same-origin', headers: {'X-IA-Console': '1'}});
+    if (r.status === 401) { fermerVue(); return afficherConnexion(); }
+    let texte = etatVue || (imageVue ? 'Image figée : la suivante tarde.' : 'Préparation de la première image…');
+    if (r.status === 200) {
+      const image = {contenu: await r.blob(), date: r.headers.get('X-Date')}, l = new FileReader();
+      await new Promise((ok, ko) => { l.onload = ok; l.onerror = ko; l.readAsDataURL(image.contenu); });
+      if (carte.hidden) return;
+      imageVue = image; $('#comptage-image').src = l.result;
+      $('#comptage-image').hidden = $('#comptage-telecharger').disabled = false; texte = etatVue;
+    }
+    $('#comptage-vue-info').textContent = texte;
+  } catch { $('#comptage-vue-info').textContent = 'La console ne répond pas.'; }
+  clearTimeout(minuteurVue); minuteurVue = setTimeout(chargerVue, 3000);
+}
+function fermerVue() {
+  clearTimeout(minuteurVue); imageVue = null; $('#comptage-image').removeAttribute('src');
+  $('#comptage-vue').hidden = $('#comptage-image').hidden = $('#comptage-telecharger').disabled = true;
+}
+$('#comptage-voir').addEventListener('click', () => {
+  $('#comptage-vue').hidden = false; $('#comptage-vue').scrollIntoView({behavior: 'smooth'}); chargerVue(); });
+$('#comptage-vue-fermer').addEventListener('click', fermerVue);
+$('#comptage-telecharger').addEventListener('click', () => {
+  if (!imageVue) return;
+  const a = document.createElement('a'), url = URL.createObjectURL(imageVue.contenu);
+  a.href = url; a.download = `comptage-${imageVue.date}.jpg`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 10000); });
 function ouvrirPageComptage(mode) {
   modeComptage = mode; saisieComptage = [];
   $('#comptage-page-titre').textContent = mode === 'zone' ? 'Dessiner la zone' : 'Compter à la main';

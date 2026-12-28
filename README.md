@@ -883,6 +883,10 @@ sudo ia-combinaisons appliquer qwen3.6-35b-a3b-nvfp4-images
 
 Compte les personnes présentes dans une zone avec **une caméra Hikvision** (ou une voie d'enregistreur), pour mesurer la précision avant d'aller plus loin. Un détecteur (RF-DETR, licence Apache 2.0) compte ; le modèle de texte n'intervient pas. Par défaut, tout tourne **sur le processeur** (4 cœurs au plus) : les cartes graphiques et le modèle ne sont pas touchés.
 
+**Dans la console**, onglet « Comptage » : installez le détecteur, enregistrez la caméra, prenez une image et dessinez la zone au sol, puis démarrez. Le nombre de personnes s'actualise toutes les 3 secondes. Le même onglet sert à mesurer la précision, à régler le détecteur et à télécharger les mesures (CSV).
+
+**En terminal**, les mêmes étapes :
+
 ```bash
 sudo ia-comptage construire
 ```

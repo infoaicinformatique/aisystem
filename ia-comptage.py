@@ -74,6 +74,10 @@ def docker(*args, **k):
     return subprocess.run(["docker", *args], capture_output=True, text=True, **k)
 
 
+def en_marche():
+    return docker("inspect", "-f", "{{.State.Running}}", CONTENEUR).stdout.strip() == "true"
+
+
 def options_conteneur(r):
     # Root sans aucun privilege dans le conteneur : lit les reglages (600) sans les ouvrir aux autres comptes.
     # Le mot de passe de la camera n'est ni en argument ni en variable (visibles par « docker inspect »).
@@ -110,23 +114,30 @@ def camera(a):
         r.pop("zone", None)   # autre vue : l'ancienne zone n'a plus de sens
     r.update(adresse=a.adresse, utilisateur=a.utilisateur, mot_de_passe=mdp, canal=a.canal, port=a.port)
     ecrire(REGLAGES, json.dumps(r))
+    if en_marche():   # le conteneur garde les anciens reglages : a relancer une fois la zone verifiee
+        docker("rm", "-f", CONTENEUR)
+        print("Comptage arrete (camera modifiee).")
     print("Camera enregistree. Ensuite : sudo ia-comptage image")
 
 
 STYLE = """<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <style>body{font:16px system-ui;margin:20px auto;max-width:1200px;padding:0 16px;background:#14161b;color:#eee}
 img,canvas{max-width:100%;display:block;margin:12px 0}button,input{font:inherit;padding:8px 14px;margin-right:8px}
-code{display:block;background:#000;padding:12px;margin:12px 0;word-break:break-all;user-select:all}</style>"""
+code{display:block;background:#000;padding:12px;margin:12px 0;word-break:break-all;user-select:all}</style>
+<script>// Dans la console, la page est dans un cadre isole : elle transmet la saisie au lieu d'afficher une commande
+const CADRE=parent!==window,dire=v=>CADRE&&parent.postMessage({comptage:v},'*');
+addEventListener('DOMContentLoaded',()=>{if(CADRE)document.querySelectorAll('.ssh,h1').forEach(e=>e.hidden=true)});</script>"""
 
 PAGE_ZONE = STYLE + """<title>Zone de comptage</title><h1>Dessiner la zone</h1>
 <p>Cliquez les coins de la zone <b>au sol</b>, dans l'ordre (3 au moins). Une personne compte si ses pieds sont dedans.</p>
 <canvas id="c"></canvas><button id="a">Annuler le dernier point</button><button id="r">Recommencer</button>
-<p>Puis lancez cette commande sur la station (ssh) :</p><code id="k">-</code>
+<div class="ssh"><p>Puis lancez cette commande sur la station (ssh) :</p><code id="k">-</code></div>
 <script>const i=new Image(),c=document.getElementById('c'),x=c.getContext('2d');let p=[];
 function d(){x.drawImage(i,0,0);x.lineWidth=Math.max(3,c.width/500);x.strokeStyle='#ff0';x.fillStyle='rgba(255,255,0,.2)';
 x.beginPath();p.forEach(([a,b],n)=>x[n?'lineTo':'moveTo'](a*c.width,b*c.height));x.closePath();x.fill();x.stroke();
 x.fillStyle='#ff0';p.forEach(([a,b])=>{x.beginPath();x.arc(a*c.width,b*c.height,x.lineWidth*2,0,7);x.fill()});
-document.getElementById('k').textContent=p.length<3?'(encore '+(3-p.length)+' point(s))':'sudo ia-comptage zone '+p.map(q=>q.map(v=>v.toFixed(4)).join(',')).join(' ')}
+const z=p.map(q=>q.map(v=>v.toFixed(4)).join(','));dire(z);
+document.getElementById('k').textContent=p.length<3?'(encore '+(3-p.length)+' point(s))':'sudo ia-comptage zone '+z.join(' ')}
 i.onload=()=>{c.width=i.width;c.height=i.height;d()};i.src='data:image/jpeg;base64,@@IMAGE@@';
 c.onclick=e=>{const r=c.getBoundingClientRect();p.push([(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height]);d()};
 document.getElementById('a').onclick=()=>{p.pop();d()};document.getElementById('r').onclick=()=>{p=[];d()};</script>"""
@@ -134,10 +145,10 @@ document.getElementById('a').onclick=()=>{p.pop();d()};document.getElementById('
 PAGE_RELEVE = STYLE + """<title>Comptage a la main</title><h1>Compter a la main</h1>
 <p>Comptez les personnes dont les pieds sont dans la zone jaune, puis Entr&eacute;e. Laissez vide si l'image est inexploitable.</p>
 <p><b id="n"></b></p><img id="i"><button id="p">Pr&eacute;c&eacute;dente</button><input id="v" type="number" min="0" max="9999" autofocus>
-<button id="s">Suivante</button><p>Une fois fini, lancez cette commande sur la station (ssh) :</p><code id="k"></code>
+<button id="s">Suivante</button><div class="ssh"><p>Une fois fini, lancez cette commande sur la station (ssh) :</p><code id="k"></code></div>
 <script>const T=@@IMAGES@@,R=T.map(()=>'-');let n=0;const g=q=>document.getElementById(q);
 function m(){g('i').src='data:image/jpeg;base64,'+T[n];g('n').textContent='Image '+(n+1)+' sur '+T.length;g('v').value=R[n]==='-'?'':R[n];g('v').focus();
-g('k').textContent='sudo ia-comptage bilan '+R.join(',')}
+g('k').textContent='sudo ia-comptage bilan '+R.join(',');dire(R)}
 function o(e){const v=g('v').value.trim();R[n]=/^\\d+$/.test(v)?v:'-';n=Math.min(T.length-1,Math.max(0,n+e));m()}
 g('s').onclick=()=>o(1);g('p').onclick=()=>o(-1);g('v').onkeydown=e=>{if(e.key==='Enter')o(1)};m();</script>"""
 
@@ -188,7 +199,7 @@ def regler(a):
 
 def appliquer(texte):
     print(texte)
-    if docker("inspect", "-f", "{{.State.Running}}", CONTENEUR).stdout.strip() == "true":
+    if en_marche():
         demarrer(None)
     else:
         print("Ensuite : sudo ia-comptage demarrer")
@@ -221,12 +232,16 @@ def arreter(_):
 
 def etat(a):
     e = lire_json(f"{DONNEES}/etat.json")
-    marche = docker("inspect", "-f", "{{.State.Running}}", CONTENEUR).stdout.strip() == "true"
+    marche = en_marche()
     if not marche or not e or time.time() - e["date"] > 120:
         e = {"ok": False, "erreur": "arrete" if not marche else "pas de resultat recent"}
     e["echantillons"] = len(glob.glob(f"{ECHANTILLONS}/*.json"))
     e["echantillons_restants"] = lire_json(f"{DONNEES}/echantillonnage.json").get("restants", 0)
-    if a.json:
+    if a.json:   # pour la console ; jamais le mot de passe de la camera
+        r = {**DEFAUTS, **lire_json(REGLAGES)}
+        e.update(marche=marche, construit=docker("image", "inspect", IMAGE).returncode == 0, zone=bool(r.get("zone")),
+                 reglages={c: r.get(c) for c in (*DEFAUTS, "adresse", "utilisateur", "canal", "port")},
+                 mesures=os.path.exists(f"{DONNEES}/mesures.csv"))
         print(json.dumps(e))
         return
     print(f"{e['personnes']} personne(s) dans la zone ({e['ms_par_image']} ms par image, {e['image']}, {e['materiel']})." if e["ok"]

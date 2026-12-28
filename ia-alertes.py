@@ -10,7 +10,8 @@
 Surveille : vLLM qui ne repond plus, carte graphique absente ou trop chaude, disque presque plein ou
 en mauvaise sante (SMART : usure, reserve, erreurs, temperature),
 service d'IA-Station en echec, mise a jour de vLLM ratee, recette en echec, mises a jour du noyau
-et du pilote en attente, redemarrage necessaire depuis longtemps.
+et du pilote en attente, redemarrage necessaire depuis longtemps, connexion de Claude (prise en main
+a distance) expiree ou bientot expiree.
 Un probleme est signale quand il apparait (apres un delai de confirmation pour certains), rappele
 s'il dure, et son retour a la normale est annonce.
 
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from datetime import datetime
 from email.message import EmailMessage
 
 ETC = os.environ.get("IA_ETC", "/etc/ia")
@@ -59,8 +61,10 @@ REGLES = {
     "smart_hausse": (0, 24 * HEURE),
     "smart_info": (0, 30 * 24 * HEURE),  # usure a 80 %, anciennes erreurs stables : rappel mensuel
     "certificat": (0, 24 * HEURE),       # certificat HTTPS reconnu bientot expire (renouvellement rate)
+    "claude": (10 * 60, 24 * HEURE),     # prise en main a distance : connexion expiree (le temps d'une reconnexion)
+    "claude_bientot": (0, 24 * HEURE),
 }
-SANS_RETOUR = {"noyau", "redemarrage", "onduleur_batterie", "smart_hausse"}   # leur disparition n'est pas annoncee
+SANS_RETOUR = {"noyau", "redemarrage", "onduleur_batterie", "smart_hausse", "claude_bientot"}   # leur disparition n'est pas annoncee
 UNITES = re.compile(r"^(vllm|nginx|docker|containerd|ia-[\w@.-]+)\.(service|timer|socket)$")
 UNITES_IGNOREES = {"ia-maj-vllm.service"}   # signalee par son propre etat, plus parlant
 
@@ -226,6 +230,38 @@ def envoyer(titre, texte, gravite="alerte", conf=None, etat=None, webhooks=True)
 
 # ================================================================ verifications
 
+def constats_claude(etat, maintenant):
+    """Prise en main a distance activee, mais connexion au compte claude.ai expiree, absente ou bientot finie."""
+    if lire_conf(f"{ETC}/station.conf").get("IA_CLAUDE_DISTANCE") != "oui":
+        etat.pop("claude", None)
+        return []
+    vu = etat.get("claude") or {}
+    # Relu toutes les 30 minutes ; a chaque passage tant qu'il y a un probleme, pour annoncer vite le retour
+    if vu.get("compte") != "ok" or maintenant - vu.get("verifie", 0) >= 30 * 60:
+        _, sortie = executer([f"{BIN}/ia-claude-distance", "etat", "--json"], 60)
+        try:
+            lu = json.loads(sortie or "{}")
+        except ValueError:
+            lu = {}
+        if lu.get("compte") in ("ok", "expire", "absent"):   # reponse inexploitable : on garde le dernier etat connu
+            vu = etat["claude"] = {"compte": lu["compte"], "fin": lu.get("fin") or "", "verifie": maintenant}
+    commandes = ("Console, onglet Sécurité & alertes, « Reconnecter le compte » ; ou dans un terminal (ssh) : "
+                 "« sudo ia-claude-distance connecter », puis « sudo ia-claude-distance activer ».")
+    if vu.get("compte") in ("expire", "absent"):
+        return [("claude", "claude", "alerte",
+                 "Connexion de Claude expirée" if vu["compte"] == "expire" else "Claude n'est plus connecté",
+                 "La prise en main à distance ne fonctionne plus : il faut se reconnecter au compte claude.ai. " + commandes)]
+    try:
+        fin = datetime.fromisoformat(vu.get("fin", "").replace("Z", "+00:00"))
+    except ValueError:
+        return []
+    if fin.timestamp() - maintenant < 3 * 24 * HEURE:
+        return [("claude_bientot", "claude_bientot", "info", "Connexion de Claude bientôt expirée",
+                 f"La connexion au compte claude.ai prend fin au plus tard le {fin.astimezone():%d/%m/%Y à %H:%M}. Pour ne pas perdre "
+                 "la prise en main à distance, reconnectez-vous avant. " + commandes)]
+    return []
+
+
 def constats(conf, etat):
     """Liste des problemes en cours : (id, type, gravite, titre, texte)."""
     trouves = []
@@ -386,6 +422,9 @@ def constats(conf, etat):
             trouves.append(("certificat", "certificat", "alerte", f"Certificat HTTPS de {domaine} bientôt expiré",
                             f"Le certificat reconnu de {domaine} expire dans moins de 10 jours : le renouvellement automatique a échoué. "
                             "Console, onglet Sécurité & alertes, « Renouveler maintenant », ou « sudo ia-certificat renouveler »."))
+
+    # Prise en main a distance par Claude
+    trouves += constats_claude(etat, maintenant)
 
     # Services d'IA-Station en echec
     _, sortie = executer(["systemctl", "list-units", "--failed", "--plain", "--no-legend"], 10)

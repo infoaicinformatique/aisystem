@@ -6,7 +6,7 @@
   ia-bascule prendre --jusqua HH:MM      donne les cartes au comptage maintenant, jusqu'a cette heure
   ia-bascule rendre                      remet le modele de discussion tout de suite
   ia-bascule configurer [--debut HH:MM] [--fin HH:MM] [--jours tous|lun,mar,...] [--modele DEPOT|aucun]
-                        [--detecteur large|medium] [--tuiles 1|2|3] [--intervalle S] [--seuil 0.4]
+                        [--detecteur large|medium|dfine] [--tuiles 1|2|3] [--intervalle S] [--seuil 0.4]
   ia-bascule activer | desactiver        bascule automatique aux heures et jours configures
   ia-bascule veiller | retablir          (service ia-bascule) prend les cartes et les garde | rend tout
 
@@ -174,8 +174,8 @@ def verifier_reglages(r):
         raise Erreur("Jours : tous, ou une liste parmi " + ",".join(JOURS))
     if r["modele"] != "aucun" and not re.fullmatch(r"[A-Za-z0-9][\w.-]*/[\w.-]+", r["modele"]):
         raise Erreur("Modele : aucun, ou un depot Hugging Face (organisation/modele)")
-    if r["detecteur"] not in ("large", "medium") or r["tuiles"] not in ("1", "2", "3"):
-        raise Erreur("Detecteur : large ou medium ; tuiles : 1, 2 ou 3")
+    if r["detecteur"] not in ("large", "medium", "dfine") or r["tuiles"] not in ("1", "2", "3"):
+        raise Erreur("Detecteur : large, medium ou dfine (D-FINE X) ; tuiles : 1, 2 ou 3")
     try:
         if not 0.2 <= float(r["intervalle"]) <= 60 or (r["seuil"] and not 0.2 <= float(r["seuil"]) <= 0.95):
             raise ValueError
@@ -308,7 +308,7 @@ def attendre_fin(fin):
 def prendre_les_cartes(r, fin, verifie):
     verifier_reglages(r)
     if not verifie:
-        outil("ia-comptage", "verifier", check=True, timeout=150)   # camera muette : le modele n'est pas arrete
+        outil("ia-comptage", "verifier", "--detecteur", r["detecteur"], check=True, timeout=150)   # camera muette : le modele n'est pas arrete
     nombre = len(cartes())
     if not nombre or (nombre < 2 and r["modele"] != "aucun"):
         raise Erreur("garder un modele de discussion demande deux cartes" if nombre else "aucune carte graphique")
@@ -426,7 +426,7 @@ def prendre(a):
         fin += datetime.timedelta(days=1)
     refuser_nuit(maintenant, fin)
     print("Verification de la camera...", flush=True)
-    outil("ia-comptage", "verifier", check=True, timeout=150)
+    outil("ia-comptage", "verifier", "--detecteur", reglages()["detecteur"], check=True, timeout=150)
     ecrire_json(DEMANDE, {"fin": fin.timestamp(), "verifie": True})
     executer("systemctl", "reset-failed", "ia-bascule")
     executer("systemctl", "start", "ia-bascule", check=True)
@@ -460,6 +460,8 @@ WantedBy=timers.target
 
 def configurer(a):
     r, valeurs = reglages(), {}
+    if a.detecteur and a.seuil is None and (a.detecteur == "dfine") != (r["detecteur"] == "dfine"):
+        a.seuil = ""   # les deux familles ne notent pas de la meme facon : retour au seuil conseille (ia-comptage)
     for cle in ("debut", "fin", "jours", "modele", "detecteur", "tuiles", "intervalle", "seuil"):
         v = getattr(a, cle)
         if v is not None:

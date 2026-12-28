@@ -2188,6 +2188,8 @@ class Console(http.server.BaseHTTPRequestHandler):
                       "--jours", "tous" if len(set(jours)) == 7 else ",".join(jours), "--modele", modele,
                       "--tuiles", choix(d.get("tuiles"), ("1", "2", "3"), "Découpage"),
                       "--intervalle", motif(d.get("intervalle"), r"\d{1,2}(\.\d)?", "Intervalle")]
+            if d.get("detecteur"):
+                regler += ["--detecteur", choix(d["detecteur"], ("medium", "large", "dfine"), "Détecteur")]
             actif = d.get("actif") is True
             etapes = [regler, ["activer"]] if actif else [["desactiver"], regler]
             message = "Bascule automatique activée." if actif else "Réglages enregistrés ; bascule automatique désactivée."
@@ -2228,6 +2230,8 @@ class Console(http.server.BaseHTTPRequestHandler):
                     "--tuiles", choix(d.get("tuiles"), ("1", "2", "3"), "Découpage"),
                     "--intervalle", motif(d.get("intervalle"), r"\d{1,2}(\.\d)?", "Intervalle"),
                     "--materiel", choix(d.get("materiel"), ("cpu", "0", "1"), "Calcul")]
+            if d.get("detecteur"):   # absent d'une page ouverte avant la mise a jour
+                args += ["--detecteur", choix(d["detecteur"], ("medium", "large", "dfine"), "Détecteur")]
         elif action == "echantillonner":
             args = [str(entier(d.get("nombre"), 1, 500, "Nombre d'images")), "--toutes", str(entier(d.get("toutes"), 1, 86400, "Intervalle"))]
         elif action == "bilan":
@@ -2869,6 +2873,7 @@ PAGE = """<!doctype html>
       <div class="carte">
         <h2>Réglages</h2>
         <form id="f-comptage-reglages" class="champs">
+          <label>Détecteur<select name="detecteur"><option value="medium">RF-DETR Medium (rapide)</option><option value="large">RF-DETR Large</option><option value="dfine">D-FINE X (le plus lent)</option></select><small>En changer remet le seuil conseillé pour lui. « Comparer » (plus bas) dit lequel se trompe le moins sur vos images.</small></label>
           <label>Seuil de détection<input name="seuil" type="number" min="0.2" max="0.95" step="0.05" required><small>Plus bas : moins d'oublis, plus de fausses détections. Le bilan propose la meilleure valeur.</small></label>
           <label>Personnes éloignées<select name="tuiles"><option value="1">Image entière (rapide)</option><option value="2">Découpage 2 × 2 (5 fois plus de calcul)</option><option value="3">Découpage 3 × 3 (10 fois plus de calcul)</option></select></label>
           <label>Une mesure toutes les (secondes)<input name="intervalle" type="number" min="0.2" max="60" step="0.1" required></label>
@@ -2891,6 +2896,7 @@ PAGE = """<!doctype html>
             <label>Début<input name="debut" type="time" required></label>
             <label>Fin<input name="fin" type="time" required><small>Une fin plus tôt que le début : le lendemain.</small></label>
             <label>Modèle léger (facultatif)<input name="modele" maxlength="200" placeholder="organisation/modele"><small>Vide : aucune discussion pendant la bascule. Sinon, un modèle déjà téléchargé qui tient dans une carte de 32 Go.</small></label>
+            <label>Détecteur<select name="detecteur"><option value="medium">RF-DETR Medium (rapide)</option><option value="large">RF-DETR Large</option><option value="dfine">D-FINE X (le plus lent)</option></select></label>
             <label>Personnes éloignées<select name="tuiles"><option value="1">Image entière</option><option value="2">Découpage 2 × 2</option><option value="3">Découpage 3 × 3</option></select></label>
             <label>Une mesure toutes les (secondes)<input name="intervalle" type="number" min="0.2" max="60" step="0.1" required></label>
           </div>
@@ -2910,7 +2916,7 @@ PAGE = """<!doctype html>
           <button type="button" data-comptage="effacer" class="danger" data-question="Effacer les images de mesure ?">Effacer les images</button></div>
         <pre id="comptage-bilan" hidden></pre>
         <h3>Comparer deux détecteurs</h3>
-        <p class="discret">Passe les images que vous avez comptées dans RF-DETR Large et D-FINE X, puis dit lequel se trompe le moins. Le comptage en service n'est pas modifié. <span id="comptage-comparer-manque"></span></p>
+        <p class="discret">Passe les images que vous avez comptées dans RF-DETR Large et D-FINE X, puis dit lequel se trompe le moins. Le comptage en service n'est pas modifié : choisissez ensuite le détecteur dans les réglages. <span id="comptage-comparer-manque"></span></p>
         <div class="boutons"><button type="button" data-comptage="comparer" data-question="Lancer la comparaison ? Sur le processeur, elle peut durer une heure ou plus pour 100 images, et les autres opérations de la console attendent sa fin.">Comparer RF-DETR Large et D-FINE X</button></div>
       </div>
     </section>
@@ -4669,10 +4675,13 @@ function afficherBascule(b, manque) {
   if (JSON.stringify(r) === reglagesBascule) return;
   reglagesBascule = JSON.stringify(r);
   const f = $('#f-bascule-regler');
-  for (const k of ['debut', 'fin', 'tuiles', 'intervalle']) f.elements[k].value = r[k];
+  for (const k of ['debut', 'fin', 'detecteur', 'tuiles', 'intervalle']) f.elements[k].value = r[k];
   f.elements.modele.value = r.modele === 'aucun' ? '' : r.modele; f.elements.actif.checked = r.actif;
   f.querySelectorAll('[name=jour]').forEach(c => c.checked = r.jours === 'tous' || r.jours.split(',').includes(c.value));
 }
+const NOMS_DETECTEURS = {medium: 'RF-DETR Medium', large: 'RF-DETR Large', dfine: 'D-FINE X'};
+$('#f-comptage-reglages').elements.detecteur.addEventListener('change', e => {
+  e.target.form.elements.seuil.value = e.target.value === 'dfine' ? 0.6 : 0.4; });   // seuils conseilles, comme ia-comptage
 async function chargerComptage() {
   let c; try { c = await api('/api/comptage'); } catch { return; }
   if (c.absent) return dl($('#etat-comptage'), [['État', 'indisponible (Docker arrêté ou outil absent)', 'etat-ko']]);
@@ -4684,6 +4693,7 @@ async function chargerComptage() {
     ['Caméra', r.adresse ? `${r.adresse} · canal ${r.canal}${c.ok ? ' · ' + c.image : ''}` : 'aucune'],
     ['Calcul', ((c.ok ? c.materiel : r.materiel) === 'cpu' ? 'processeur' : 'carte graphique ' + (c.ok ? c.materiel : r.materiel)
       + (c.ok ? c.decodage === 'carte' ? ' (vidéo et détection)' : ' (détection ; vidéo décodée par le processeur)' : '')) + (c.ok ? ` · ${c.ms_par_image} ms par image` : '')],
+    ['Détecteur', NOMS_DETECTEURS[(c.ok && c.detecteur) || r.detecteur] || '–'],
     ['Images de mesure', `${c.echantillons} enregistrée(s), ${c.echantillons_restants} à venir`]]);
   $('#comptage-csv').hidden = !c.mesures;
   const ancien = c.construit && !c.vue;

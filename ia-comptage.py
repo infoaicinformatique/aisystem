@@ -7,7 +7,9 @@
                                          flux principal ; 102 = flux secondaire ; 201 = camera 2 d'un enregistreur
   ia-comptage image                      prend une image et prepare la page ou dessiner la zone
   ia-comptage zone X,Y X,Y X,Y...        zone a compter (commande donnee toute faite par cette page)
-  ia-comptage regler [--seuil 0.4] [--tuiles 1|2|3] [--intervalle 1] [--materiel cpu|0|1]
+  ia-comptage regler [--detecteur medium|large|dfine] [--seuil 0.4] [--tuiles 1|2|3] [--intervalle 1] [--materiel cpu|0|1]
+                                         detecteur : RF-DETR Medium (defaut), RF-DETR Large ou D-FINE X, plus lents ;
+                                         sans --seuil, changer de detecteur remet le seuil conseille pour lui ;
                                          tuiles : decoupe l'image pour voir les personnes eloignees (plus lent) ;
                                          materiel : processeur (defaut, ne touche pas au LLM) ou numero de carte
   ia-comptage demarrer | arreter
@@ -46,7 +48,10 @@ ECHANTILLONS = os.path.join(DONNEES, "echantillons")
 RUN = os.environ.get("IA_RUN_DIR", "/run/ia")
 CARTES = os.path.join(RUN, "bascule-comptage.json")   # present pendant une bascule des cartes (ia-bascule)
 IMAGE, CONTENEUR, COMPARAISON = "ia-station/comptage", "ia-comptage", "ia-comptage-comparaison"
-DEFAUTS = {"seuil": 0.4, "tuiles": 1, "intervalle": 1.0, "materiel": "cpu"}
+DEFAUTS = {"detecteur": "medium", "seuil": 0.4, "tuiles": 1, "intervalle": 1.0, "materiel": "cpu"}
+DETECTEURS = {"medium": "RF-DETR Medium", "large": "RF-DETR Large", "dfine": "D-FINE X"}
+# Chaque famille note ses detections a sa facon : au seuil de RF-DETR, D-FINE X compterait beaucoup trop de monde
+SEUILS_CONSEILLES = {"medium": 0.4, "large": 0.4, "dfine": 0.6}
 GARDE_IMAGES_J = 30
 VUE, VUE_DEMANDEE = os.path.join(DONNEES, "vue.jpg"), os.path.join(DONNEES, "vue-demandee")
 
@@ -77,6 +82,15 @@ def reglages(zone=False):
     if zone and not r.get("zone"):
         raise Erreur("Aucune zone : sudo ia-comptage image, puis dessinez-la.")
     return r
+
+
+def avec_cartes(r):
+    """Reglages pendant une bascule des cartes. Sans seuil propre a la bascule : celui du comptage ordinaire,
+    sauf si les deux detecteurs ne notent pas de la meme facon."""
+    c = lire_json(CARTES)
+    if c and "seuil" not in c and SEUILS_CONSEILLES[c["detecteur"]] != SEUILS_CONSEILLES[r["detecteur"]]:
+        c["seuil"] = SEUILS_CONSEILLES[c["detecteur"]]
+    return {**r, **c}
 
 
 def docker(*args, **k):
@@ -118,6 +132,11 @@ def exiger_image_cartes():
     exiger_image()
     if version_image() < 3:
         raise Erreur("Le detecteur installe est trop ancien pour les cartes : reinstallez-le (sudo ia-comptage construire).")
+
+
+def exiger_detecteur(detecteur):
+    if detecteur == "dfine" and version_image() < 5:
+        raise Erreur("Le detecteur installe ne contient pas D-FINE X : reinstallez-le (sudo ia-comptage construire).")
 
 
 def construire(_):
@@ -201,10 +220,11 @@ def capturer():
     return p.stdout.strip()
 
 
-def verifier(_):
+def verifier(a):
     """Avant une bascule : le comptage est pret et la camera repond."""
     reglages(zone=True)
     exiger_image_cartes()
+    exiger_detecteur(a.detecteur)
     taille = capturer()
     os.remove(f"{DONNEES}/image.jpg")
     print(f"Camera prete ({taille}).")
@@ -234,6 +254,10 @@ def zone(a):
 
 def regler(a):
     r = reglages()
+    if a.detecteur == "dfine" and version_image() is not None:
+        exiger_detecteur(a.detecteur)
+    if a.detecteur and a.seuil is None and SEUILS_CONSEILLES[a.detecteur] != SEUILS_CONSEILLES[r["detecteur"]]:
+        a.seuil = SEUILS_CONSEILLES[a.detecteur]
     for cle in DEFAUTS:
         if getattr(a, cle) is not None:
             r[cle] = getattr(a, cle)
@@ -252,9 +276,10 @@ def appliquer(texte):
 
 
 def materiel(e):
+    nom = DETECTEURS.get(e.get("detecteur"), "RF-DETR")
     if e["materiel"] == "cpu":
-        return "processeur"
-    return f"carte {e['materiel']}, video decodee par " + ("la carte" if e.get("decodage") == "carte" else "le processeur")
+        return f"{nom}, processeur"
+    return f"{nom}, carte {e['materiel']}, video decodee par " + ("la carte" if e.get("decodage") == "carte" else "le processeur")
 
 
 def demarrer(_):
@@ -262,10 +287,11 @@ def demarrer(_):
     if os.path.exists(CARTES):
         # Bascule : reglages propres aux cartes, dans /run. Pas de relance par Docker, qui remettrait ce conteneur
         # en route avec la machine, en concurrence avec le modele de texte ; ia-bascule le surveille
-        r.update(lire_json(CARTES))
+        r = avec_cartes(r)
         fichier, relance = os.path.join(RUN, "comptage-cartes.json"), "no"
         ecrire(fichier, json.dumps(r))
     exiger_image() if r["materiel"] == "cpu" else exiger_image_cartes()
+    exiger_detecteur(r["detecteur"])
     docker("rm", "-f", CONTENEUR)
     if os.path.exists(f"{DONNEES}/etat.json"):
         os.remove(f"{DONNEES}/etat.json")
@@ -391,11 +417,10 @@ def comparer(_):
     if not verite:
         raise Erreur("Comptez d'abord les images a la main (ia-comptage releve, puis bilan).")
     exiger_image()
-    if version_image() < 5:
-        raise Erreur("Le detecteur installe ne contient pas D-FINE X : reinstallez-le (sudo ia-comptage construire).")
+    exiger_detecteur("dfine")
     # Sur la carte du comptage s'il en a une (reglage ou bascule), sinon sur le processeur
     fichier = os.path.join(RUN, "comptage-comparaison.json")
-    r.update(lire_json(CARTES))
+    r = avec_cartes(r)
     os.makedirs(RUN, exist_ok=True)
     ecrire(fichier, json.dumps(r))
     print(f"Comparaison sur {len(verite)} image(s), {'processeur' if r['materiel'] == 'cpu' else 'carte ' + str(r['materiel'])}.", flush=True)
@@ -428,9 +453,9 @@ def comparer(_):
             ligne(f"{titre}, {decoupe}", ecarts, seuil, f"{statistics.median(x[n]['ms'] for n in noms) / 1000:.2f}")
             absolus = [abs(e) for e in ecarts]
             if cle not in meilleurs or sum(absolus) < sum(meilleurs[cle][1]):
-                meilleurs[cle] = (f"{titre} ({decoupe}, seuil {seuil})", absolus)
+                meilleurs[cle] = (f"{titre} ({decoupe}, seuil {seuil})", absolus, f"--detecteur {cle} --tuiles {tuiles} --seuil {seuil}")
     # Difference image par image, et son intervalle a 95 % (reechantillonnage, tirage fixe : resultat reproductible)
-    (nom_r, err_r), (nom_d, err_d) = meilleurs["large"], meilleurs["dfine"]
+    (nom_r, err_r, cmd_r), (nom_d, err_d, cmd_d) = meilleurs["large"], meilleurs["dfine"]
     diff, tirage = [d - r for r, d in zip(err_r, err_d)], random.Random(0)
     moyennes = sorted(sum(tirage.choices(diff, k=len(diff))) / len(diff) for _ in range(4000))
     bas, haut = moyennes[100], moyennes[-101]
@@ -440,11 +465,11 @@ def comparer(_):
     if len(noms) < 30:
         print(f"Conclusion : pas assez d'images ({len(noms)}) pour choisir. Visez 100, a differentes heures.")
     elif bas <= 0 <= haut:
-        print("Conclusion : pas de difference nette sur vos images. Gardez RF-DETR, deja en place.")
+        print("Conclusion : pas de difference nette sur vos images. Gardez le detecteur actuel.")
     else:
         print(f"Conclusion : {nom_d if haut < 0 else nom_r} compte mieux sur vos images.")
-        if haut < 0:
-            print("Le comptage en service n'utilise pas encore D-FINE X : demandez son ajout.")
+        print(f"Pour l'utiliser : console, reglages du comptage ; ou sudo ia-comptage regler {cmd_d if haut < 0 else cmd_r}"
+              "\nPendant une bascule : memes options, avec sudo ia-bascule configurer")
     if not all(os.path.exists(f"{ECHANTILLONS}/{n}-origine.jpg") for n in noms):
         print("Attention : images enregistrees par une version plus ancienne, reduites et avec le contour de la zone. "
               "Refaites une mesure avant de decider.")
@@ -498,13 +523,14 @@ def purger():
 def main():
     p = argparse.ArgumentParser(prog="ia-comptage", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="commande", required=True)
-    for f in (construire, image, verifier, demarrer, arreter, releve, comparer, effacer):
+    for f in (construire, image, demarrer, arreter, releve, comparer, effacer):
         s.add_parser(f.__name__).set_defaults(f=f)
     c = s.add_parser("camera"); c.set_defaults(f=camera)
     c.add_argument("adresse"); c.add_argument("utilisateur")
     c.add_argument("--canal", type=int, default=101); c.add_argument("--port", type=int, default=554)
     c = s.add_parser("zone"); c.set_defaults(f=zone); c.add_argument("points", nargs="+")
-    c = s.add_parser("regler"); c.set_defaults(f=regler)
+    c = s.add_parser("verifier"); c.set_defaults(f=verifier); c.add_argument("--detecteur", choices=DETECTEURS)
+    c = s.add_parser("regler"); c.set_defaults(f=regler); c.add_argument("--detecteur", choices=DETECTEURS)
     c.add_argument("--seuil", type=float); c.add_argument("--tuiles", type=int, choices=(1, 2, 3))
     c.add_argument("--intervalle", type=float); c.add_argument("--materiel", choices=("cpu", "0", "1"))
     c = s.add_parser("etat"); c.set_defaults(f=etat); c.add_argument("--json", action="store_true")

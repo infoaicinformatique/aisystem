@@ -57,7 +57,7 @@ jobs:
           sources, fichiers = liste(inst, "SOURCES"), liste(iso, "FICHIERS")
           boucle = set(re.search(r"^for outil in (.*?); do", inst, re.M).group(1).split())
           erreurs = []
-          for f in sorted(glob.glob("ia*.sh") + glob.glob("ia*.py") + ["comfyui.Dockerfile", "ia-grafana-tableau.json"]):
+          for f in sorted(glob.glob("ia*.sh") + glob.glob("ia*.py") + ["comfyui.Dockerfile", "comptage.Dockerfile", "ia-grafana-tableau.json"]):
               if f not in sources: erreurs.append(f"{f} absent de SOURCES (install.sh)")
               if f not in fichiers: erreurs.append(f"{f} absent de FICHIERS (fabriquer-iso.sh)")
               base = f.rsplit(".", 1)[0]

@@ -879,6 +879,37 @@ sudo ia-combinaisons
 sudo ia-combinaisons appliquer qwen3.6-35b-a3b-nvfp4-images
 ```
 
+## Comptage de personnes (prototype)
+
+Compte les personnes présentes dans une zone avec **une caméra Hikvision** (ou une voie d'enregistreur), pour mesurer la précision avant d'aller plus loin. Un détecteur (RF-DETR, licence Apache 2.0) compte ; le modèle de texte n'intervient pas. Par défaut, tout tourne **sur le processeur** (4 cœurs au plus) : les cartes graphiques et le modèle ne sont pas touchés.
+
+```bash
+sudo ia-comptage construire
+```
+```bash
+sudo ia-comptage camera 192.168.1.64 comptage --canal 101
+```
+```bash
+sudo ia-comptage image
+```
+
+Créez de préférence sur la caméra un utilisateur réservé au comptage, limité à la vue en direct. La dernière commande donne l'adresse d'une page de la console où dessiner la zone au sol ; la page affiche ensuite la commande `ia-comptage zone …` à lancer. Puis :
+
+```bash
+sudo ia-comptage demarrer
+```
+```bash
+sudo ia-comptage etat
+```
+
+**Mesurer la précision** : `sudo ia-comptage echantillonner 100 --toutes 300` enregistre 100 images en un peu plus de 8 heures. `sudo ia-comptage releve` prépare une page pour compter à la main, sans voir le résultat du détecteur. La commande qu'elle affiche (`ia-comptage bilan …`) donne l'erreur moyenne, le biais par affluence et le meilleur seuil. Effacez ensuite les images : `sudo ia-comptage effacer` (sinon, elles le sont après 30 jours).
+
+**Réglages** (`sudo ia-comptage regler`) : `--tuiles 2` découpe l'image pour mieux voir les personnes éloignées (5 fois plus de calcul) ; `--materiel 0` ou `1` utilise une carte graphique, s'il y reste de la mémoire (le moteur de texte en réserve presque toute la place : baissez d'abord sa part).
+
+**Données** : les comptes par minute sont dans `/var/lib/ia/comptage/mesures.csv`. Aucune image n'est gardée en dehors de la mesure, aucune personne n'est reconnue ni suivie. Informez les personnes filmées et vérifiez vos obligations (RGPD, analyse d'impact). Ne fondez pas une jauge de sécurité réglementaire sur ce comptage.
+
+Après une coupure de la caméra, les essais de reconnexion s'espacent jusqu'à 5 minutes : Hikvision verrouille un compte après plusieurs refus.
+
 ## Réglage automatique
 
 Le réglage automatique essaie, un par un, plusieurs réglages du modèle en service :

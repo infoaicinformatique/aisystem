@@ -46,7 +46,7 @@ SOURCES=(install.sh ia.py ia-console.py ia-commun.sh ia-modele.sh ia-vllm-lancer
          ia-parefeu.sh ia-alertes.py ia-stats.sh ia-metriques.py ia-grafana-tableau.json ia-prereglages.py
          ia-modeles.py ia-sauvegarde.py ia-ssh.sh ia-onduleur.sh ia-comparer.sh ia-diagnostic.sh ia-regler.py
          ia-routeur.py ia-services.sh ia-deux-modeles.sh ia-sauvegarde-auto.py ia-evaluer.py ia-vpn.sh ia-materiel.sh ia-claude-distance.sh
-         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py ia-studio.py ia-base.py ia-n8n.py ia-indexation.py ia-nuit.py ia-memoire.py comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
+         ia-webhooks.py ia-reseau.py ia-rapport.py ia-images.py ia-combinaisons.py ia-archive.py ia-studio.py ia-base.py ia-n8n.py ia-indexation.py ia-nuit.py ia-memoire.py ia-comptage.py ia-comptage-moteur.py comptage.Dockerfile comfyui.Dockerfile ia-disques.py ia-mcp.py ia-mcp-serveur.py ia-lora.py ia-lora-entrainer.py ia-certificat.sh)
 # Avancement, lu par la console (carte « Installation ») : /var/lib/ia/installation.json
 ETAPE_NUM=0 ETAPE_NOM=""
 ETAPES_TOTAL=$(grep -c '^ *etape "' "${BASH_SOURCE[0]}" 2>/dev/null || true)
@@ -287,6 +287,13 @@ if [ "$DRY" = 0 ] && grep -q '^IA_NUIT="oui"' /etc/ia/station.conf; then
 fi
 run install -m 755 /opt/ia-station/ia-memoire.py /usr/local/bin/ia-memoire
 run install -D -m 644 /opt/ia-station/comfyui.Dockerfile /usr/local/lib/ia/comfyui.Dockerfile
+run install -m 755 /opt/ia-station/ia-comptage.py /usr/local/bin/ia-comptage
+run install -D -m 644 /opt/ia-station/ia-comptage-moteur.py /usr/local/lib/ia/ia-comptage-moteur.py
+run install -D -m 644 /opt/ia-station/comptage.Dockerfile /usr/local/lib/ia/comptage.Dockerfile
+# Images de mesure du comptage oubliees : effacees apres 30 jours, meme si l'outil n'est plus utilise
+ecrire /etc/tmpfiles.d/ia-comptage.conf <<'EOF'
+e /var/lib/ia/comptage/echantillons - - - 30d
+EOF
 run install -m 755 /opt/ia-station/ia-disques.py /usr/local/bin/ia-disques
 run install -m 755 /opt/ia-station/ia-mcp.py /usr/local/bin/ia-mcp
 run install -D -m 644 /opt/ia-station/ia-mcp-serveur.py /usr/local/lib/ia/ia-mcp-serveur.py

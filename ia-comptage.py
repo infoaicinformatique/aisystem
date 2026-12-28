@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Comptage des personnes dans une zone, avec une camera Hikvision (PROTOTYPE : une camera, une zone).
+
+  ia-comptage construire                 prepare le conteneur (environ 10 Go la premiere fois)
+  ia-comptage camera ADRESSE UTILISATEUR [--canal 101] [--port 554]
+                                         camera ou enregistreur ; le mot de passe est demande. Canal : 101 = camera 1,
+                                         flux principal ; 102 = flux secondaire ; 201 = camera 2 d'un enregistreur
+  ia-comptage image                      prend une image et prepare la page ou dessiner la zone
+  ia-comptage zone X,Y X,Y X,Y...        zone a compter (commande donnee toute faite par cette page)
+  ia-comptage regler [--seuil 0.4] [--tuiles 1|2|3] [--intervalle 1] [--materiel cpu|0|1]
+                                         tuiles : decoupe l'image pour voir les personnes eloignees (plus lent) ;
+                                         materiel : processeur (defaut, ne touche pas au LLM) ou numero de carte
+  ia-comptage demarrer | arreter
+  ia-comptage etat [--json]              nombre de personnes dans la zone, maintenant
+  ia-comptage echantillonner N [--toutes S]   enregistre N images (une toutes les S secondes, 300 par defaut)
+  ia-comptage releve                     prepare la page ou compter ces images a la main
+  ia-comptage bilan 3,5,-,4...           compare vos comptes a ceux du detecteur (commande donnee par la page)
+  ia-comptage effacer                    efface les images enregistrees
+
+Pages a ouvrir une fois connecte a la console : https://<machine>:8443/api/comptage/page?nom=zone (ou nom=releve).
+Seuls des nombres sont gardes (/var/lib/ia/comptage/mesures.csv, une ligne par minute). Les images
+n'existent que pour dessiner la zone et mesurer la precision : effacez-les ensuite (sinon : 30 jours).
+"""
+import argparse
+import base64
+import getpass
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+ETC = os.environ.get("IA_ETC", "/etc/ia")
+DONNEES = os.path.join(os.environ.get("IA_ETAT_DIR", "/var/lib/ia"), "comptage")
+LIB = os.environ.get("IA_LIB_DIR", "/usr/local/lib/ia")
+REGLAGES = os.path.join(ETC, "comptage.json")
+ECHANTILLONS = os.path.join(DONNEES, "echantillons")
+IMAGE, CONTENEUR = "ia-station/comptage", "ia-comptage"
+DEFAUTS = {"seuil": 0.4, "tuiles": 1, "intervalle": 1.0, "materiel": "cpu"}
+GARDE_IMAGES_J = 30
+
+
+class Erreur(Exception):
+    pass
+
+
+def ecrire(chemin, texte):
+    fd = os.open(chemin + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(texte)
+    os.replace(chemin + ".tmp", chemin)
+
+
+def lire_json(chemin):
+    try:
+        with open(chemin, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def reglages(zone=False):
+    r = {**DEFAUTS, **lire_json(REGLAGES)}
+    if not r.get("adresse"):
+        raise Erreur("Aucune camera : sudo ia-comptage camera ADRESSE UTILISATEUR")
+    if zone and not r.get("zone"):
+        raise Erreur("Aucune zone : sudo ia-comptage image, puis dessinez-la.")
+    return r
+
+
+def docker(*args, **k):
+    return subprocess.run(["docker", *args], capture_output=True, text=True, **k)
+
+
+def options_conteneur(r):
+    # Root sans aucun privilege dans le conteneur : lit les reglages (600) sans les ouvrir aux autres comptes.
+    # Le mot de passe de la camera n'est ni en argument ni en variable (visibles par « docker inspect »).
+    o = ["--network", "host", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp",
+         "--cpus", "4", "--memory", "6g", "-v", f"{REGLAGES}:/reglages.json:ro", "-v", f"{DONNEES}:/donnees",
+         "-v", "/etc/localtime:/etc/localtime:ro"]
+    return o + (["--gpus", f"device={r['materiel']}"] if r["materiel"] != "cpu" else [])
+
+
+def exiger_image():
+    if docker("image", "inspect", IMAGE).returncode:
+        raise Erreur("Conteneur absent : sudo ia-comptage construire")
+
+
+def construire(_):
+    print("Construction du conteneur de comptage (plusieurs minutes la premiere fois)...", flush=True)
+    base = os.environ.get("IA_COMPTAGE_BASE")
+    if subprocess.run(["docker", "build", "-f", f"{LIB}/comptage.Dockerfile", *(["--build-arg", f"BASE={base}"] if base else []),
+                       "-t", IMAGE, LIB]).returncode:
+        raise Erreur("Construction impossible (voir ci-dessus).")
+    print("Pret. Ensuite : sudo ia-comptage camera ADRESSE UTILISATEUR")
+
+
+def camera(a):
+    if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", a.adresse):
+        raise Erreur("Adresse invalide : adresse IP ou nom, sans http://")
+    if not 1 <= a.port <= 65535 or not 101 <= a.canal <= 99999:
+        raise Erreur("Port ou canal invalide (canal : 101, 102, 201...).")
+    mdp = getpass.getpass("Mot de passe de la camera : ") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n")
+    if not mdp:
+        raise Erreur("Mot de passe vide.")
+    r = lire_json(REGLAGES)
+    if (r.get("adresse"), r.get("canal")) != (a.adresse, a.canal):
+        r.pop("zone", None)   # autre vue : l'ancienne zone n'a plus de sens
+    r.update(adresse=a.adresse, utilisateur=a.utilisateur, mot_de_passe=mdp, canal=a.canal, port=a.port)
+    ecrire(REGLAGES, json.dumps(r))
+    print("Camera enregistree. Ensuite : sudo ia-comptage image")
+
+
+STYLE = """<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<style>body{font:16px system-ui;margin:20px auto;max-width:1200px;padding:0 16px;background:#14161b;color:#eee}
+img,canvas{max-width:100%;display:block;margin:12px 0}button,input{font:inherit;padding:8px 14px;margin-right:8px}
+code{display:block;background:#000;padding:12px;margin:12px 0;word-break:break-all;user-select:all}</style>"""
+
+PAGE_ZONE = STYLE + """<title>Zone de comptage</title><h1>Dessiner la zone</h1>
+<p>Cliquez les coins de la zone <b>au sol</b>, dans l'ordre (3 au moins). Une personne compte si ses pieds sont dedans.</p>
+<canvas id="c"></canvas><button id="a">Annuler le dernier point</button><button id="r">Recommencer</button>
+<p>Puis lancez cette commande sur la station (ssh) :</p><code id="k">-</code>
+<script>const i=new Image(),c=document.getElementById('c'),x=c.getContext('2d');let p=[];
+function d(){x.drawImage(i,0,0);x.lineWidth=Math.max(3,c.width/500);x.strokeStyle='#ff0';x.fillStyle='rgba(255,255,0,.2)';
+x.beginPath();p.forEach(([a,b],n)=>x[n?'lineTo':'moveTo'](a*c.width,b*c.height));x.closePath();x.fill();x.stroke();
+x.fillStyle='#ff0';p.forEach(([a,b])=>{x.beginPath();x.arc(a*c.width,b*c.height,x.lineWidth*2,0,7);x.fill()});
+document.getElementById('k').textContent=p.length<3?'(encore '+(3-p.length)+' point(s))':'sudo ia-comptage zone '+p.map(q=>q.map(v=>v.toFixed(4)).join(',')).join(' ')}
+i.onload=()=>{c.width=i.width;c.height=i.height;d()};i.src='data:image/jpeg;base64,@@IMAGE@@';
+c.onclick=e=>{const r=c.getBoundingClientRect();p.push([(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height]);d()};
+document.getElementById('a').onclick=()=>{p.pop();d()};document.getElementById('r').onclick=()=>{p=[];d()};</script>"""
+
+PAGE_RELEVE = STYLE + """<title>Comptage a la main</title><h1>Compter a la main</h1>
+<p>Comptez les personnes dont les pieds sont dans la zone jaune, puis Entr&eacute;e. Laissez vide si l'image est inexploitable.</p>
+<p><b id="n"></b></p><img id="i"><button id="p">Pr&eacute;c&eacute;dente</button><input id="v" type="number" min="0" max="9999" autofocus>
+<button id="s">Suivante</button><p>Une fois fini, lancez cette commande sur la station (ssh) :</p><code id="k"></code>
+<script>const T=@@IMAGES@@,R=T.map(()=>'-');let n=0;const g=q=>document.getElementById(q);
+function m(){g('i').src='data:image/jpeg;base64,'+T[n];g('n').textContent='Image '+(n+1)+' sur '+T.length;g('v').value=R[n]==='-'?'':R[n];g('v').focus();
+g('k').textContent='sudo ia-comptage bilan '+R.join(',')}
+function o(e){const v=g('v').value.trim();R[n]=/^\\d+$/.test(v)?v:'-';n=Math.min(T.length-1,Math.max(0,n+e));m()}
+g('s').onclick=()=>o(1);g('p').onclick=()=>o(-1);g('v').onkeydown=e=>{if(e.key==='Enter')o(1)};m();</script>"""
+
+
+def b64(chemin):
+    with open(chemin, "rb") as f:
+        return base64.b64encode(f.read()).decode()
+
+
+def image(_):
+    r = reglages()
+    exiger_image()
+    p = docker("run", "--rm", *options_conteneur({**r, "materiel": "cpu"}), IMAGE, "image", timeout=120)
+    if p.returncode:
+        if "401" in p.stderr:
+            raise Erreur("La camera refuse l'utilisateur ou le mot de passe. Corrigez-les avant de reessayer : "
+                         "Hikvision verrouille le compte apres plusieurs refus.")
+        raise Erreur((p.stderr.strip().splitlines() or ["Echec."])[-1])
+    ecrire(f"{DONNEES}/page-zone.html", PAGE_ZONE.replace("@@IMAGE@@", b64(f"{DONNEES}/image.jpg")))
+    os.remove(f"{DONNEES}/image.jpg")
+    print(f"Image recue ({p.stdout.strip()}). Connectez-vous a la console puis ouvrez :\n"
+          f"  https://{os.uname().nodename}:8443/api/comptage/page?nom=zone")
+
+
+def zone(a):
+    r = reglages()
+    points = []
+    for p in a.points:
+        if not re.fullmatch(r"[01](\.\d+)?,[01](\.\d+)?", p):
+            raise Erreur(f"Point invalide : {p} (attendu : X,Y entre 0 et 1)")
+        points.append([min(1.0, float(v)) for v in p.split(",")])
+    if len(points) < 3:
+        raise Erreur("Trois points au moins.")
+    ecrire(REGLAGES, json.dumps({**r, "zone": points}))
+    appliquer(f"Zone enregistree ({len(points)} points).")
+
+
+def regler(a):
+    r = reglages()
+    for cle in DEFAUTS:
+        if getattr(a, cle) is not None:
+            r[cle] = getattr(a, cle)
+    if not 0.2 <= r["seuil"] <= 0.95 or not 0.2 <= r["intervalle"] <= 60:
+        raise Erreur("Seuil entre 0.2 et 0.95, intervalle entre 0.2 et 60 s.")
+    ecrire(REGLAGES, json.dumps(r))
+    appliquer(", ".join(f"{c} {r[c]}" for c in DEFAUTS))
+
+
+def appliquer(texte):
+    print(texte)
+    if docker("inspect", "-f", "{{.State.Running}}", CONTENEUR).stdout.strip() == "true":
+        demarrer(None)
+    else:
+        print("Ensuite : sudo ia-comptage demarrer")
+
+
+def demarrer(_):
+    r = reglages(zone=True)
+    exiger_image()
+    docker("rm", "-f", CONTENEUR)
+    if os.path.exists(f"{DONNEES}/etat.json"):
+        os.remove(f"{DONNEES}/etat.json")
+    p = docker("run", "-d", "--name", CONTENEUR, "--restart", "unless-stopped", "--log-opt", "max-size=10m",
+               *options_conteneur(r), IMAGE)
+    if p.returncode:
+        raise Erreur(p.stderr.strip())
+    fin = time.time() + 90
+    while time.time() < fin:
+        e = lire_json(f"{DONNEES}/etat.json")
+        if e.get("ok"):
+            print(f"Comptage en marche : {e['personnes']} personne(s) dans la zone, {e['ms_par_image']} ms par image ({e['materiel']}).")
+            return
+        time.sleep(1)
+    raise Erreur("Pas encore de resultat : " + (e.get("erreur") or "le detecteur ne demarre pas") + f" (docker logs {CONTENEUR})")
+
+
+def arreter(_):
+    docker("rm", "-f", CONTENEUR)
+    print("Comptage arrete.")
+
+
+def etat(a):
+    e = lire_json(f"{DONNEES}/etat.json")
+    marche = docker("inspect", "-f", "{{.State.Running}}", CONTENEUR).stdout.strip() == "true"
+    if not marche or not e or time.time() - e["date"] > 120:
+        e = {"ok": False, "erreur": "arrete" if not marche else "pas de resultat recent"}
+    e["echantillons"] = len(glob.glob(f"{ECHANTILLONS}/*.json"))
+    e["echantillons_restants"] = lire_json(f"{DONNEES}/echantillonnage.json").get("restants", 0)
+    if a.json:
+        print(json.dumps(e))
+        return
+    print(f"{e['personnes']} personne(s) dans la zone ({e['ms_par_image']} ms par image, {e['image']}, {e['materiel']})." if e["ok"]
+          else f"Comptage indisponible : {e['erreur']}")
+    print(f"Images de mesure : {e['echantillons']} enregistree(s), {e['echantillons_restants']} a venir.")
+
+
+def echantillonner(a):
+    reglages(zone=True)
+    if not 1 <= a.nombre <= 500 or not 1 <= a.toutes <= 86400:
+        raise Erreur("De 1 a 500 images, une toutes les 1 a 86400 s.")
+    effacer(None)
+    ecrire(f"{DONNEES}/echantillonnage.json", json.dumps({"restants": a.nombre, "intervalle": a.toutes, "prochain": 0}))
+    print(f"{a.nombre} image(s), une toutes les {a.toutes} s : environ {a.nombre * a.toutes / 3600:.1f} h. Le comptage doit etre en marche.\n"
+          "Ces images montrent des personnes : effacez-les apres le bilan (sudo ia-comptage effacer).")
+
+
+def releve(_):
+    noms = sorted(os.path.basename(f)[:-5] for f in glob.glob(f"{ECHANTILLONS}/*.json"))
+    if not noms:
+        raise Erreur("Aucune image : sudo ia-comptage echantillonner 100")
+    ecrire(f"{DONNEES}/releve.json", json.dumps(noms))
+    ecrire(f"{DONNEES}/page-releve.html", PAGE_RELEVE.replace("@@IMAGES@@", json.dumps([b64(f"{ECHANTILLONS}/{n}.jpg") for n in noms])))
+    print(f"{len(noms)} image(s). Connectez-vous a la console puis ouvrez :\n"
+          f"  https://{os.uname().nodename}:8443/api/comptage/page?nom=releve")
+
+
+def erreurs(couples):
+    n = len(couples)
+    ecarts = [c - v for v, c in couples]
+    return {"images": n, "erreur_moyenne": sum(map(abs, ecarts)) / n, "biais": sum(ecarts) / n, "pire": max(map(abs, ecarts)),
+            "exact": 100 * sum(e == 0 for e in ecarts) / n,
+            "proche": 100 * sum(abs(e) <= max(1, 0.1 * v) for (v, _), e in zip(couples, ecarts)) / n}
+
+
+def bilan(a):
+    noms, valeurs = lire_json(f"{DONNEES}/releve.json") or [], a.comptes.split(",")
+    if not noms or len(noms) != len(valeurs):
+        raise Erreur(f"{len(valeurs)} compte(s) pour {len(noms)} image(s) : refaites « ia-comptage releve ».")
+    if not all(re.fullmatch(r"-|\d{1,4}", v) for v in valeurs):
+        raise Erreur("Comptes attendus : nombres ou « - », separes par des virgules.")
+    lignes = [(int(v), lire_json(f"{ECHANTILLONS}/{n}.json")) for n, v in zip(noms, valeurs) if v != "-"]
+    lignes = [(v, e) for v, e in lignes if e]
+    if not lignes:
+        raise Erreur("Aucune image comptee.")
+    print(f"{'Affluence':14} {'images':>6} {'erreur moy.':>11} {'biais':>7} {'pire':>5} {'exact':>6} {'a 1 ou 10 %':>12}")
+    for nom, bas, haut in (("toutes", 0, 9999), ("0 a 5", 0, 5), ("6 a 15", 6, 15), ("16 a 40", 16, 40), ("plus de 40", 41, 9999)):
+        c = [(v, e["compte"]) for v, e in lignes if bas <= v <= haut]
+        if c:
+            x = erreurs(c)
+            print(f"{nom:14} {x['images']:6} {x['erreur_moyenne']:11.2f} {x['biais']:+7.2f} {x['pire']:5} {x['exact']:5.0f}% {x['proche']:11.0f}%")
+    essais = [(erreurs([(v, sum(s >= t for s in e["scores"])) for v, e in lignes])["erreur_moyenne"], t)
+              for t in (0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7)]
+    err, seuil = min(essais, key=lambda x: (x[0], abs(x[1] - 0.4)))
+    print(f"\nBiais negatif : des personnes sont oubliees ; positif : comptees en trop.\n"
+          f"Meilleur seuil sur ces images : {seuil} (erreur moyenne {err:.2f}). A confirmer sur une nouvelle serie d'images.")
+    if len(lignes) < 50:
+        print(f"Attention : {len(lignes)} image(s) seulement, le resultat reste indicatif (visez 100, a differentes heures).")
+
+
+def effacer(_):
+    # L'enregistrement en cours s'arrete aussi, sinon de nouvelles images arriveraient aussitot
+    for f in (glob.glob(f"{ECHANTILLONS}/*") + glob.glob(f"{DONNEES}/page-*.html")
+              + [f"{DONNEES}/echantillonnage.json", f"{DONNEES}/releve.json", f"{DONNEES}/image.jpg"]):
+        if os.path.exists(f):
+            os.remove(f)
+    print("Images effacees.")
+
+
+def purger():
+    """Images oubliees : effacees apres 30 jours (a chaque commande, et chaque jour par systemd-tmpfiles)."""
+    for f in glob.glob(f"{ECHANTILLONS}/*") + glob.glob(f"{DONNEES}/page-*.html"):
+        if time.time() - os.path.getmtime(f) > GARDE_IMAGES_J * 86400:
+            os.remove(f)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ia-comptage", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="commande", required=True)
+    for f in (construire, image, demarrer, arreter, releve, effacer):
+        s.add_parser(f.__name__).set_defaults(f=f)
+    c = s.add_parser("camera"); c.set_defaults(f=camera)
+    c.add_argument("adresse"); c.add_argument("utilisateur")
+    c.add_argument("--canal", type=int, default=101); c.add_argument("--port", type=int, default=554)
+    c = s.add_parser("zone"); c.set_defaults(f=zone); c.add_argument("points", nargs="+")
+    c = s.add_parser("regler"); c.set_defaults(f=regler)
+    c.add_argument("--seuil", type=float); c.add_argument("--tuiles", type=int, choices=(1, 2, 3))
+    c.add_argument("--intervalle", type=float); c.add_argument("--materiel", choices=("cpu", "0", "1"))
+    c = s.add_parser("etat"); c.set_defaults(f=etat); c.add_argument("--json", action="store_true")
+    c = s.add_parser("echantillonner"); c.set_defaults(f=echantillonner)
+    c.add_argument("nombre", type=int); c.add_argument("--toutes", type=int, default=300)
+    c = s.add_parser("bilan"); c.set_defaults(f=bilan); c.add_argument("comptes")
+    a = p.parse_args()
+    if os.geteuid():
+        sys.exit("Lancez avec sudo.")
+    os.makedirs(DONNEES, mode=0o700, exist_ok=True)
+    try:
+        purger()
+        a.f(a)
+    except (Erreur, OSError, subprocess.TimeoutExpired) as e:
+        sys.exit(f"Erreur : {e}")
+
+
+if __name__ == "__main__":
+    main()

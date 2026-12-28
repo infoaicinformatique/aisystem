@@ -1340,6 +1340,16 @@ class Console(http.server.BaseHTTPRequestHandler):
             with open(chemin, "rb") as f:
                 shutil.copyfileobj(f, self.wfile, 1024 * 1024)
             return
+        if url.path == "/api/comptage":
+            return self.json(json_outil("ia-comptage", "etat", "--json", timeout=20) or {"absent": True})
+        if url.path == "/api/comptage/mesures":
+            try:
+                with open(f"{ETAT}/comptage/mesures.csv", "rb") as f:
+                    contenu = f.read()
+            except OSError:
+                return self.json({"erreur": "aucune mesure"}, 404)
+            return self.envoyer(200, contenu.decode("utf-8", "replace"), "text/csv; charset=utf-8",
+                                [("Content-Disposition", 'attachment; filename="comptage.csv"')])
         if url.path == "/api/comptage/page":
             # Pages preparees par « ia-comptage image » et « ia-comptage releve » (images de la camera)
             try:
@@ -1353,7 +1363,7 @@ class Console(http.server.BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             # Page isolee (sandbox) : ses scripts n'ont acces ni a la session ni aux autres adresses de la console
             self.send_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; img-src data:; "
-                             "script-src 'unsafe-inline'; style-src 'unsafe-inline'")
+                             "script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'self'")
             self.end_headers()
             self.wfile.write(contenu)
             return
@@ -1922,6 +1932,8 @@ class Console(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     return self.json({"erreur": "rapport introuvable"}, 404)
                 return self.json({"message": "Rapport supprimé."})
+            if url.path == "/api/comptage":
+                return self.comptage(d)
             if url.path == "/api/claude/connexion":
                 action = choix(d.get("action"), ("demarrer", "terminer", "annuler"), "Action")
                 if action == "demarrer":
@@ -2126,6 +2138,47 @@ class Console(http.server.BaseHTTPRequestHandler):
             return self.json({"erreur": erreurs or "échec"} if code else {"message": sortie}, 400 if code else 200)
         return self.json({"erreur": "action inconnue"}, 400)
 
+    def comptage(self, d):
+        """Comptage de personnes (ia-comptage)."""
+        action = choix(d.get("action"), ("construire", "camera", "image", "zone", "regler", "demarrer", "arreter",
+                                         "echantillonner", "releve", "bilan", "effacer"), "Action")
+        if action == "construire":
+            return self.tache("comptage", "Préparation du comptage", commande("ia-comptage", "construire"))
+        if action == "demarrer":
+            return self.tache("comptage", "Démarrage du comptage", commande("ia-comptage", "demarrer"))
+        args, entree = [], None
+        if action == "camera":
+            args = [motif(d.get("adresse"), r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", "Adresse de la caméra"),
+                    motif(d.get("utilisateur"), r"[^\s-]\S{0,63}", "Utilisateur"),
+                    "--canal", str(entier(d.get("canal") or 101, 101, 99999, "Canal")),
+                    "--port", str(entier(d.get("port") or 554, 1, 65535, "Port RTSP"))]
+            # Mot de passe : sur l'entree standard, jamais en argument ni dans le journal des actions
+            entree = motif(d.get("mdp"), r"[^\r\n]{1,128}", "Mot de passe de la caméra") + "\n"
+        elif action == "zone":
+            points = d.get("points") if isinstance(d.get("points"), list) else []
+            if not 3 <= len(points) <= 50:
+                raise Invalide("Zone : cliquez trois points au moins.")
+            args = [motif(p, r"[01](\.\d{1,6})?,[01](\.\d{1,6})?", "Point") for p in points]
+        elif action == "regler":
+            args = ["--seuil", motif(d.get("seuil"), r"0\.\d{1,2}", "Seuil"),
+                    "--tuiles", choix(d.get("tuiles"), ("1", "2", "3"), "Découpage"),
+                    "--intervalle", motif(d.get("intervalle"), r"\d{1,2}(\.\d)?", "Intervalle"),
+                    "--materiel", choix(d.get("materiel"), ("cpu", "0", "1"), "Calcul")]
+        elif action == "echantillonner":
+            args = [str(entier(d.get("nombre"), 1, 500, "Nombre d'images")), "--toutes", str(entier(d.get("toutes"), 1, 86400, "Intervalle"))]
+        elif action == "bilan":
+            comptes = d.get("comptes") if isinstance(d.get("comptes"), list) else []
+            # « -- » : la liste peut commencer par « - » (premiere image non comptee)
+            args = ["--", motif(",".join(map(str, comptes)), r"(-|\d{1,4})(,(-|\d{1,4})){0,499}", "Comptes")]
+        code, sortie, erreurs = lancer_outil("ia-comptage", action, *args, timeout=150, entree=entree)
+        if code:
+            return self.json({"erreur": (erreurs or sortie or "échec").removeprefix("Erreur : ")}, 400)
+        messages = {"camera": "Caméra enregistrée. Prenez une image pour dessiner la zone.", "image": "Dessinez la zone au sol.",
+                    "zone": "Zone enregistrée.", "regler": "Réglages enregistrés.", "arreter": "Comptage arrêté.",
+                    "echantillonner": "Mesure lancée : les images s'enregistrent pendant que le comptage tourne.",
+                    "releve": "Comptez les personnes de chaque image.", "bilan": "Bilan calculé.", "effacer": "Images effacées."}
+        return self.json({"message": messages[action], "sortie": sortie})
+
     def tache(self, nom, titre, cmd):
         if not TACHES.lancer(titre, cmd):
             return self.json({"erreur": "Une autre opération est en cours. Attendez sa fin."}, 409)
@@ -2172,6 +2225,7 @@ PAGE = """<!doctype html>
       <button data-onglet="modele">Modèle &amp; inférence</button>
       <button data-onglet="optim">Optimisation</button>
       <button data-onglet="maj">Mises à jour</button>
+      <button data-onglet="comptage">Comptage</button>
       <button data-onglet="routage">Routage &amp; cloud</button>
       <button data-onglet="api">API distante</button>
       <button data-onglet="securite">Sécurité &amp; alertes</button>
@@ -2658,6 +2712,59 @@ PAGE = """<!doctype html>
       </form>
     </section>
 
+    <section id="comptage" class="onglet" hidden>
+      <div class="carte">
+        <h2>Comptage de personnes <small>(prototype : une caméra, une zone)</small></h2>
+        <p class="discret">Compte les personnes présentes dans une zone filmée par une caméra Hikvision. Calcul sur le processeur par défaut : le modèle de texte n'est pas touché. Seuls des nombres sont gardés. Informez les personnes filmées (RGPD), et ne fondez pas une jauge de sécurité sur ce comptage.</p>
+        <dl id="etat-comptage"></dl>
+        <div class="boutons">
+          <button type="button" data-comptage="construire">Installer le détecteur</button>
+          <button type="button" data-comptage="demarrer" class="principal">Démarrer</button>
+          <button type="button" data-comptage="arreter">Arrêter</button>
+          <a class="bouton" id="comptage-csv" href="/api/comptage/mesures" hidden>Télécharger les mesures (CSV)</a>
+        </div>
+      </div>
+      <div class="carte">
+        <h2>Caméra et zone</h2>
+        <form id="f-comptage-camera" class="champs">
+          <label>Adresse de la caméra ou de l'enregistreur<input name="adresse" placeholder="192.168.1.64" maxlength="253" required></label>
+          <label>Utilisateur<input name="utilisateur" maxlength="64" autocomplete="off" required><small>De préférence un compte réservé, limité à la vue en direct.</small></label>
+          <label>Mot de passe<input name="mdp" type="password" maxlength="128" autocomplete="new-password" required></label>
+          <label>Canal<input name="canal" type="number" min="101" max="99999" value="101"><small>101 : caméra 1, flux principal ; 102 : flux secondaire ; 201 : caméra 2 d'un enregistreur.</small></label>
+          <label>Port RTSP<input name="port" type="number" min="1" max="65535" value="554"></label>
+          <div><button class="principal">Enregistrer la caméra</button></div>
+        </form>
+        <div class="boutons"><button type="button" data-comptage="image">Prendre une image et dessiner la zone</button></div>
+      </div>
+      <div class="carte" id="comptage-page" hidden>
+        <h2 id="comptage-page-titre"></h2>
+        <iframe id="comptage-cadre" sandbox="allow-scripts" title="Image de la caméra"></iframe>
+        <div class="boutons"><button type="button" id="comptage-valider" class="principal"></button><button type="button" id="comptage-fermer">Fermer</button></div>
+      </div>
+      <div class="carte">
+        <h2>Réglages</h2>
+        <form id="f-comptage-reglages" class="champs">
+          <label>Seuil de détection<input name="seuil" type="number" min="0.2" max="0.95" step="0.05" required><small>Plus bas : moins d'oublis, plus de fausses détections. Le bilan propose la meilleure valeur.</small></label>
+          <label>Personnes éloignées<select name="tuiles"><option value="1">Image entière (rapide)</option><option value="2">Découpage 2 × 2 (5 fois plus de calcul)</option><option value="3">Découpage 3 × 3 (10 fois plus de calcul)</option></select></label>
+          <label>Une mesure toutes les (secondes)<input name="intervalle" type="number" min="0.2" max="60" step="0.1" required></label>
+          <label>Calcul<select name="materiel"><option value="cpu">Processeur</option><option value="0">Carte graphique 0</option><option value="1">Carte graphique 1</option></select><small>Carte graphique : seulement s'il y reste de la mémoire (le modèle de texte en réserve presque toute la place).</small></label>
+          <div><button class="principal">Enregistrer</button></div>
+        </form>
+      </div>
+      <div class="carte">
+        <h2>Mesurer la précision</h2>
+        <p class="discret">Enregistre des images pendant que le comptage tourne ; vous les comptez ensuite à la main, sans voir le résultat du détecteur. Ces images montrent des personnes : effacez-les après le bilan (sinon, elles le sont après 30 jours).</p>
+        <form id="f-comptage-mesure" class="champs">
+          <label>Nombre d'images<input name="nombre" type="number" min="1" max="500" value="100" required></label>
+          <label>Une image toutes les (secondes)<input name="toutes" type="number" min="1" max="86400" value="300" required></label>
+          <div><button class="principal">Lancer la mesure</button></div>
+        </form>
+        <div class="boutons"><button type="button" data-comptage="releve">Compter à la main</button>
+          <button type="button" data-comptage="effacer" class="danger" data-question="Effacer les images de mesure ?">Effacer les images</button></div>
+        <pre id="comptage-bilan" hidden></pre>
+      </div>
+    </section>
+
     <section id="routage" class="onglet" hidden>
       <form id="f-routage" class="carte">
         <h2>Qualité des réponses locales</h2>
@@ -3112,6 +3219,7 @@ label.en-ligne{display:flex;align-items:center;gap:8px;margin:0;font-weight:400;
 input.court{max-width:5em}
 input.moyen{max-width:11em}
 .note{background:var(--fond);padding:10px 12px;border-radius:8px;color:var(--discret);font-size:13.5px}
+#comptage-cadre{width:100%;height:78vh;border:1px solid var(--bord);border-radius:8px}#comptage-bilan{overflow-x:auto}
 .liste{margin:0 0 16px;padding-left:20px;color:var(--discret)}
 a.bouton{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--bord);color:var(--texte);text-decoration:none}
 fieldset.champs{border:0;padding:0;margin:0;min-width:0}fieldset.champs legend{font-weight:600;margin-bottom:4px}a.bouton:hover{border-color:var(--accent)}a.bouton.principal{background:var(--accent);border-color:var(--accent);color:var(--accent-texte)}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
@@ -4386,6 +4494,70 @@ $('#f-2fa-off').addEventListener('submit', async e => { e.preventDefault();
   if (!confirm('Désactiver la double authentification ?')) return;
   try { message((await api('/api/2fa/desactiver', {code: e.target.code.value})).message); e.target.reset(); chargerConfig(); }
   catch (err) { message(err.message, true); } });
+
+// ---------------------------------------------------------------- comptage de personnes
+let saisieComptage = [], modeComptage = '', reglagesComptage = '';
+async function chargerComptage() {
+  let c; try { c = await api('/api/comptage'); } catch { return; }
+  if (c.absent) return dl($('#etat-comptage'), [['État', 'indisponible (Docker arrêté ou outil absent)', 'etat-ko']]);
+  const r = c.reglages;
+  const manque = !c.construit ? 'détecteur à installer' : !r.adresse ? 'caméra à déclarer' : !c.zone ? 'zone à dessiner' : '';
+  dl($('#etat-comptage'), [
+    ['Personnes dans la zone', c.ok ? c.personnes : '–', c.ok ? 'etat-ok' : ''],
+    ['État', c.ok ? 'en marche' : manque || (c.marche ? c.erreur : 'arrêté'), c.ok ? 'etat-ok' : c.marche && !manque ? 'etat-ko' : 'etat-att'],
+    ['Caméra', r.adresse ? `${r.adresse} · canal ${r.canal}${c.ok ? ' · ' + c.image : ''}` : 'aucune'],
+    ['Calcul', (r.materiel === 'cpu' ? 'processeur' : 'carte graphique ' + r.materiel) + (c.ok ? ` · ${c.ms_par_image} ms par image` : '')],
+    ['Images de mesure', `${c.echantillons} enregistrée(s), ${c.echantillons_restants} à venir`]]);
+  $('#comptage-csv').hidden = !c.mesures;
+  $('[data-comptage=construire]').textContent = c.construit ? 'Réinstaller le détecteur' : 'Installer le détecteur';
+  $('[data-comptage=demarrer]').disabled = !!manque; $('[data-comptage=arreter]').disabled = !c.marche;
+  $('[data-comptage=image]').disabled = !c.construit || !r.adresse; $('[data-comptage=releve]').disabled = !c.echantillons;
+  // Formulaires remplis seulement quand les reglages changent : une saisie en cours n'est jamais ecrasee
+  if (JSON.stringify(r) === reglagesComptage) return;
+  reglagesComptage = JSON.stringify(r);
+  for (const f of [$('#f-comptage-camera'), $('#f-comptage-reglages')])
+    for (const [k, v] of Object.entries(r)) if (f.elements[k] && v != null) f.elements[k].value = v;
+}
+async function actionComptage(corps, bouton) {
+  if (bouton) bouton.disabled = true;
+  try {
+    const r = await api('/api/comptage', corps); message(r.message);
+    if (r.tache) suivreTache(r.message.replace(/ : lancé\.$/, ''));
+    return r;
+  } catch (err) { message(err.message, true); }
+  finally { if (bouton) bouton.disabled = false; chargerComptage(); }
+}
+function ouvrirPageComptage(mode) {
+  modeComptage = mode; saisieComptage = [];
+  $('#comptage-page-titre').textContent = mode === 'zone' ? 'Dessiner la zone' : 'Compter à la main';
+  $('#comptage-valider').textContent = mode === 'zone' ? 'Enregistrer la zone' : 'Calculer le bilan';
+  $('#comptage-cadre').src = `/api/comptage/page?nom=${mode}&t=${Date.now()}`;
+  $('#comptage-page').hidden = false; $('#comptage-page').scrollIntoView({behavior: 'smooth'});
+}
+function fermerPageComptage() { $('#comptage-page').hidden = true; $('#comptage-cadre').removeAttribute('src'); }
+window.addEventListener('message', e => {
+  if (e.source === $('#comptage-cadre').contentWindow && Array.isArray(e.data && e.data.comptage)) saisieComptage = e.data.comptage; });
+$('#comptage').addEventListener('click', async e => {
+  const b = e.target.closest('[data-comptage]'); if (!b) return;
+  if (b.dataset.question && !confirm(b.dataset.question)) return;
+  const action = b.dataset.comptage, r = await actionComptage({action}, b); if (!r) return;
+  if (action === 'image') ouvrirPageComptage('zone');
+  if (action === 'releve') ouvrirPageComptage('releve');
+  if (action === 'effacer') { fermerPageComptage(); $('#comptage-bilan').hidden = true; } });
+$('#comptage-fermer').addEventListener('click', fermerPageComptage);
+$('#comptage-valider').addEventListener('click', async e => {
+  const zone = modeComptage === 'zone';
+  const r = await actionComptage(zone ? {action: 'zone', points: saisieComptage} : {action: 'bilan', comptes: saisieComptage}, e.target);
+  if (!r) return;
+  fermerPageComptage();
+  if (!zone) { $('#comptage-bilan').textContent = r.sortie; $('#comptage-bilan').hidden = false; } });
+for (const [id, action] of [['#f-comptage-camera', 'camera'], ['#f-comptage-reglages', 'regler'], ['#f-comptage-mesure', 'echantillonner']])
+  $(id).addEventListener('submit', async e => { e.preventDefault();
+    const f = e.target;
+    if (action === 'echantillonner' && !confirm('Lancer une nouvelle mesure ? Les images de la mesure précédente sont effacées.')) return;
+    if (await actionComptage({action, ...Object.fromEntries(new FormData(f))}, f.querySelector('button')) && action === 'camera') f.mdp.value = ''; });
+setInterval(() => { if (!document.hidden && !$('#app').hidden && !$('#comptage').hidden) chargerComptage(); }, 3000);
+$('[data-onglet=comptage]').addEventListener('click', chargerComptage);
 
 // ---------------------------------------------------------------- prise en main par Claude
 $('#claude-reconnecter').addEventListener('click', async e => {

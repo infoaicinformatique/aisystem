@@ -670,6 +670,86 @@ def lancer_outil(*cmd, timeout=90, entree=None):
         return 1, "", str(e)
 
 
+class ConnexionClaude:
+    """Reconnexion du compte claude.ai depuis la console : « ia-claude-distance connexion » reste en attente du
+    code entre les deux requetes (adresse a ouvrir, puis code colle). Le code passe par l'entree standard."""
+    ADRESSE = re.compile(r"https://(?:[a-z0-9-]+\.)*(?:claude\.ai|claude\.com|anthropic\.com)/[^\s\x1b\x07]+(?=\s)")
+
+    def __init__(self):
+        self.verrou = threading.Lock()
+        self.p, self.sortie, self.session = None, "", None
+
+    def _lire(self, p):
+        while True:
+            bloc = os.read(p.stdout.fileno(), 4096)
+            if not bloc:
+                break
+            if self.p is p:
+                self.sortie += bloc.decode("utf-8", "replace")
+        p.wait()
+
+    def _arreter(self):
+        p, self.p = self.p, None
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.stdin.close()   # fin de l'entree : claude abandonne
+            except OSError:
+                pass
+
+    def annuler(self):
+        with self.verrou:
+            self._arreter()
+
+    def demarrer(self, session):
+        """Lance la connexion ; renvoie l'adresse a ouvrir."""
+        with self.verrou:
+            self._arreter()
+            self.sortie, self.session = "", session
+            try:
+                p = self.p = subprocess.Popen(commande("ia-claude-distance", "connexion"), stdin=subprocess.PIPE,
+                                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as e:
+                raise Invalide(f"Connexion impossible : {e}")
+            threading.Thread(target=self._lire, args=(p,), daemon=True).start()
+            fin = time.time() + 45
+            while time.time() < fin:
+                m = self.ADRESSE.search(self.sortie)
+                if m:
+                    return m.group(0)
+                if p.poll() is not None:
+                    break
+                time.sleep(0.2)
+            detail = self.sortie.strip()[-300:]
+            self._arreter()
+            raise Invalide("Claude n'a pas donné d'adresse de connexion. " + (detail or "Internet est-il joignable ?"))
+
+    def terminer(self, session, code):
+        """Transmet le code ; renvoie le message de fin."""
+        with self.verrou:
+            p = self.p
+            if not p or p.poll() is not None or not hmac.compare_digest(self.session or "", session or ""):
+                raise Invalide("Connexion expirée : cliquez de nouveau sur « Reconnecter le compte ».")
+            avant = len(self.sortie)
+            try:
+                p.stdin.write(code.encode() + b"\n")
+                p.stdin.flush()
+                p.wait(timeout=120)
+            except (OSError, subprocess.TimeoutExpired):
+                self._arreter()
+                raise Invalide("Claude n'a pas répondu : recommencez la reconnexion.")
+            time.sleep(0.3)   # derniers mots lus par le fil de lecture
+            suite, self.p = self.sortie[avant:], None
+            if p.returncode or "== CONNECTE ==" not in suite:
+                if "code wasn't accepted" in suite:
+                    raise Invalide("Code refusé (incomplet, expiré ou déjà utilisé). Cliquez de nouveau sur « Reconnecter le compte » pour en obtenir un autre.")
+                raise Invalide("Connexion refusée : " + (suite.strip()[-300:] or "raison inconnue"))
+            return suite.split("== CONNECTE ==", 1)[1].strip()
+
+
+CONNEXION_CLAUDE = ConnexionClaude()
+
+
 def json_outil(*cmd, timeout=60):
     try:
         return json.loads(executer(commande(*cmd), timeout=timeout) or "null")
@@ -1825,6 +1905,16 @@ class Console(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     return self.json({"erreur": "rapport introuvable"}, 404)
                 return self.json({"message": "Rapport supprimé."})
+            if url.path == "/api/claude/connexion":
+                action = choix(d.get("action"), ("demarrer", "terminer", "annuler"), "Action")
+                if action == "demarrer":
+                    return self.json({"adresse": CONNEXION_CLAUDE.demarrer(self.jeton())})
+                if action == "annuler":
+                    CONNEXION_CLAUDE.annuler()
+                    return self.json({"message": "Reconnexion annulée."})
+                # « reponse » et non « code » : ce champ n'est jamais ecrit dans le journal des actions
+                reponse = motif(str(d.get("reponse") or "").strip(), r"[A-Za-z0-9_.~+/=#%&-]{8,2000}", "Code de connexion")
+                return self.json({"message": CONNEXION_CLAUDE.terminer(self.jeton(), reponse)})
             if url.path == "/api/config/alertes":
                 ecrire_conf(F_ALERTES, valider_alertes(d), mode=0o600)
                 return self.json({"message": "Réglages des alertes enregistrés. Envoyez un essai pour vérifier."})
@@ -2709,15 +2799,21 @@ PAGE = """<!doctype html>
         <dl id="etat-claude"></dl>
         <ol class="liste">
           <li>Installer Claude Code (compte dédié « claude-ia »).</li>
-          <li>Une seule fois, dans un terminal (ssh) : <code>sudo ia-claude-distance connecter</code> (connexion à votre compte claude.ai par un code, puis acceptation de Remote Control).</li>
+          <li>Une seule fois, dans un terminal (ssh) : <code>sudo ia-claude-distance connecter</code> (connexion à votre compte claude.ai par un code, puis acceptation de Remote Control). Ensuite, si la connexion expire, « Reconnecter le compte » suffit.</li>
           <li>Activer : la machine apparaît dans claude.ai/code et l'application Claude, onglet Code.</li>
         </ol>
         <div class="boutons">
           <button type="button" data-action="claude_installer">Installer Claude Code</button>
           <button type="button" data-action="claude_activer" class="principal">Activer</button>
+          <button type="button" id="claude-reconnecter" hidden>Reconnecter le compte</button>
           <button type="button" data-action="claude_desactiver">Couper</button>
           <button type="button" data-action="claude_acces_limite">Droits limités</button>
           <button type="button" data-action="claude_acces_complet" class="danger" data-confirmer="Donner à Claude les droits d'administrateur complets (sudo sans mot de passe) ? À réserver à un dépannage, puis revenir aux droits limités.">Droits administrateur</button>
+        </div>
+        <div id="claude-connexion" hidden>
+          <p>1. <a id="claude-adresse" target="_blank" rel="noopener noreferrer">Ouvrir la page de connexion claude.ai</a>, connectez-vous et copiez le code affiché.<br>2. Collez le code ici (valable quelques minutes) :</p>
+          <form id="f-claude" class="barre"><input name="reponse" placeholder="code donné par claude.ai" maxlength="2000" autocomplete="off" spellcheck="false" required><button class="principal">Valider</button><button type="button" id="claude-annuler">Annuler</button></form>
+          <small>Si la prise en main est activée, le service redémarre ensuite : les sessions Claude en cours sur la machine sont coupées.</small>
         </div>
         <small>Droits limités (par défaut) : outils d'IA-Station, journaux, état des cartes, des services et des conteneurs ; jamais ses propres droits, le mot de passe ni la double authentification de la console. Chaque action reste soumise à votre accord depuis l'application.</small>
       </div>
@@ -4275,12 +4371,33 @@ $('#f-2fa-off').addEventListener('submit', async e => { e.preventDefault();
   catch (err) { message(err.message, true); } });
 
 // ---------------------------------------------------------------- prise en main par Claude
+$('#claude-reconnecter').addEventListener('click', async e => {
+  const b = e.target; b.disabled = true; $('#claude-connexion').hidden = true; message('Préparation de la connexion…');
+  try {
+    $('#claude-adresse').href = (await api('/api/claude/connexion', {action: 'demarrer'})).adresse;
+    $('#f-claude').reset(); $('#claude-connexion').hidden = false; message('Ouvrez la page claude.ai, puis collez le code.');
+  } catch (err) { message(err.message, true); }
+  b.disabled = false; });
+$('#f-claude').addEventListener('submit', async e => { e.preventDefault();
+  const f = e.target, b = f.querySelector('.principal'); b.disabled = true; message('Connexion en cours…');
+  try { message((await api('/api/claude/connexion', {action: 'terminer', reponse: f.reponse.value})).message); chargerConfig(); }
+  catch (err) { message(err.message, true); }
+  f.reset(); b.disabled = false; $('#claude-connexion').hidden = true; });
+$('#claude-annuler').addEventListener('click', async () => { $('#claude-connexion').hidden = true; $('#f-claude').reset();
+  try { await api('/api/claude/connexion', {action: 'annuler'}); } catch (err) { message(err.message, true); } });
 function afficherClaude(x) {
   if (!x) return;
   const actif = x.service === 'active';
+  const refaire = 'cliquez sur « Reconnecter le compte »';
+  $('#claude-reconnecter').hidden = !x.installe;
+  const fin = x.fin ? new Date(x.fin) : null, bientot = fin && fin - Date.now() < 3 * 86400e3;
+  const compte = x.compte === 'expire' ? [`connexion expirée : ${refaire}`, 'etat-ko']
+    : x.compte === 'absent' ? [`non connecté : ${refaire}`, 'etat-ko']
+    : bientot ? [`connexion bientôt expirée (au plus tard le ${fin.toLocaleString('fr-FR')}) : ${refaire}`, 'etat-att']
+    : [x.connexion || (x.installe ? 'pas encore connecté (sudo ia-claude-distance connecter)' : '–'), x.connexion ? '' : 'etat-att'];
   dl($('#etat-claude'), [
     ['Claude Code', x.installe ? `installé ${x.version ? '(' + x.version + ')' : ''}` : 'non installé', x.installe ? 'etat-ok' : ''],
-    ['Compte claude.ai', x.connexion || (x.installe ? 'pas encore connecté (sudo ia-claude-distance connecter)' : '–'), x.connexion ? '' : 'etat-att'],
+    ['Compte claude.ai', ...compte],
     ['Service', actif ? `actif : « ${x.nom} » dans claude.ai/code` : 'coupé', actif ? 'etat-ok' : ''],
     ['Droits', x.acces === 'complet' ? 'administrateur (à remettre en limités après le dépannage)' : 'limités', x.acces === 'complet' ? 'etat-ko' : '']]);
 }

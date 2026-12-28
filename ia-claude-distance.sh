@@ -4,6 +4,8 @@
 #   ia-claude-distance installer [--acces limite|complet]   installe Claude Code pour le compte claude-ia
 #   ia-claude-distance connecter     premiere connexion (une fois, dans un terminal : ssh) : compte claude.ai
 #                                    puis acceptation de Remote Control et du dossier de travail
+#   ia-claude-distance connexion     reconnexion du compte sans terminal, utilisee par la console web : affiche
+#                                    l'adresse a ouvrir, lit le code sur l'entree standard, relance le service
 #   ia-claude-distance activer       service permanent : la machine apparait dans claude.ai/code et
 #                                    l'application Claude (onglet Code), prete a etre prise en main ;
 #                                    met aussi a jour les reglages du service
@@ -137,6 +139,22 @@ case "${1:-}" in
     (cd "$DOSSIER" && en_compte "$CLAUDE" remote-control --name "IA-Station $(hostname -s)" --spawn same-dir) || true
     echo
     echo "Termine. Pour garder la machine joignable en permanence : sudo ia-claude-distance activer" ;;
+  connexion)
+    racine
+    [ -x "$CLAUDE" ] || { echo "Claude Code n'est pas installe." >&2; exit 1; }
+    en_compte timeout 900 "$CLAUDE" auth login || exit 1
+    echo "== CONNECTE =="
+    # Le service n'est relance que si la prise en main etait activee (jamais remise en route apres « desactiver »)
+    if ! grep -q '^IA_CLAUDE_DISTANCE="\?oui' "$ETC/station.conf" 2>/dev/null; then
+      echo "Compte reconnecte. La prise en main a distance est coupee : cliquez sur « Activer » pour la remettre en route."; exit 0
+    fi
+    "$0" activer >/dev/null && systemctl restart ia-claude-distance || { echo "Compte reconnecte, mais le service n'a pas redemarre : journalctl -u ia-claude-distance"; exit 0; }
+    sleep 5
+    if ! systemctl is-active --quiet ia-claude-distance; then
+      echo "Compte reconnecte, mais le service s'arrete : lancez une fois « sudo ia-claude-distance connecter » dans un terminal (ssh)."
+    else
+      echo "Compte reconnecte et service relance : la machine revient dans claude.ai/code."
+    fi ;;
   activer)
     racine
     [ -f "$UNITE" ] || { echo "Installez d'abord : sudo ia-claude-distance installer" >&2; exit 1; }
@@ -161,17 +179,27 @@ case "${1:-}" in
   etat)
     inst=false; [ -x "$CLAUDE" ] && inst=true
     actif=$(systemctl is-active ia-claude-distance 2>/dev/null); actif=${actif:-inactive}
-    connexion=""
-    if [ "$inst" = true ] && [ "$(id -u)" = 0 ]; then connexion=$(en_compte "$CLAUDE" auth status --text 2>/dev/null | head -3 | tr '\n' ' '); fi
+    connexion=""; compte=inconnu; fin=""   # compte : ok, expire, absent ou inconnu ; fin : date de fin de la connexion (ISO, UTC)
+    if [ "$inst" = true ] && [ "$(id -u)" = 0 ]; then
+      statut=$(en_compte timeout 25 "$CLAUDE" auth status --text 2>/dev/null)
+      connexion=$(head -3 <<< "$statut" | tr '\n' ' ')
+      case "$statut" in
+        *"Login: Expired"*) compte=expire ;;
+        *"Not logged in"*) compte=absent ;;
+        *"Login method:"*) compte=ok; fin=$(sed -n 's/^Sign-in ends:.*(\([0-9TZ:.-]*\)).*/\1/p' <<< "$statut" | head -1) ;;
+      esac
+    fi
     version=""; [ "$inst" = true ] && version=$(en_compte "$CLAUDE" --version 2>/dev/null | head -1)
     acces=$(sed -n 's/^IA_CLAUDE_ACCES="\(.*\)"/\1/p' "$ETC/station.conf" 2>/dev/null)
     if [ "${2:-}" = --json ]; then
-      python3 -c 'import json,sys; a=sys.argv[1:]; print(json.dumps({"installe": a[0] == "true", "service": a[1], "connexion": a[2].strip(), "version": a[3], "acces": a[4] or "limite", "nom": a[5]}, ensure_ascii=False))' \
-        "$inst" "$actif" "$connexion" "$version" "$acces" "IA-Station $(hostname -s)"
+      python3 -c 'import json,sys; a=sys.argv[1:]; print(json.dumps({"installe": a[0] == "true", "service": a[1], "connexion": a[2].strip(), "version": a[3], "acces": a[4] or "limite", "nom": a[5], "compte": a[6], "fin": a[7]}, ensure_ascii=False))' \
+        "$inst" "$actif" "$connexion" "$version" "$acces" "IA-Station $(hostname -s)" "$compte" "$fin"
     else
       echo "Claude Code : $( [ "$inst" = true ] && echo "installe ($version)" || echo "non installe")"
       echo "Service     : $actif ; droits : ${acces:-limite}"
       [ -n "$connexion" ] && echo "Compte      : $connexion"
+      [[ "$compte" =~ ^(expire|absent)$ ]] && echo "A faire     : console web, « Reconnecter le compte » ; ou sudo ia-claude-distance connecter, puis sudo ia-claude-distance activer"
+      true
     fi ;;
-  *) sed -n '2,24p' "$0"; exit 1 ;;
+  *) sed -n '2,26p' "$0"; exit 1 ;;
 esac

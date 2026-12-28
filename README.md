@@ -476,6 +476,8 @@ Console, onglet « Sécurité & alertes », carte « Prise en main à distance p
 sudo ia-claude-distance connecter
 ```
 
+La connexion au compte claude.ai finit par expirer. La console l'affiche alors en rouge et une alerte part sur vos canaux (voir « Alertes »). Cliquez alors sur **Reconnecter le compte** : ouvrez la page claude.ai proposée, connectez-vous, collez le code. Le service redémarre tout seul si la prise en main était activée. En terminal : `sudo ia-claude-distance connecter`, puis `sudo ia-claude-distance activer`.
+
 **Droits limités** (par défaut) : Claude peut utiliser les outils d'IA-Station (`sudo ia-…`), les journaux, l'état des cartes, des services et des conteneurs, et redémarrer le moteur. Il ne peut jamais modifier ses propres droits, le mot de passe ni la double authentification de la console, ni ajouter une clé SSH ou partager un dossier avec les modèles. Ce mode reste une limite pratique, pas une barrière de sécurité : les outils d'IA-Station agissent en administrateur, et Claude vous demande confirmation avant toute action sensible. Les **droits administrateur** sont à réserver à un dépannage : revenez ensuite aux droits limités. Un fichier `CLAUDE.md` décrit la machine et ses outils à Claude. « Couper » arrête toute prise en main.
 
 ## Double authentification et journal des actions
@@ -543,6 +545,7 @@ IA-Station vérifie la machine toutes les 2 minutes et vous prévient sur votre 
 | Coupure de courant (machine sur batterie de l'onduleur) | immédiatement, rappel toutes les 10 minutes |
 | Onduleur injoignable, ou batterie de l'onduleur à remplacer | après 5 minutes ; rappel chaque semaine pour la batterie |
 | Redémarrage nécessaire depuis plus d'un jour | rappel tous les 3 jours |
+| Connexion de Claude expirée (si la prise en main à distance est activée) | après 10 minutes, rappel chaque jour ; préavis 3 jours avant quand la date est connue |
 
 Un problème qui dure est rappelé toutes les 6 heures, et son retour à la normale est annoncé.
 

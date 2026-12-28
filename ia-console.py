@@ -2200,12 +2200,14 @@ class Console(http.server.BaseHTTPRequestHandler):
     def comptage(self, d):
         """Comptage de personnes (ia-comptage)."""
         action = choix(d.get("action"), ("construire", "camera", "image", "zone", "regler", "demarrer", "arreter",
-                                         "echantillonner", "releve", "bilan", "effacer",
+                                         "echantillonner", "releve", "bilan", "comparer", "effacer",
                                          "bascule_prendre", "bascule_rendre", "bascule_regler"), "Action")
         if action.startswith("bascule_"):
             return self.bascule(action, d)
         if action == "construire":
             return self.tache("comptage", "Préparation du comptage", commande("ia-comptage", "construire"))
+        if action == "comparer":
+            return self.tache("comptage", "Comparaison des détecteurs", commande("ia-comptage", "comparer"))
         if action == "demarrer":
             return self.tache("comptage", "Démarrage du comptage", commande("ia-comptage", "demarrer"))
         args, entree = [], None
@@ -2907,6 +2909,9 @@ PAGE = """<!doctype html>
         <div class="boutons"><button type="button" data-comptage="releve">Compter à la main</button>
           <button type="button" data-comptage="effacer" class="danger" data-question="Effacer les images de mesure ?">Effacer les images</button></div>
         <pre id="comptage-bilan" hidden></pre>
+        <h3>Comparer deux détecteurs</h3>
+        <p class="discret">Passe les images que vous avez comptées dans RF-DETR Large et D-FINE X, puis dit lequel se trompe le moins. Le comptage en service n'est pas modifié. <span id="comptage-comparer-manque"></span></p>
+        <div class="boutons"><button type="button" data-comptage="comparer" data-question="Lancer la comparaison ? Sur le processeur, elle peut durer une heure ou plus pour 100 images, et les autres opérations de la console attendent sa fin.">Comparer RF-DETR Large et D-FINE X</button></div>
       </div>
     </section>
 
@@ -4690,6 +4695,9 @@ async function chargerComptage() {
   const prises = !!c.bascule && c.bascule.phase !== 'repos';
   $('[data-comptage=demarrer]').disabled = !!manque || prises; $('[data-comptage=arreter]').disabled = !c.marche || prises;
   $('[data-comptage=image]').disabled = !c.construit || !r.adresse; $('[data-comptage=releve]').disabled = !c.echantillons;
+  $('[data-comptage=comparer]').disabled = !!c.comparaison || !r.adresse || !c.zone;
+  $('#comptage-comparer-manque').textContent = c.comparaison === 'installer' ? "D'abord : réinstallez le détecteur, qui ne contient pas encore D-FINE X."
+    : c.comparaison ? "D'abord : enregistrez des images, puis comptez-les à la main." : '';
   // Formulaires remplis seulement quand les reglages changent : une saisie en cours n'est jamais ecrasee
   if (JSON.stringify(r) === reglagesComptage) return;
   reglagesComptage = JSON.stringify(r);

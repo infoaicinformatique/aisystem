@@ -3,6 +3,7 @@
 
   tourner   compte en continu les personnes de la zone
   image     enregistre une seule image de la camera (/donnees/image.jpg), pour dessiner la zone
+  comparer  passe les images de mesure dans RF-DETR Large et D-FINE X (/donnees/comparaison.json)
 
 Une personne est dans la zone si le bas de son cadre (ses pieds) est dans le polygone. Aucune
 reconnaissance ni suivi des personnes : seuls des nombres sont gardes, sauf pendant une mesure de
@@ -12,11 +13,13 @@ L'image de comptage (tetes encadrees) n'est dessinee que si quelqu'un la regarde
 import collections
 import csv
 import json
+import logging
 import os
 import statistics
 import sys
 import threading
 import time
+import warnings
 from urllib.parse import quote
 
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
@@ -141,15 +144,47 @@ def decoupe(largeur, hauteur, tuiles):
     return zones
 
 
+class RFDETR:
+    def __init__(self, r):
+        from rfdetr import RFDETRLarge, RFDETRMedium
+        self.modele = (RFDETRLarge if r.get("detecteur") == "large" else RFDETRMedium)(device="cpu" if r["materiel"] == "cpu" else "cuda")
+
+    def personnes(self, rvb):
+        d = self.modele.predict(rvb, threshold=SEUIL_BAS)
+        return [(*c, s) for c, s, classe in zip(d.xyxy, d.confidence, d.class_id) if int(classe) == PERSONNE]
+
+
+class DFINE:
+    """D-FINE X (Apache 2.0), poids Objects365 puis COCO."""
+    POIDS = {"pretrained_model_name_or_path": "ustc-community/dfine-xlarge-obj2coco",
+             "revision": "15f18d917eaddcedf9e3ffb082adcfb97a0b2d4d"}
+
+    def __init__(self, r):
+        import torch
+        from transformers import AutoImageProcessor, DFineForObjectDetection
+        from transformers.utils import logging as journal_transformers
+        journal_transformers.disable_progress_bar()
+        self.torch, self.materiel = torch, "cpu" if r["materiel"] == "cpu" else "cuda"
+        self.preparer = AutoImageProcessor.from_pretrained(**self.POIDS)
+        self.modele = DFineForObjectDetection.from_pretrained(**self.POIDS).eval().to(self.materiel)
+        self.personne = next(int(i) for i, nom in self.modele.config.id2label.items() if nom == "person")
+
+    def personnes(self, rvb):
+        with self.torch.inference_mode():
+            sortie = self.modele(**self.preparer(images=rvb, return_tensors="pt").to(self.materiel))
+            d = self.preparer.post_process_object_detection(sortie, threshold=SEUIL_BAS, target_sizes=[rvb.shape[:2]])[0]
+        return [(*c, s) for c, s, classe in zip(d["boxes"].tolist(), d["scores"].tolist(), d["labels"].tolist())
+                if classe == self.personne]
+
+
 class Detecteur:
     def __init__(self, r):
         import torch
-        from rfdetr import RFDETRLarge, RFDETRMedium
         self.torch, self.tuiles = torch, r["tuiles"]
         if r["materiel"] != "cpu" and not torch.cuda.is_available():
             raise RuntimeError("carte graphique demandee mais inaccessible")
         torch.set_num_threads(max(1, int(os.environ.get("IA_COMPTAGE_COEURS", "4"))))
-        self.modele = (RFDETRLarge if r.get("detecteur") == "large" else RFDETRMedium)(device="cpu" if r["materiel"] == "cpu" else "cuda")
+        self.modele = (DFINE if r.get("detecteur") == "dfine" else RFDETR)(r)
 
     def personnes(self, image):
         """Cadres (x1, y1, x2, y2, score) des personnes de l'image, sans doublon entre les tuiles."""
@@ -158,10 +193,7 @@ class Detecteur:
         rvb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         cadres = []
         for x1, y1, x2, y2 in decoupe(largeur, hauteur, self.tuiles):
-            d = self.modele.predict(rvb[y1:y2, x1:x2].copy(), threshold=SEUIL_BAS)
-            for (a, b, c, e), score, classe in zip(d.xyxy, d.confidence, d.class_id):
-                if int(classe) != PERSONNE:
-                    continue
+            for a, b, c, e, score in self.modele.personnes(rvb[y1:y2, x1:x2].copy()):
                 # Cadre coupe par un bord interieur de tuile : la tuile voisine ou l'image entiere le voit mieux
                 if ((x1 > 0 and a < 3) or (y1 > 0 and b < 3) or (x2 < largeur and c > x2 - x1 - 3)
                         or (y2 < hauteur and e > y2 - y1 - 3)):
@@ -308,18 +340,12 @@ def echantillonner(image, scores, seuil, zone, etat_ech):
     os.makedirs(dossier, mode=0o700, exist_ok=True)
     nom = time.strftime("%Y%m%d-%H%M%S")
     cv2.imwrite(f"{dossier}/{nom}.jpg", copie, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    ecrire(f"{dossier}/{nom}.json", json.dumps({"nom": nom, "seuil": seuil, "scores": scores,
+    # Image d'origine, pleine taille et sans contour : pour comparer des detecteurs (« ia-comptage comparer »)
+    cv2.imwrite(f"{dossier}/{nom}-origine.jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    ecrire(f"{dossier}/{nom}.json", json.dumps({"nom": nom, "seuil": seuil, "scores": scores, "zone": zone,
                                                 "compte": sum(s >= seuil for s in scores)}))
     etat_ech["restants"] -= 1
     ecrire(f"{DONNEES}/echantillonnage.json", json.dumps(etat_ech))
-
-
-def lire_echantillonnage():
-    try:
-        with open(f"{DONNEES}/echantillonnage.json", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
 
 
 def image_unique(r):
@@ -337,6 +363,51 @@ def image_unique(r):
         time.sleep(0.2)
     print("Aucune image de la camera : verifiez l'adresse, le port RTSP et le canal.", file=sys.stderr)
     return 1
+
+
+def lire_json(chemin):
+    try:
+        with open(chemin, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def comparer(r):
+    """Passe les images comptees a la main dans chaque detecteur, image entiere puis decoupee en 3 x 3.
+    Reprend ou elle s'etait arretee : le resultat est ecrit apres chaque image."""
+    noms, dossier, sortie = sorted(lire_json(f"{DONNEES}/verite.json")), f"{DONNEES}/echantillons", f"{DONNEES}/comparaison.json"
+    warnings.filterwarnings("ignore")   # avertissements des bibliotheques, sans interet dans la console
+    logging.disable(logging.WARNING)
+    fait = lire_json(sortie)
+    if fait.get("materiel") != r["materiel"]:   # durees non comparables
+        fait = {"materiel": r["materiel"], "resultats": {}}
+    for detecteur in ("large", "dfine"):
+        faits = {t: fait["resultats"].setdefault(f"{detecteur}-{t}", {}) for t in (1, 3)}
+        reste = [n for n in noms if any(n not in f for f in faits.values())]
+        if not reste:
+            continue
+        print(f"{'RF-DETR Large' if detecteur == 'large' else 'D-FINE X'} : {len(reste)} image(s)...", flush=True)
+        d, debut = Detecteur({**r, "detecteur": detecteur}), time.time()
+        d.personnes(np.zeros((640, 640, 3), dtype=np.uint8))   # mise en route, hors mesure des durees
+        for i, nom in enumerate(reste, 1):
+            image = cv2.imread(f"{dossier}/{nom}-origine.jpg")
+            if image is None:   # mesure faite par une version plus ancienne : image reduite, avec le contour
+                image = cv2.imread(f"{dossier}/{nom}.jpg")
+            if image is None:
+                print(f"Image illisible : {nom}", file=sys.stderr, flush=True)
+                continue
+            zone = lire_json(f"{dossier}/{nom}.json").get("zone") or r["zone"]
+            for d.tuiles in (1, 3):
+                t0 = time.time()
+                cadres = dans_zone(d.personnes(image), zone, image.shape[1], image.shape[0])
+                faits[d.tuiles][nom] = {"scores": sorted((round(c[4], 3) for c in cadres), reverse=True),
+                                        "ms": round(1000 * (time.time() - t0))}
+            ecrire(sortie, json.dumps(fait))
+            if i in (1, 5) or i % 10 == 0 or i == len(reste):
+                print(f"  {i}/{len(reste)}, encore {(time.time() - debut) / i * (len(reste) - i) / 60:.0f} min pour ce detecteur", flush=True)
+        del d
+    return 0
 
 
 def noter_minute(minute, valeurs):
@@ -385,7 +456,7 @@ def tourner(r):
                     noter_minute(minute, valeurs)
                 minute, valeurs = m, []
             valeurs.append(compte)
-            ech = lire_echantillonnage()
+            ech = lire_json(f"{DONNEES}/echantillonnage.json")
             if ech.get("restants", 0) > 0 and debut >= ech.get("prochain", 0):
                 ech["prochain"] = debut + ech["intervalle"]
                 echantillonner(image, scores, r["seuil"], r["zone"], ech)
@@ -399,4 +470,6 @@ if __name__ == "__main__":
         code = image_unique(reglages)
         sys.stdout.flush()
         os._exit(code)   # sans attendre le fil qui lit encore le flux
+    if sys.argv[1:] == ["comparer"]:
+        sys.exit(comparer(reglages))
     tourner(reglages)

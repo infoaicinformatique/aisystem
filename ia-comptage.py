@@ -17,6 +17,7 @@
   ia-comptage verifier                   essaie la camera, sans garder l'image
   ia-comptage releve                     prepare la page ou compter ces images a la main
   ia-comptage bilan 3,5,-,4...           compare vos comptes a ceux du detecteur (commande donnee par la page)
+  ia-comptage comparer                   apres le bilan : RF-DETR Large et D-FINE X sur ces memes images
   ia-comptage effacer                    efface les images enregistrees
 
 Pages a ouvrir une fois connecte a la console : https://<machine>:8443/api/comptage/page?nom=zone (ou nom=releve).
@@ -30,7 +31,9 @@ import getpass
 import glob
 import json
 import os
+import random
 import re
+import statistics
 import subprocess
 import sys
 import time
@@ -42,7 +45,7 @@ REGLAGES = os.path.join(ETC, "comptage.json")
 ECHANTILLONS = os.path.join(DONNEES, "echantillons")
 RUN = os.environ.get("IA_RUN_DIR", "/run/ia")
 CARTES = os.path.join(RUN, "bascule-comptage.json")   # present pendant une bascule des cartes (ia-bascule)
-IMAGE, CONTENEUR = "ia-station/comptage", "ia-comptage"
+IMAGE, CONTENEUR, COMPARAISON = "ia-station/comptage", "ia-comptage", "ia-comptage-comparaison"
 DEFAUTS = {"seuil": 0.4, "tuiles": 1, "intervalle": 1.0, "materiel": "cpu"}
 GARDE_IMAGES_J = 30
 VUE, VUE_DEMANDEE = os.path.join(DONNEES, "vue.jpg"), os.path.join(DONNEES, "vue-demandee")
@@ -331,7 +334,9 @@ def etat(a):
     if a.json:   # pour la console ; jamais le mot de passe de la camera
         r = {**DEFAUTS, **lire_json(REGLAGES)}
         version = version_image()
-        e.update(marche=marche, construit=version is not None, vue=(version or 0) >= 4, zone=bool(r.get("zone")),
+        e.update(marche=marche, construit=version is not None, vue=(version or 0) >= 4,
+                 comparaison="installer" if (version or 0) < 5 else "compter" if not os.path.exists(f"{DONNEES}/verite.json") else "",
+                 zone=bool(r.get("zone")),
                  reglages={c: r.get(c) for c in (*DEFAUTS, "adresse", "utilisateur", "canal", "port")},
                  mesures=os.path.exists(f"{DONNEES}/mesures.csv"))
         print(json.dumps(e))
@@ -369,12 +374,89 @@ def erreurs(couples):
             "proche": 100 * sum(abs(e) <= max(1, 0.1 * v) for (v, _), e in zip(couples, ecarts)) / n}
 
 
+SEUILS = (0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9)
+
+
+def ecarts_regles(verites, scores):
+    """Ecart (compte - verite) de chaque image, avec le seuil choisi sur toutes les AUTRES images : chaque
+    detecteur a son propre reglage, sans etre juge sur les images qui ont servi a le regler. Et le seuil a retenir."""
+    ecarts = {t: [sum(s >= t for s in ss) - v for v, ss in zip(verites, scores)] for t in SEUILS}
+    totaux = {t: sum(map(abs, e)) for t, e in ecarts.items()}
+    choisir = lambda i: min(SEUILS, key=lambda t: (totaux[t] - (abs(ecarts[t][i]) if i is not None else 0), abs(t - 0.4)))  # noqa: E731
+    return [ecarts[choisir(i)][i] for i in range(len(verites))], choisir(None)
+
+
+def comparer(_):
+    r, verite = reglages(zone=True), lire_json(f"{DONNEES}/verite.json")
+    if not verite:
+        raise Erreur("Comptez d'abord les images a la main (ia-comptage releve, puis bilan).")
+    exiger_image()
+    if version_image() < 5:
+        raise Erreur("Le detecteur installe ne contient pas D-FINE X : reinstallez-le (sudo ia-comptage construire).")
+    # Sur la carte du comptage s'il en a une (reglage ou bascule), sinon sur le processeur
+    fichier = os.path.join(RUN, "comptage-comparaison.json")
+    r.update(lire_json(CARTES))
+    os.makedirs(RUN, exist_ok=True)
+    ecrire(fichier, json.dumps(r))
+    print(f"Comparaison sur {len(verite)} image(s), {'processeur' if r['materiel'] == 'cpu' else 'carte ' + str(r['materiel'])}.", flush=True)
+    docker("rm", "-f", COMPARAISON)
+    try:
+        code = subprocess.run(["docker", "run", "--rm", "--name", COMPARAISON, *options_conteneur(r, fichier), IMAGE, "comparer"]).returncode
+    finally:
+        docker("rm", "-f", COMPARAISON)
+        os.remove(fichier)
+    if code:
+        raise Erreur("Comparaison interrompue. Relancez-la : elle reprend ou elle s'est arretee.")
+    resultats = lire_json(f"{DONNEES}/comparaison.json")["resultats"]
+    noms = [n for n in sorted(verite) if all(n in x for x in resultats.values())]
+    if not noms:
+        raise Erreur("Aucune image exploitable.")
+    verites = [verite[n] for n in noms]
+    print(f"\n{'Detecteur':30} {'erreur':>6} {'biais':>6} {'pire':>5} {'exact':>6} {'seuil':>6} {'s/image':>8}")
+
+    def ligne(titre, ecarts, seuil, duree):
+        x = erreurs([(v, v + e) for v, e in zip(verites, ecarts)])
+        print(f"{titre:30} {x['erreur_moyenne']:6.2f} {x['biais']:+6.2f} {x['pire']:5} {x['exact']:5.0f}% {seuil:>6} {duree:>8}")
+    service = [lire_json(f"{ECHANTILLONS}/{n}.json") for n in noms]
+    if all(service):
+        ligne("Comptage pendant la mesure", [e["compte"] - v for e, v in zip(service, verites)], service[0]["seuil"], "-")
+    meilleurs = {}
+    for cle, titre in (("large", "RF-DETR Large"), ("dfine", "D-FINE X")):
+        for tuiles, decoupe in ((1, "image entiere"), (3, "decoupee 3 x 3")):
+            x = resultats[f"{cle}-{tuiles}"]
+            ecarts, seuil = ecarts_regles(verites, [x[n]["scores"] for n in noms])
+            ligne(f"{titre}, {decoupe}", ecarts, seuil, f"{statistics.median(x[n]['ms'] for n in noms) / 1000:.2f}")
+            absolus = [abs(e) for e in ecarts]
+            if cle not in meilleurs or sum(absolus) < sum(meilleurs[cle][1]):
+                meilleurs[cle] = (f"{titre} ({decoupe}, seuil {seuil})", absolus)
+    # Difference image par image, et son intervalle a 95 % (reechantillonnage, tirage fixe : resultat reproductible)
+    (nom_r, err_r), (nom_d, err_d) = meilleurs["large"], meilleurs["dfine"]
+    diff, tirage = [d - r for r, d in zip(err_r, err_d)], random.Random(0)
+    moyennes = sorted(sum(tirage.choices(diff, k=len(diff))) / len(diff) for _ in range(4000))
+    bas, haut = moyennes[100], moyennes[-101]
+    print(f"\nD-FINE X se trompe moins sur {sum(d < 0 for d in diff)} image(s), RF-DETR Large sur {sum(d > 0 for d in diff)}, "
+          f"autant sur {sum(d == 0 for d in diff)}.\nErreur de D-FINE X moins celle de RF-DETR Large : "
+          f"{sum(diff) / len(diff):+.2f} personne par image (entre {bas:+.2f} et {haut:+.2f}).")
+    if len(noms) < 30:
+        print(f"Conclusion : pas assez d'images ({len(noms)}) pour choisir. Visez 100, a differentes heures.")
+    elif bas <= 0 <= haut:
+        print("Conclusion : pas de difference nette sur vos images. Gardez RF-DETR, deja en place.")
+    else:
+        print(f"Conclusion : {nom_d if haut < 0 else nom_r} compte mieux sur vos images.")
+        if haut < 0:
+            print("Le comptage en service n'utilise pas encore D-FINE X : demandez son ajout.")
+    if not all(os.path.exists(f"{ECHANTILLONS}/{n}-origine.jpg") for n in noms):
+        print("Attention : images enregistrees par une version plus ancienne, reduites et avec le contour de la zone. "
+              "Refaites une mesure avant de decider.")
+
+
 def bilan(a):
     noms, valeurs = lire_json(f"{DONNEES}/releve.json") or [], a.comptes.split(",")
     if not noms or len(noms) != len(valeurs):
         raise Erreur(f"{len(valeurs)} compte(s) pour {len(noms)} image(s) : refaites « ia-comptage releve ».")
     if not all(re.fullmatch(r"-|\d{1,4}", v) for v in valeurs):
         raise Erreur("Comptes attendus : nombres ou « - », separes par des virgules.")
+    ecrire(f"{DONNEES}/verite.json", json.dumps({n: int(v) for n, v in zip(noms, valeurs) if v != "-"}))
     lignes = [(int(v), lire_json(f"{ECHANTILLONS}/{n}.json")) for n, v in zip(noms, valeurs) if v != "-"]
     lignes = [(v, e) for v, e in lignes if e]
     if not lignes:
@@ -386,7 +468,7 @@ def bilan(a):
             x = erreurs(c)
             print(f"{nom:14} {x['images']:6} {x['erreur_moyenne']:11.2f} {x['biais']:+7.2f} {x['pire']:5} {x['exact']:5.0f}% {x['proche']:11.0f}%")
     essais = [(erreurs([(v, sum(s >= t for s in e["scores"])) for v, e in lignes])["erreur_moyenne"], t)
-              for t in (0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7)]
+              for t in SEUILS]
     err, seuil = min(essais, key=lambda x: (x[0], abs(x[1] - 0.4)))
     print(f"\nBiais negatif : des personnes sont oubliees ; positif : comptees en trop.\n"
           f"Meilleur seuil sur ces images : {seuil} (erreur moyenne {err:.2f}). A confirmer sur une nouvelle serie d'images.")
@@ -397,7 +479,7 @@ def bilan(a):
 def effacer(_):
     # L'enregistrement en cours s'arrete aussi, sinon de nouvelles images arriveraient aussitot
     for f in (glob.glob(f"{ECHANTILLONS}/*") + glob.glob(f"{DONNEES}/page-*.html")
-              + [f"{DONNEES}/echantillonnage.json", f"{DONNEES}/releve.json", f"{DONNEES}/image.jpg"]):
+              + [f"{DONNEES}/{n}.json" for n in ("echantillonnage", "releve", "verite", "comparaison")] + [ f"{DONNEES}/image.jpg"]):
         if os.path.exists(f):
             os.remove(f)
     print("Images effacees.")
@@ -416,7 +498,7 @@ def purger():
 def main():
     p = argparse.ArgumentParser(prog="ia-comptage", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="commande", required=True)
-    for f in (construire, image, verifier, demarrer, arreter, releve, effacer):
+    for f in (construire, image, verifier, demarrer, arreter, releve, comparer, effacer):
         s.add_parser(f.__name__).set_defaults(f=f)
     c = s.add_parser("camera"); c.set_defaults(f=camera)
     c.add_argument("adresse"); c.add_argument("utilisateur")

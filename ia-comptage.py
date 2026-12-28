@@ -126,7 +126,7 @@ def camera(a):
     mdp = getpass.getpass("Mot de passe de la camera : ") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n")
     if not mdp:
         raise Erreur("Mot de passe vide.")
-    r = lire_json(REGLAGES)
+    r = {**DEFAUTS, **lire_json(REGLAGES)}
     if (r.get("adresse"), r.get("canal")) != (a.adresse, a.canal):
         r.pop("zone", None)   # autre vue : l'ancienne zone n'a plus de sens
     r.update(adresse=a.adresse, utilisateur=a.utilisateur, mot_de_passe=mdp, canal=a.canal, port=a.port)
@@ -178,6 +178,8 @@ def b64(chemin):
 def capturer():
     """Prend une image (image.jpg) ; renvoie sa taille."""
     r = reglages()
+    if r != lire_json(REGLAGES):   # camera enregistree par une version qui n'ecrivait pas les valeurs par defaut
+        ecrire(REGLAGES, json.dumps(r))
     p = docker("run", "--rm", *options_conteneur({**r, "materiel": "cpu"}), IMAGE, "image", timeout=120)
     if p.returncode:
         if "401" in p.stderr:

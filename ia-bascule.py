@@ -381,7 +381,7 @@ def retablir(a):
     avant, actif = lire_json(AVANT), lire_json(ACTIF)
     effacer(CARTES, CONF_BASCULE, DROPIN, os.path.join(RUN, "comptage-cartes.json"))
     executer("systemctl", "daemon-reload")
-    executer("docker", "rm", "-f", "ia-comptage")
+    executer("docker", "rm", "-f", "ia-comptage", "ia-comptage-comparaison")   # une comparaison occuperait aussi la carte
     verrou = prendre_verrou(ATTENTE_VERROU_S)
     ok = None
     if avant.get("moteur") or a.demarrage:

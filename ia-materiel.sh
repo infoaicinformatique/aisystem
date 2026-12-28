@@ -14,6 +14,8 @@
 #                    ex. : sudo ia-materiel maj nvidia firmwares
 #   ia-materiel maj-nvidia        passe a la branche la plus recente du pilote NVIDIA « open »
 #   ia-materiel bloquer-nouveau   empeche le pilote libre « nouveau » de prendre les cartes NVIDIA
+#   ia-materiel noyau-gpu [--json]   le noyau du prochain demarrage a-t-il son module NVIDIA ? (code 3 : non)
+#   ia-materiel reparer-noyau     installe le module NVIDIA de ce noyau
 #   ia-materiel bios-uefi         redemarre directement dans le BIOS (mise a jour par Internet Flash)
 #
 # Sous Linux, il n'y a pas de « pilotes ASRock » a installer comme sous Windows : chipset AMD,
@@ -98,6 +100,91 @@ EOF
   local s; s=$(sans_pilote); [ -n "$s" ] && { echo "Sans pilote (inutile pour IA-Station si c'est le Wi-Fi) :"; sed 's/^/  /' <<< "$s"; }
   s=$(firmwares_manquants); [ -n "$s" ] && { echo "Firmwares manquants signales par le noyau :"; sed 's/^/  /' <<< "$s"; }
   echo "BIOS : page ASRock $(url_asrock)"
+}
+
+# ---------------------------------------------------------------- noyau et module NVIDIA
+# Un noyau installe sans son module NVIDIA laisse la machine sans cartes graphiques au redemarrage suivant
+noyau_suivant() { # noyau que GRUB demarrera ; vide si on ne sait pas le dire
+  python3 - "${IA_GRUB:-/boot/grub}" "${IA_GRUB_DEFAUT:-/etc/default/grub}" <<'EOF'
+import glob, re, sys
+def lire(f):
+    try:
+        with open(f, encoding="utf-8", errors="replace") as h:
+            return h.read()
+    except OSError:
+        return ""
+entrees = []   # (titre, identifiant, noyau)
+for bloc in re.split(r"(?m)^\s*(?=menuentry )", lire(sys.argv[1] + "/grub.cfg"))[1:]:
+    tete = bloc.split("\n", 1)[0]
+    noyau = re.search(r"(?m)^\s*linux\S*\s+\S*vmlinuz-(\S+)", bloc)
+    if noyau:
+        titre, ident = re.match(r"menuentry '([^']*)'", tete), re.search(r"menuentry_id_option '([^']*)'", tete)
+        entrees.append((titre and titre[1], ident and ident[1], noyau[1]))
+env = dict(l.split("=", 1) for l in lire(sys.argv[1] + "/grubenv").splitlines() if "=" in l and not l.startswith("#"))
+defaut = "0"
+for f in [sys.argv[2], *sorted(glob.glob(sys.argv[2] + ".d/*.cfg"))]:
+    for m in re.finditer(r"(?m)^\s*GRUB_DEFAULT=(.*)$", lire(f)):
+        defaut = m[1].strip().strip("\"'")
+choix = env.get("next_entry") or (env.get("saved_entry") or "0" if defaut == "saved" else defaut)
+if entrees and choix == "0":
+    print(entrees[0][2])
+else:
+    print(next((n for t, i, n in entrees if choix.split(">")[-1] in (t, i)), ""))
+EOF
+}
+examiner_noyau() { # remplit NG_ETAT (ok, absent, version, inconnu), NG_NOYAU, NG_PILOTE, NG_MODULE, NG_TEXTE
+  NG_ETAT=ok NG_TEXTE="" NG_MODULE="" NG_PILOTE=$(pilote_installe) NG_NOYAU=$(noyau_suivant)
+  [ -n "$NG_PILOTE" ] || return 0
+  if [ -z "$NG_NOYAU" ] || ! command -v modinfo >/dev/null; then
+    NG_ETAT=inconnu; NG_TEXTE="Noyau du prochain démarrage indéterminé : module NVIDIA non vérifié."; return 0
+  fi
+  local version; version=$(paquet "$NG_PILOTE"); version=${version#*:}; version=${version%%-*}
+  NG_MODULE=$(modinfo -k "$NG_NOYAU" -F version nvidia 2>/dev/null | head -1)
+  [ "$NG_MODULE" = "$version" ] && return 0
+  # Retour arriere programme : le systeme de fichiers sera remplace au demarrage, celui-ci ne dit rien
+  "$BIN/ia-instantane" etat --json 2>/dev/null | grep -q '"en_attente": true' && return 0
+  if [ -z "$NG_MODULE" ]; then
+    NG_ETAT=absent; NG_TEXTE="Le noyau $NG_NOYAU, qui démarrera au prochain redémarrage, n'a pas de module NVIDIA : les cartes graphiques seraient inutilisables."
+  else
+    NG_ETAT=version; NG_TEXTE="Le module NVIDIA du noyau $NG_NOYAU est en version $NG_MODULE, le pilote en version $version : les cartes graphiques seraient inutilisables après un redémarrage."
+  fi
+}
+noyau_gpu() {
+  examiner_noyau
+  if [ "$JSON" = 1 ]; then
+    python3 -c 'import json, sys; a = sys.argv[1:]; print(json.dumps({"ok": a[0] in ("ok", "inconnu"), "etat": a[0], "noyau": a[1], "module": a[2], "texte": a[3]}))' \
+      "$NG_ETAT" "$NG_NOYAU" "$NG_MODULE" "$NG_TEXTE"
+    return 0
+  fi
+  case "$NG_ETAT" in
+    ok) echo "OK : le noyau du prochain demarrage (${NG_NOYAU:-inconnu}) a son module NVIDIA${NG_MODULE:+ ($NG_MODULE)}." ;;
+    inconnu) echo "$NG_TEXTE" ;;
+    *) echo "ATTENTION : $NG_TEXTE Correction : sudo ia-materiel reparer-noyau" >&2; return 3 ;;
+  esac
+}
+reparer_noyau() {
+  racine; examiner_noyau
+  case "$NG_ETAT" in ok|inconnu) noyau_gpu; return ;; esac
+  echo "$NG_TEXTE"
+  local b module; b=$(grep -Eo '[0-9]+' <<< "$NG_PILOTE" | head -1); module="linux-modules-nvidia-$b-open-$NG_NOYAU"
+  apt-get update -q
+  if apt-cache show "$module" >/dev/null 2>&1; then
+    echo "== Installation de $module"
+    # --no-remove : jamais au prix d'un autre paquet
+    apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-remove "$module" "$NG_PILOTE"
+  elif command -v dkms >/dev/null && dkms status 2>/dev/null | grep -q '^nvidia'; then
+    echo "== Compilation du module (DKMS)"
+    dkms autoinstall -k "$NG_NOYAU"
+  else
+    echo "Ubuntu n'a pas encore publie $module."
+  fi
+  examiner_noyau
+  if [ "$NG_ETAT" != ok ]; then
+    echo "ECHEC : $NG_TEXTE Ne redemarrez pas ; reessayez plus tard (sudo ia-materiel reparer-noyau)." >&2
+    return 1
+  fi
+  echo "OK : le noyau $NG_NOYAU a maintenant son module NVIDIA ($NG_MODULE)."
+  if ! nvidia-smi >/dev/null 2>&1; then echo "Les cartes ne repondent pas encore : redemarrez la machine."; fi
 }
 
 # ---------------------------------------------------------------- installation
@@ -240,8 +327,8 @@ maj() { # maj [tout | firmwares microcode peripheriques nvidia noyau...] [--inst
         echo "== Pilote NVIDIA « open » (RTX 50xx) : correctifs de la branche, puis branche la plus recente"
         avant=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
         rr_avant=$(stat -c %Y /var/run/reboot-required 2>/dev/null || echo 0)
-        point_si --only-upgrade 'nvidia-*' 'libnvidia-*'
-        apt-get install -y -q --only-upgrade 'nvidia-*' 'libnvidia-*' >/dev/null 2>&1 || true
+        point_si --only-upgrade 'nvidia-*' 'libnvidia-*' 'linux-modules-nvidia-*'
+        apt-get install -y -q --only-upgrade 'nvidia-*' 'libnvidia-*' 'linux-modules-nvidia-*' >/dev/null 2>&1 || true
         # Changement de branche : ia-maj-systeme fait le point de retour s'il n'y en a pas encore
         POINT_FAIT=$point IA_SANS_POINT=1 "$BIN/ia-maj-systeme" --pilote
         # Redemarrage seulement si cette mise a jour l'a demande (pas un ancien avis)
@@ -259,9 +346,15 @@ maj() { # maj [tout | firmwares microcode peripheriques nvidia noyau...] [--inst
         [ "$avant" != "$apres" ] && { echo "Noyau HWE : ${avant:-absent} -> $apres"; redemarrer=1; } || echo "Noyau HWE a jour ($apres)" ;;
     esac
   done
+  # Le nouveau noyau doit avoir son module NVIDIA, sinon plus de cartes graphiques au redemarrage
+  if ! noyau_gpu >/dev/null 2>&1; then
+    echo "== Module NVIDIA du nouveau noyau"
+    reparer_noyau || true
+  fi
   if [ "$redemarrer" = 1 ]; then
     echo "IA-Station : materiel (${choix[*]})" >> /var/run/reboot-required.pkgs; touch /var/run/reboot-required
-    echo "Termine : redemarrez pour activer les nouvelles versions."
+    if noyau_gpu >/dev/null 2>&1; then echo "Termine : redemarrez pour activer les nouvelles versions."
+    else echo "Termine, mais ne redemarrez pas encore : module NVIDIA manquant (voir ci-dessus)."; fi
   else
     echo "Termine : tout etait deja a jour."
   fi
@@ -274,13 +367,16 @@ case "${1:-}" in
   verifier) verifier ;;
   maj) shift; maj "$@" ;;
   bloquer-nouveau) bloquer_nouveau ;;
+  noyau-gpu) noyau_gpu ;;
+  reparer-noyau) reparer_noyau ;;
   maj-nvidia) racine; "$BIN/ia-maj-systeme" --pilote ;;
   bios-uefi)
     racine
+    noyau_gpu || exit 3
     echo "Redemarrage dans le BIOS. Mise a jour : onglet « Tool », « Instant Flash » (fichier sur cle USB FAT32)"
     echo "ou « Internet Flash » (telechargement direct, cable reseau branche). Les reglages du BIOS peuvent revenir"
     echo "aux valeurs d'usine apres la mise a jour : reverifiez EXPO, Above 4G Decoding et Resizable BAR."
     systemctl stop vllm vllm2 >/dev/null 2>&1 || true
     systemctl reboot --firmware-setup ;;
-  *) sed -n '2,27p' "$0"; exit 1 ;;
+  *) sed -n '2,29p' "$0"; exit 1 ;;
 esac

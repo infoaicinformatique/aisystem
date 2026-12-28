@@ -212,6 +212,8 @@ sudo reboot
 
 **Mises à jour ensuite** (console, onglet « Mises à jour », carte « Matériel et pilotes ») : « Tout mettre à jour », ou seulement les éléments cochés. Un point de retour est créé avant chaque mise à jour. La carte permet aussi de redémarrer directement dans le BIOS. Le BIOS se met à jour depuis le BIOS lui-même : onglet Tool, puis **Instant Flash**, ou **Internet Flash**, qui télécharge la dernière version.
 
+**Avant un redémarrage**, IA-Station vérifie que le noyau qui va démarrer a son module NVIDIA, dans la version du pilote (Ubuntu publie parfois le noyau avant le module ; les cartes seraient alors inutilisables). Sinon, le redémarrage depuis la console est bloqué, une alerte part et un bouton installe le module manquant ; chaque mise à jour du système le tente aussi d'elle-même. En terminal : `sudo ia-materiel noyau-gpu`, puis `sudo ia-materiel reparer-noyau`. Un `sudo reboot` tapé à la main n'est pas bloqué.
+
 ```bash
 sudo ia-materiel etat
 ```
@@ -883,7 +885,7 @@ sudo ia-combinaisons appliquer qwen3.6-35b-a3b-nvfp4-images
 
 Compte les personnes présentes dans une zone avec **une caméra Hikvision** (ou une voie d'enregistreur), pour mesurer la précision avant d'aller plus loin. Un détecteur (RF-DETR, licence Apache 2.0) compte ; le modèle de texte n'intervient pas. Par défaut, tout tourne **sur le processeur** (4 cœurs au plus) : les cartes graphiques et le modèle ne sont pas touchés.
 
-**Dans la console**, onglet « Comptage » : installez le détecteur, enregistrez la caméra, prenez une image et dessinez la zone au sol, puis démarrez. Le nombre de personnes s'actualise toutes les 3 secondes. « Voir l'image » affiche la caméra, actualisée toutes les 3 secondes, avec la tête de chaque personne encadrée (vert : comptée ; gris : hors de la zone) et le nombre de personnes en haut à gauche ; « Télécharger l'image » enregistre l'image affichée. Le même onglet sert à mesurer la précision, à régler le détecteur et à télécharger les mesures (CSV).
+**Dans la console**, onglet « Comptage » : installez le détecteur, enregistrez la caméra, prenez une image et dessinez la zone au sol, puis démarrez. Le nombre de personnes s'actualise toutes les 3 secondes. « Voir l'image » affiche la caméra, actualisée toutes les 3 secondes, avec la tête de chaque personne encadrée (vert : comptée ; gris : hors de la zone) et le nombre de personnes en haut à gauche ; « Télécharger l'image » enregistre l'image affichée. Cette image a aussi sa propre adresse, à ouvrir sur un autre écran : `https://aistation.local:8443/comptage` (même mot de passe que la console). Le même onglet sert à mesurer la précision, à régler le détecteur et à télécharger les mesures (CSV).
 
 **En terminal**, les mêmes étapes :
 

@@ -64,6 +64,13 @@ point_de_retour() {
   export IA_SANS_POINT=1   # le crochet apt d'ia-instantane n'a pas a en refaire un
 }
 
+# Le noyau du prochain demarrage doit avoir son module NVIDIA (Ubuntu publie parfois l'un avant l'autre)
+controler_noyau() {
+  "$BIN/ia-materiel" noyau-gpu >/dev/null 2>&1 && return 0
+  etape "Module NVIDIA du nouveau noyau"
+  "$BIN/ia-materiel" reparer-noyau || echo "Le redemarrage depuis la console reste bloque jusque-la."
+}
+
 maj_systeme() {
   etape "Paquets Ubuntu"
   apt-get update -q
@@ -71,6 +78,7 @@ maj_systeme() {
   nombre=$(apt-get -s -o Dpkg::Options::=--force-confold full-upgrade 2>/dev/null | grep -c '^Inst ' || true)
   if [ "${nombre:-0}" = 0 ]; then
     echo "Aucun paquet a mettre a jour."
+    controler_noyau
     return 0
   fi
   echo "$nombre paquet(s) a mettre a jour."
@@ -81,6 +89,7 @@ maj_systeme() {
     marquer_redemarrage "pilote NVIDIA mis a jour"
     echo "Le pilote NVIDIA a ete mis a jour : redemarrage necessaire."
   fi
+  controler_noyau
   redemarrage_requis && echo "Redemarrage necessaire (noyau ou pilote)." || true
 }
 
@@ -99,6 +108,7 @@ maj_pilote() {
     else apt-get install -y -q "$dispo"; fi
     marquer_redemarrage "pilote NVIDIA $dispo"
     echo "$dispo installe : redemarrage necessaire pour l'activer."
+    controler_noyau
   else
     echo "Deja sur la branche la plus recente (les correctifs arrivent avec « --systeme »)."
   fi

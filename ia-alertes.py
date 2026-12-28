@@ -46,6 +46,7 @@ HEURE = 3600
 REGLES = {
     "vllm": (15 * 60, 6 * HEURE),        # le chargement d'un modele prend plusieurs minutes
     "gpu": (3 * 60, 6 * HEURE),
+    "noyau_gpu": (10 * 60, 24 * HEURE),  # le temps qu'une mise a jour en cours installe aussi le module
     "temperature": (90, 6 * HEURE),      # deux verifications de suite
     "disque": (0, 12 * HEURE),
     "unite": (0, 12 * HEURE),
@@ -481,6 +482,16 @@ def constats(conf, etat):
             if "RB" in statut:
                 trouves.append(("onduleur_batterie", "onduleur_batterie", "info", "Batterie de l'onduleur à remplacer",
                                 "L'onduleur signale une batterie usée : son autonomie n'est plus garantie."))
+
+    # Noyau du prochain demarrage sans module NVIDIA : cartes perdues au redemarrage suivant
+    _, sortie = executer([f"{BIN}/ia-materiel", "noyau-gpu", "--json"], 30)
+    try:
+        noyau = json.loads(sortie)
+    except ValueError:
+        noyau = {}
+    if noyau.get("ok") is False:
+        trouves.append(("noyau_gpu", "noyau_gpu", "alerte", "Ne redémarrez pas : module NVIDIA manquant",
+                        f"{noyau['texte']} Dans la console : « Installer le module NVIDIA » (ou « sudo ia-materiel reparer-noyau »)."))
 
     # Redemarrage en attente depuis plus d'un jour
     try:

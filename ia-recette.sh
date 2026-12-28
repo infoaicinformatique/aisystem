@@ -58,6 +58,9 @@ if command -v ia-instantane >/dev/null || [ -x "$BIN/ia-instantane" ]; then
 fi
 [ -f /var/run/reboot-required ] && note ATTENTION "Redemarrage" "en attente : $(sort -u /var/run/reboot-required.pkgs 2>/dev/null | tr '\n' ' ')"
 
+if NOYAU_GPU=$("$BIN/ia-materiel" noyau-gpu 2>&1); then note OK "Noyau du prochain demarrage" "$NOYAU_GPU"
+else note ECHEC "Noyau du prochain demarrage" "$NOYAU_GPU"; fi
+
 # ------------------------------------------------------------------ cartes graphiques
 section "Cartes graphiques"
 lsmod | grep -q '^nouveau' && note ECHEC "Pilote nouveau" "charge : il prend les cartes au pilote NVIDIA (sudo ia-materiel bloquer-nouveau puis redemarrer)"

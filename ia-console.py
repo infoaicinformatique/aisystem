@@ -321,6 +321,7 @@ ACTIONS = {
     "outils_retour": ("Retour à la version précédente des outils d'IA-Station", commande("ia-maj-systeme", "--outils-retour")),
     "materiel_verifier": ("Recherche des mises à jour du matériel", commande("ia-materiel", "verifier")),
     "materiel_maj": ("Mise à jour de tout le matériel", commande("ia-materiel", "maj", "tout")),
+    "reparer_noyau": ("Installation du module NVIDIA du nouveau noyau", commande("ia-materiel", "reparer-noyau")),
     "materiel_installer": ("Installation des pilotes du matériel", commande("ia-materiel", "installer")),
     "claude_installer": ("Installation de Claude Code (prise en main à distance)", commande("ia-claude-distance", "installer")),
     "claude_activer": ("Prise en main à distance : activation", commande("ia-claude-distance", "activer")),
@@ -604,8 +605,18 @@ def etat_systeme():
         "noyau_optimise": "pcie_aspm=off" in cmdline,
         "mitigations": "desactivees" if "mitigations=off" in cmdline else "actives",
         "tuned": (executer(["tuned-adm", "active"]).split(":", 1)[-1].strip() or "inactif"),
-        "redemarrage": os.path.exists(FLAG_REDEMARRAGE), "raisons": raisons,
+        "redemarrage": os.path.exists(FLAG_REDEMARRAGE), "raisons": raisons, "noyau_gpu": noyau_gpu(),
     }
+
+
+NOYAU_GPU = {"date": 0, "etat": None}
+
+
+def noyau_gpu(frais=False):
+    """Le noyau du prochain demarrage a-t-il son module NVIDIA ? (affichage : relu chaque minute, plus souvent en cas de probleme)"""
+    if frais or time.time() - NOYAU_GPU["date"] > (5 if (NOYAU_GPU["etat"] or {}).get("ok") is False else 60):
+        NOYAU_GPU.update(date=time.time(), etat=json_outil("ia-materiel", "noyau-gpu", "--json", timeout=30))
+    return NOYAU_GPU["etat"]
 
 
 def etat_maj():
@@ -1301,7 +1312,10 @@ class Console(http.server.BaseHTTPRequestHandler):
     def traiter_get(self):
         url = urlparse(self.path)
         statiques = {"/": (PAGE, "text/html; charset=utf-8"), "/app.css": (CSS, "text/css; charset=utf-8"),
-                     "/app.js": (JS, "application/javascript; charset=utf-8")}
+                     "/app.js": (JS, "application/javascript; charset=utf-8"),
+                     # Image de comptage seule, a ouvrir directement ; l'image, elle, demande la connexion
+                     "/comptage": (PAGE_VUE, "text/html; charset=utf-8"), "/comptage.css": (CSS_VUE, "text/css; charset=utf-8"),
+                     "/comptage.js": (JS_VUE, "application/javascript; charset=utf-8")}
         if url.path in statiques:
             return self.envoyer(200, *statiques[url.path])
         if not url.path.startswith("/api/"):
@@ -2233,6 +2247,10 @@ class Console(http.server.BaseHTTPRequestHandler):
         return self.json({"message": f"{titre} : lancé.", "tache": nom})
 
     def action(self, nom):
+        if nom in ("redemarrer_machine", "redemarrer_bios"):
+            noyau = noyau_gpu(frais=True) or {}
+            if noyau.get("ok") is False:
+                return self.json({"erreur": f"Redémarrage bloqué. {noyau['texte']} Cliquez d'abord sur « Installer le module NVIDIA »."}, 409)
         if nom in ("redemarrer_machine", "redemarrer_bios", "redemarrer_vllm"):
             quoi = "le moteur d'inférence" if nom == "redemarrer_vllm" else "la machine"
             webhook("maintenance.prevue", f"Redémarrage de {quoi}",
@@ -2251,6 +2269,53 @@ class Console(http.server.BaseHTTPRequestHandler):
 
 
 # ================================================================ interface (HTML / CSS / JS)
+
+PAGE_VUE = """<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comptage - IA-Station</title><link rel="stylesheet" href="/comptage.css"></head>
+<body><img id="image" alt="Image de la caméra, têtes encadrées et nombre de personnes" hidden><p id="texte" role="status">Préparation de la première image…</p>
+<nav><button id="telecharger" disabled>Télécharger l'image</button><button id="plein">Plein écran</button><a href="/">Console</a></nav>
+<script src="/comptage.js"></script></body></html>"""
+
+CSS_VUE = """body{margin:0;height:100dvh;display:flex;flex-direction:column;background:#0b0d12;color:#e8eaf0;font:16px system-ui,sans-serif}
+#image{flex:1;min-height:0;width:100%;object-fit:contain}[hidden]{display:none!important}
+#texte{margin:auto;padding:16px;text-align:center}#image:not([hidden])+#texte{margin:0 auto;padding:8px 16px}#texte:empty{display:none}
+nav{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;align-items:center;padding:10px}:fullscreen nav{display:none}
+button,a{font:inherit;color:inherit;background:#232733;border:1px solid #3d4458;border-radius:8px;padding:8px 14px;text-decoration:none;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}"""
+
+JS_VUE = r"""'use strict';
+const $ = s => document.querySelector(s), opts = {credentials: 'same-origin', headers: {'X-IA-Console': '1'}};
+let vue = null, prochainEtat = 0;
+async function raison() {   // pourquoi il n'y a pas d'image (demande au plus toutes les 10 s)
+  if (Date.now() < prochainEtat) return $('#texte').textContent;
+  prochainEtat = Date.now() + 10000;
+  const r = await fetch('/api/comptage', opts), c = r.ok ? await r.json() : {};
+  if (c.absent) return 'Comptage indisponible.';
+  if (!c.marche) return 'Le comptage est arrêté : démarrez-le dans la console, onglet « Comptage ».';
+  if (!c.vue) return 'Réinstallez le détecteur, puis relancez le comptage (console, onglet « Comptage »).';
+  return c.ok ? (vue ? 'Image figée : la suivante tarde.' : 'Préparation de la première image…') : 'Comptage indisponible : ' + c.erreur + '.';
+}
+async function charger() {
+  if (!document.hidden) try {
+    const r = await fetch('/api/comptage/vue', opts);
+    if (r.status === 401) { location.href = '/#comptage'; return; }   // connexion, puis retour ici
+    if (r.status === 200) {
+      const contenu = await r.blob(), l = new FileReader();
+      await new Promise((ok, ko) => { l.onload = ok; l.onerror = ko; l.readAsDataURL(contenu); });
+      vue = {contenu, date: r.headers.get('X-Date')}; $('#image').src = l.result;
+      $('#image').hidden = $('#telecharger').disabled = false; $('#texte').textContent = ''; prochainEtat = 0;
+    } else $('#texte').textContent = await raison();
+  } catch { $('#texte').textContent = 'La station ne répond pas.'; }
+  setTimeout(charger, 3000);
+}
+$('#telecharger').onclick = () => {
+  const a = document.createElement('a'), url = URL.createObjectURL(vue.contenu);
+  a.href = url; a.download = `comptage-${vue.date}.jpg`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 10000); };
+$('#plein').hidden = !document.documentElement.requestFullscreen;
+$('#plein').onclick = () => document.documentElement.requestFullscreen();
+charger();
+"""
 
 PAGE = """<!doctype html>
 <html lang="fr"><head><meta charset="utf-8">
@@ -2283,7 +2348,8 @@ PAGE = """<!doctype html>
   </header>
   <div id="bandeau" class="bandeau" hidden>
     <span id="bandeau-texte"></span>
-    <button class="danger petit" data-action="redemarrer_machine" data-confirmer="Redémarrer la machine maintenant ? L'inférence sera interrompue 2 à 3 minutes.">Redémarrer la machine</button>
+    <button class="petit" id="btn-reparer-noyau" data-action="reparer_noyau" hidden>Installer le module NVIDIA</button>
+    <button class="danger petit" id="btn-redemarrer" data-action="redemarrer_machine" data-confirmer="Redémarrer la machine maintenant ? L'inférence sera interrompue 2 à 3 minutes.">Redémarrer la machine</button>
   </div>
   <main>
     <section id="tableau" class="onglet">
@@ -2779,6 +2845,7 @@ PAGE = """<!doctype html>
         <img id="comptage-image" alt="Image de la caméra, têtes encadrées et nombre de personnes" hidden>
         <p class="discret">Cadre vert : personne comptée. Cadre gris : personne hors de la zone jaune. Le nombre est celui de cette image ; celui du tableau est lissé sur 10 secondes.</p>
         <div class="boutons"><button type="button" id="comptage-telecharger" class="principal" disabled>Télécharger l'image</button><button type="button" id="comptage-vue-fermer">Fermer</button></div>
+        <p>Adresse de cette image seule, à ouvrir sur un autre écran (connexion demandée) : <a id="comptage-adresse" href="/comptage" target="_blank" rel="noopener"></a></p>
       </div>
       <div class="carte">
         <h2>Caméra et zone</h2>
@@ -3357,7 +3424,9 @@ $('#f-connexion').addEventListener('submit', async e => {
   const r = await fetch('/api/connexion', {method: 'POST', credentials: 'same-origin',
     headers: {'X-IA-Console': '1', 'Content-Type': 'application/json'}, body: JSON.stringify({mdp: f.mdp.value, code: f.code.value})});
   const d = await r.json().catch(() => ({}));
-  if (r.ok) { f.reset(); $('#champ-code').hidden = true; $('#err-connexion').textContent = ''; demarrer(); return; }
+  if (r.ok) { f.reset(); $('#champ-code').hidden = true; $('#err-connexion').textContent = '';
+    if (location.hash === '#comptage') { location.replace('/comptage'); return; }   // venu de la page de l'image
+    demarrer(); return; }
   if (d.deux_facteurs) { $('#champ-code').hidden = false; f.code.focus(); }
   $('#err-connexion').textContent = d.erreur || ('Erreur ' + r.status);
 });
@@ -3507,8 +3576,10 @@ async function rafraichir() {
   dl($('#detail-maj'), [...lignesMaj, ['vLLM (nouvelle version)', dispo ? dispo.vllm : null]]);
   afficherRecette(e.recette); afficherInstantane(e.instantane); afficherAlertes(e.alertes);
   afficherTelechargements(e.telechargements); afficherOnduleur(e.onduleur);
-  $('#bandeau').hidden = !s.redemarrage;
-  $('#bandeau-texte').textContent = 'Redémarrage nécessaire' + (s.raisons.length ? ' : ' + s.raisons.join(', ') : '') + '.';
+  const sansModule = !!s.noyau_gpu && s.noyau_gpu.ok === false;
+  $('#bandeau').hidden = !s.redemarrage && !sansModule;
+  $('#btn-reparer-noyau').hidden = !sansModule; $('#btn-redemarrer').hidden = sansModule;
+  $('#bandeau-texte').textContent = sansModule ? 'Ne redémarrez pas. ' + s.noyau_gpu.texte : 'Redémarrage nécessaire' + (s.raisons.length ? ' : ' + s.raisons.join(', ') : '') + '.';
   if (e.tache && e.tache.code === null && !suiviTache) suivreTache(e.tache.nom);
 }
 
@@ -4661,6 +4732,7 @@ function fermerVue() {
 }
 $('#comptage-voir').addEventListener('click', () => {
   $('#comptage-vue').hidden = false; $('#comptage-vue').scrollIntoView({behavior: 'smooth'}); chargerVue(); });
+$('#comptage-adresse').textContent = location.origin + '/comptage';
 $('#comptage-vue-fermer').addEventListener('click', fermerVue);
 $('#comptage-telecharger').addEventListener('click', () => {
   if (!imageVue) return;

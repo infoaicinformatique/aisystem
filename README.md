@@ -943,7 +943,7 @@ sudo ia-bascule activer                                                  # chaqu
 - **Nuit d'indexation** : les deux créneaux ne peuvent pas se chevaucher, l'outil le refuse. Le verrou du moteur est tenu pendant la bascule : studio, réglages et mises à jour attendent ou refusent de démarrer.
 - **Panne** : si la bascule échoue ou si son service est tué, tout est remis comme avant. Après un redémarrage de la machine, le modèle revient et le comptage reprend sur le processeur ; la bascule attend le créneau suivant.
 - **Choix du détecteur** : `sudo ia-bascule configurer --detecteur dfine` compte avec D-FINE X pendant la bascule, `large` revient à RF-DETR Large (console : même carte, « Détecteur »). Sans `--seuil`, le seuil est celui du comptage ordinaire, ou le seuil conseillé si les deux détecteurs ne sont pas de la même famille.
-- **Vidéo décodée sur la carte** (NVDEC, H.264 et H.265), comme la détection. Si la carte ne sait pas décoder le flux, le processeur prend le relais, et la ligne « Calcul » de la console le dit. Même chose avec `ia-comptage regler --materiel 0` ou `1`.
+- **Vidéo décodée sur la carte** (NVDEC, H.264 et H.265), comme la détection. Le conteneur reçoit toutes les cartes mais n'en utilise qu'une : avec une seule des deux, le pilote NVIDIA (depuis la branche 570) refuse de décoder. Si la carte ne sait pas décoder le flux, le processeur prend le relais, et la ligne « Calcul » de la console le dit. Même chose avec `ia-comptage regler --materiel 0` ou `1`.
 - **Détecteur installé avant cette version** : réinstallez-le (`sudo ia-comptage construire`), la bascule le demande.
 - **Précision** : refaites une mesure pendant une bascule. Le meilleur seuil peut différer entre les deux détecteurs (`sudo ia-bascule configurer --seuil`).
 

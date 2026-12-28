@@ -112,7 +112,10 @@ def options_conteneur(r, fichier=REGLAGES):
     o = ["--network", "host", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp",
          "--cpus", "4", "--memory", "6g" if r["materiel"] == "cpu" else "12g", "-v", f"{fichier}:/reglages.json:ro", "-v", f"{DONNEES}:/donnees",
          "-v", "/etc/localtime:/etc/localtime:ro"]
-    return o + (["--gpus", f"device={r['materiel']}",
+    # Toutes les cartes sont montrees au conteneur, et CUDA n'en utilise qu'une : depuis la branche 570 du pilote,
+    # le decodeur video repond « aucune carte » si le conteneur ne recoit qu'une partie des cartes de la machine
+    # (NVIDIA/nvidia-container-toolkit, tickets 1249 et 1415). PCI_BUS_ID : meme numerotation que nvidia-smi
+    return o + (["--gpus", "all", "-e", "CUDA_DEVICE_ORDER=PCI_BUS_ID", "-e", f"CUDA_VISIBLE_DEVICES={r['materiel']}",
                  # « video » : decodeur video de la carte (NVDEC), absent par defaut des conteneurs
                  "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility,video"] if r["materiel"] != "cpu" else [])
 

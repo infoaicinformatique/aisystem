@@ -32,7 +32,7 @@ IMAGE_PERIMEE_S = 10      # image plus ancienne : la camera ne repond plus, on n
 
 def lire_reglages():
     with open(REGLAGES, encoding="utf-8") as f:
-        return json.load(f)
+        return {"seuil": 0.4, "tuiles": 1, "intervalle": 1.0, "materiel": "cpu", **json.load(f)}
 
 
 def ecrire(chemin, texte):

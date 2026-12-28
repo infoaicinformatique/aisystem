@@ -92,7 +92,9 @@ def options_conteneur(r, fichier=REGLAGES):
     o = ["--network", "host", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp",
          "--cpus", "4", "--memory", "6g" if r["materiel"] == "cpu" else "12g", "-v", f"{fichier}:/reglages.json:ro", "-v", f"{DONNEES}:/donnees",
          "-v", "/etc/localtime:/etc/localtime:ro"]
-    return o + (["--gpus", f"device={r['materiel']}"] if r["materiel"] != "cpu" else [])
+    return o + (["--gpus", f"device={r['materiel']}",
+                 # « video » : decodeur video de la carte (NVDEC), absent par defaut des conteneurs
+                 "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility,video"] if r["materiel"] != "cpu" else [])
 
 
 def exiger_image():
@@ -100,10 +102,10 @@ def exiger_image():
         raise Erreur("Conteneur absent : sudo ia-comptage construire")
 
 
-def exiger_grand_detecteur():
+def exiger_image_cartes():
     exiger_image()
-    if docker("image", "inspect", "-f", '{{index .Config.Labels "ia.comptage"}}', IMAGE).stdout.strip() != "2":
-        raise Erreur("Detecteur installe avant la bascule des cartes : reinstallez-le (sudo ia-comptage construire).")
+    if docker("image", "inspect", "-f", '{{index .Config.Labels "ia.comptage"}}', IMAGE).stdout.strip() != "3":
+        raise Erreur("Le detecteur installe est trop ancien pour les cartes : reinstallez-le (sudo ia-comptage construire).")
 
 
 def construire(_):
@@ -188,7 +190,7 @@ def capturer():
 def verifier(_):
     """Avant une bascule : le comptage est pret et la camera repond."""
     reglages(zone=True)
-    exiger_grand_detecteur()
+    exiger_image_cartes()
     taille = capturer()
     os.remove(f"{DONNEES}/image.jpg")
     print(f"Camera prete ({taille}).")
@@ -235,15 +237,21 @@ def appliquer(texte):
         print("Ensuite : sudo ia-comptage demarrer")
 
 
+def materiel(e):
+    if e["materiel"] == "cpu":
+        return "processeur"
+    return f"carte {e['materiel']}, video decodee par " + ("la carte" if e.get("decodage") == "carte" else "le processeur")
+
+
 def demarrer(_):
     r, fichier, relance = reglages(zone=True), REGLAGES, "unless-stopped"
-    exiger_image()
     if os.path.exists(CARTES):
         # Bascule : reglages propres aux cartes, dans /run. Pas de relance par Docker, qui remettrait ce conteneur
         # en route avec la machine, en concurrence avec le modele de texte ; ia-bascule le surveille
         r.update(lire_json(CARTES))
         fichier, relance = os.path.join(RUN, "comptage-cartes.json"), "no"
         ecrire(fichier, json.dumps(r))
+    exiger_image() if r["materiel"] == "cpu" else exiger_image_cartes()
     docker("rm", "-f", CONTENEUR)
     if os.path.exists(f"{DONNEES}/etat.json"):
         os.remove(f"{DONNEES}/etat.json")
@@ -255,7 +263,7 @@ def demarrer(_):
     while time.time() < fin:
         e = lire_json(f"{DONNEES}/etat.json")
         if e.get("ok"):
-            print(f"Comptage en marche : {e['personnes']} personne(s) dans la zone, {e['ms_par_image']} ms par image ({e['materiel']}).")
+            print(f"Comptage en marche : {e['personnes']} personne(s) dans la zone, {e['ms_par_image']} ms par image ({materiel(e)}).")
             return
         time.sleep(1)
     raise Erreur("Pas encore de resultat : " + (e.get("erreur") or "le detecteur ne demarre pas") + f" (docker logs {CONTENEUR})")
@@ -281,7 +289,7 @@ def etat(a):
                  mesures=os.path.exists(f"{DONNEES}/mesures.csv"))
         print(json.dumps(e))
         return
-    print(f"{e['personnes']} personne(s) dans la zone ({e['ms_par_image']} ms par image, {e['image']}, {e['materiel']})." if e["ok"]
+    print(f"{e['personnes']} personne(s) dans la zone ({e['ms_par_image']} ms par image, {e['image']}, {materiel(e)})." if e["ok"]
           else f"Comptage indisponible : {e['erreur']}")
     print(f"Images de mesure : {e['echantillons']} enregistree(s), {e['echantillons_restants']} a venir.")
 

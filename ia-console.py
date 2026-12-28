@@ -4584,7 +4584,8 @@ async function chargerComptage() {
     ['Personnes dans la zone', c.ok ? c.personnes : '–', c.ok ? 'etat-ok' : ''],
     ['État', c.ok ? 'en marche' : manque || (c.marche ? c.erreur : 'arrêté'), c.ok ? 'etat-ok' : c.marche && !manque ? 'etat-ko' : 'etat-att'],
     ['Caméra', r.adresse ? `${r.adresse} · canal ${r.canal}${c.ok ? ' · ' + c.image : ''}` : 'aucune'],
-    ['Calcul', ((c.ok ? c.materiel : r.materiel) === 'cpu' ? 'processeur' : 'carte graphique ' + (c.ok ? c.materiel : r.materiel)) + (c.ok ? ` · ${c.ms_par_image} ms par image` : '')],
+    ['Calcul', ((c.ok ? c.materiel : r.materiel) === 'cpu' ? 'processeur' : 'carte graphique ' + (c.ok ? c.materiel : r.materiel)
+      + (c.ok ? c.decodage === 'carte' ? ' (vidéo et détection)' : ' (détection ; vidéo décodée par le processeur)' : '')) + (c.ok ? ` · ${c.ms_par_image} ms par image` : '')],
     ['Images de mesure', `${c.echantillons} enregistrée(s), ${c.echantillons_restants} à venir`]]);
   $('#comptage-csv').hidden = !c.mesures;
   afficherBascule(c.bascule, manque);

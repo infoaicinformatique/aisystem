@@ -337,7 +337,7 @@ def prendre_les_cartes(r, fin, verifie):
         if time.time() > limite or ARRET["demande"]:
             raise Erreur(f"la carte {carte} n'a que {libre} Mio libres apres l'arret du modele (nvidia-smi)")
         time.sleep(2)
-    outil("ia-comptage", "demarrer", check=True, timeout=150)
+    dire(outil("ia-comptage", "demarrer", check=True, timeout=150).strip())
     if leger and not repond(CHARGEMENT_S) and not ARRET["demande"]:
         raise Erreur(f"le modele {r['modele']} ne repond pas sur une carte (journalctl -u vllm)")
     ecrire_json(ACTIF, {**lire_json(ACTIF), "pret": True})

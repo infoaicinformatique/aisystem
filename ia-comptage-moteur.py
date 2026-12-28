@@ -41,34 +41,84 @@ def ecrire(chemin, texte):
     os.replace(chemin + ".tmp", chemin)
 
 
+def decodeur_carte():
+    """Verifie le decodeur video de la carte (NVDEC), sans toucher a la camera. Renvoie None, ou la raison du refus."""
+    try:
+        from av.codec.hwaccel import HWDevice
+        HWDevice("cuda")
+        return None
+    except Exception as e:   # bibliotheque absente, pilote sans la fonction « video »...
+        return type(e).__name__
+
+
 class Camera(threading.Thread):
-    """Lit le flux en continu et ne garde que la derniere image ; se reconnecte toute seule."""
+    """Lit le flux en continu et ne garde que la derniere image ; se reconnecte toute seule.
+    Comptage sur une carte : la video y est aussi decodee (sinon, par le processeur, et etat.json le dit)."""
 
     def __init__(self, r):
         super().__init__(daemon=True)
         self.url = (f"rtsp://{quote(r['utilisateur'], safe='')}:{quote(r['mot_de_passe'], safe='')}@"
                     f"{r['adresse']}:{r['port']}/Streaming/Channels/{r['canal']}")
         self.verrou, self.image, self.date, self.echecs = threading.Lock(), None, 0, 0
+        self.carte = r["materiel"] != "cpu"
+        if self.carte and (raison := decodeur_carte()):
+            self.vers_processeur(raison)
+
+    def vers_processeur(self, raison):
+        self.carte = False
+        print(f"Decodage video sur la carte impossible ({raison}) : decodage par le processeur.", file=sys.stderr, flush=True)
+
+    def garder(self, image):
+        with self.verrou:
+            self.image, self.date = image, time.time()
+        self.echecs = 0
+
+    def lire_processeur(self):
+        flux = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG,
+                                [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10000])
+        while flux.isOpened():
+            ok, image = flux.read()
+            if not ok:
+                break
+            self.garder(image)
+        flux.release()
+
+    def lire_carte(self):
+        import av
+        from av.codec.hwaccel import HWAccel
+        rates, recue = 0, False
+        try:
+            with av.open(self.url, options={"rtsp_transport": "tcp"}, timeout=(10, 10),
+                         hwaccel=HWAccel("cuda", allow_software_fallback=False)) as flux:
+                for paquet in flux.demux(flux.streams.video[0]):
+                    try:
+                        for image in paquet.decode():
+                            self.garder(image)   # convertie seulement si elle est analysee
+                            recue, rates = True, 0
+                    except Exception as e:       # image abimee, ou format que la carte ne sait pas decoder
+                        rates += 1
+                        if rates >= 50:
+                            if not recue:
+                                self.vers_processeur(type(e).__name__)
+                            return
+        except (OSError, av.error.FFmpegError) as e:   # camera injoignable, refus... Jamais le message complet : il contient le mot de passe
+            print(f"Camera : {type(e).__name__}", file=sys.stderr, flush=True)
+        except Exception as e:   # flux ouvert, mais refuse par le decodeur
+            self.vers_processeur(type(e).__name__)
 
     def run(self):
         while True:
-            flux = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG,
-                                    [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10000])
-            while flux.isOpened():
-                ok, image = flux.read()
-                if not ok:
-                    break
-                with self.verrou:
-                    self.image, self.date = image, time.time()
-                self.echecs = 0
-            flux.release()
+            (self.lire_carte if self.carte else self.lire_processeur)()
             self.echecs += 1
             # Essais de plus en plus espaces : Hikvision verrouille le compte apres plusieurs refus de suite
             time.sleep(min(3 * 4 ** (self.echecs - 1), 300) if self.echecs < 6 else 300)
 
     def derniere(self):
         with self.verrou:
-            return (self.image, self.date) if time.time() - self.date < IMAGE_PERIMEE_S else (None, self.date)
+            image, date = self.image, self.date
+        if time.time() - date >= IMAGE_PERIMEE_S:
+            return None, date
+        return (image if isinstance(image, np.ndarray) else image.to_ndarray(format="bgr24")), date
 
 
 def decoupe(largeur, hauteur, tuiles):
@@ -199,6 +249,7 @@ def tourner(r):
             ecrire(f"{DONNEES}/etat.json", json.dumps({
                 "ok": True, "date": debut, "personnes": round(statistics.median(c for _, c in recents)), "brut": compte,
                 "ms_par_image": round(1000 * statistics.median(durees)), "materiel": r["materiel"],
+                "decodage": "carte" if camera.carte else "processeur",
                 "detecteur": r.get("detecteur", "medium"),
                 "image": f"{image.shape[1]}x{image.shape[0]}"}))
             m = time.strftime("%Y-%m-%d %H:%M", time.localtime(debut))
